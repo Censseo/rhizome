@@ -32,8 +32,8 @@ import static rhizome.core.common.Utils.longToBytes;
  * implementations in lib-core.
  *
  * <p>Sharing one database lets block application commit atomically via a single
- * {@link WriteBatch} — the fix for Pandanite's independent LevelDB directories
- * that could disagree after a crash (issue #54). {@link #chainStore()} already
+ * {@link WriteBatch} — independent database directories can disagree after a
+ * crash, a single shared one cannot. {@link #chainStore()} already
  * commits a block and its transaction-index entries in one batch; a future
  * refactor can extend the same batch across the ledger.
  */
@@ -64,6 +64,8 @@ public final class RocksDbNodeStore extends RocksDbStore implements rhizome.core
     private static final byte[] CF_UNCLES = "uncles".getBytes();
     private static final byte[] HEIGHT_KEY = "height".getBytes();
     private static final byte[] PRUNED_BELOW_KEY = "prunedBelow".getBytes();
+    /** Highest cutoff the ledger journals were pruned with (see {@link Ledger#journalsPrunedBelow}). */
+    private static final byte[] JOURNALS_PRUNED_BELOW_KEY = "ledgerJournalsPrunedBelow".getBytes();
     private static final byte[] NONCE_HEIGHT_KEY = "nonceHeight".getBytes();
     /** Set while a snap-sync bootstrap is seeding the several stores; cleared only on success. */
     private static final byte[] BOOTSTRAP_KEY = "bootstrapInProgress".getBytes();
@@ -79,6 +81,15 @@ public final class RocksDbNodeStore extends RocksDbStore implements rhizome.core
 
     /** Bodies for the most recent {@code keepBlocks} heights are retained (0 = archive, keep all). */
     private final int keepBlocks;
+
+    /**
+     * Set by the engine for the length of a reorg window (see
+     * {@link rhizome.core.blockchain.ChainStore#deferBodyPruning}): the pop of a block reads its
+     * body, and a window may have to unwind far more blocks than {@code keepBlocks}, so no body is
+     * discarded while one is open. The first append after it finds the prune watermark behind and
+     * sweeps the whole backlog.
+     */
+    private volatile boolean bodyPruningDeferred;
 
     private final ColumnFamilyHandle blocksCf;
     private final ColumnFamilyHandle headersCf;
@@ -466,6 +477,13 @@ public final class RocksDbNodeStore extends RocksDbStore implements rhizome.core
                 throw new IllegalArgumentException(
                     "Expected block " + expected + " but got " + block.id());
             }
+            if (keepBlocks > 0 && !bodyPruningDeferred && expected - keepBlocks > GENESIS_HEIGHT
+                    && prunedBelow() < expected - keepBlocks) {
+                // Backlog left by a reorg window that deferred the per-append prune below: swept in
+                // chunks ahead of this block's own batch, so a failure here fails the append cleanly
+                // instead of leaving a landed block behind an exception.
+                pruneBodiesBelow(expected - keepBlocks);
+            }
             try (WriteBatch batch = new WriteBatch()) {
                 byte[] key = heightKey(expected);
                 batch.put(blocksCf, key, BlockCodec.encode(block));
@@ -494,13 +512,18 @@ public final class RocksDbNodeStore extends RocksDbStore implements rhizome.core
                     batch.put(unclesCf, e.getKey().raw(), BlockCodec.encode(e.getValue()));
                 }
                 // Incremental pruning (amortised O(1)): the body that just fell out of the
-                // retention window is discarded in the same batch. Genesis is never pruned.
-                if (keepBlocks > 0) {
+                // retention window is discarded in the same batch. Genesis is never pruned. Not
+                // while a reorg window is open (bodyPruningDeferred): then nothing is discarded.
+                if (keepBlocks > 0 && !bodyPruningDeferred) {
                     long fallsOut = expected - keepBlocks;
                     if (fallsOut > GENESIS_HEIGHT) {
                         stageTxIndexDeletes(batch, fallsOut);
                         batch.delete(blocksCf, heightKey(fallsOut));
-                        batch.put(metaCf, PRUNED_BELOW_KEY, heightKey(fallsOut + 1));
+                        // Only ever raised: after a pop, the re-append's fall-out height was pruned
+                        // already, and lowering the mark to it would claim the bodies above it held.
+                        if (fallsOut + 1 > prunedBelow()) {
+                            batch.put(metaCf, PRUNED_BELOW_KEY, heightKey(fallsOut + 1));
+                        }
                     }
                 }
                 db.write(writeOptions, batch);
@@ -552,6 +575,11 @@ public final class RocksDbNodeStore extends RocksDbStore implements rhizome.core
         public long prunedBelow() {
             byte[] value = raw(metaCf, PRUNED_BELOW_KEY);
             return value == null ? 0 : checkedLong(value);
+        }
+
+        @Override
+        public void deferBodyPruning(boolean deferred) {
+            bodyPruningDeferred = deferred;
         }
 
         @Override
@@ -677,7 +705,7 @@ public final class RocksDbNodeStore extends RocksDbStore implements rhizome.core
     }
 
     // ---- Ledger view (checked arithmetic: every mutation is range-checked, so withdrawing or
-    // reverting below zero raises rather than wrapping around as Pandanite's C++ ledger did) ----
+    // reverting below zero raises rather than wrapping around) ----
 
     private final class RocksLedger implements Ledger {
 
@@ -884,12 +912,24 @@ public final class RocksDbNodeStore extends RocksDbStore implements rhizome.core
 
         @Override
         public void pruneJournals(long minHeight) {
-            try {
+            // The cutoff rides the SAME batch as the range delete, and only ever rises: boot reads
+            // it back as the retention floor, which a tip that has shrunk since must not lower.
+            try (WriteBatch batch = new WriteBatch()) {
+                batch.deleteRange(ledgerJournalCf, longToBytes(0), longToBytes(minHeight));
+                if (minHeight > journalsPrunedBelow()) {
+                    batch.put(metaCf, JOURNALS_PRUNED_BELOW_KEY, heightKey(minHeight));
+                }
                 // Synced, consistent with every other delete in this store (audit: prune durability).
-                db.deleteRange(ledgerJournalCf, writeOptions, longToBytes(0), longToBytes(minHeight));
+                db.write(writeOptions, batch);
             } catch (RocksDBException e) {
                 throw new LedgerException("failed to prune ledger journals", e);
             }
+        }
+
+        @Override
+        public long journalsPrunedBelow() {
+            byte[] value = raw(metaCf, JOURNALS_PRUNED_BELOW_KEY);
+            return value == null ? 0 : checkedLong(value);
         }
 
         @Override

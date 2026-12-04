@@ -4,20 +4,37 @@ import rhizome.net.RateLimiter;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 import static rhizome.crypto.Crypto.generateKeyPairTyped;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import io.activej.bytebuf.ByteBuf;
 import io.activej.eventloop.Eventloop;
 import io.activej.http.AsyncServlet;
 import io.activej.http.HttpRequest;
 import io.activej.http.HttpResponse;
+import io.activej.promise.Promise;
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters;
 import org.json.JSONObject;
 import org.junit.jupiter.api.AfterEach;
@@ -28,6 +45,7 @@ import rhizome.core.block.Block;
 import rhizome.core.block.BlockCodec;
 import rhizome.core.block.BlockImpl;
 import rhizome.core.blockchain.ChainEngine;
+import rhizome.core.blockchain.ChainStore;
 import rhizome.core.blockchain.InMemoryChainStore;
 import rhizome.core.blockchain.Miner;
 import rhizome.core.blockchain.NetworkParameters;
@@ -45,6 +63,8 @@ import rhizome.core.mempool.MemPool;
 import rhizome.core.merkletree.MerkleTree;
 import rhizome.core.transaction.Transaction;
 import rhizome.core.transaction.TransactionAmount;
+import rhizome.core.transaction.TransactionImpl;
+import rhizome.core.transaction.TransactionKind;
 
 class NodeApiTest {
 
@@ -207,6 +227,180 @@ class NodeApiTest {
         assertEquals(1, gated.mempoolSize(), "the shed transaction never reached the pool");
     }
 
+    /**
+     * API-14 — A body that does not decode still spends the submit budget: the gate runs after the Host
+     * and CSRF refusals and before the decode (S6). The first undecodable body is refused as junk and
+     * spends the one unit; the next undecodable body and an oversized one are shed with 429 without
+     * being decoded or loaded, so a flood of junk is bounded by the aggregate budget.
+     */
+    @Test
+    void aFloodOfUndecodableSubmitBodiesIsShedByTheSubmitBudget() throws Exception {
+        NodeService gated = new NodeService(engine, mempool, AdmissionControl.builder()
+            .submitPow(new RateLimiter(1, 3_600_000, 1)).build());
+        var gatedServlet = NodeApi.servlet(eventloop, gated);
+        long height = engine.height();
+        assertEquals(400, callWith(gatedServlet,
+            HttpRequest.post("http://x/submit").withBody(new byte[] {1, 2, 3}).build()).getCode(),
+            "the first undecodable body spends the one unit and is refused as junk");
+        assertEquals(429, callWith(gatedServlet,
+            HttpRequest.post("http://x/submit").withBody(new byte[] {1, 2, 3}).build()).getCode(),
+            "the next undecodable body is shed by the budget before its decode");
+        assertEquals(429, callWith(gatedServlet,
+            HttpRequest.post("http://x/submit").withBody(new byte[params.maxBlockSizeBytes() + 1025]).build())
+            .getCode(), "an oversized body is shed by the budget before it is loaded");
+        assertEquals(height, engine.height(), "no shed or refused body extends the chain");
+    }
+
+    /**
+     * API-14 — A repeated block is still charged: the known-block check would need the consensus lock,
+     * so no lock-free skip exists and a repeat costs one submit unit. The second push is shed with 429,
+     * never answered as an already-known block (the residual stated on the catalogue row).
+     */
+    @Test
+    void aRepeatedBlockIsStillChargedToTheSubmitBudget() throws Exception {
+        NodeService gated = new NodeService(engine, mempool, AdmissionControl.builder()
+            .submitPow(new RateLimiter(1, 3_600_000, 1)).build());
+        var gatedServlet = NodeApi.servlet(eventloop, gated);
+        byte[] body = BlockCodec.encode(mineNext(List.of()));
+        assertEquals(200, callWith(gatedServlet, HttpRequest.post("http://x/submit").withBody(body).build()).getCode());
+        assertEquals(429, callWith(gatedServlet, HttpRequest.post("http://x/submit").withBody(body).build()).getCode(),
+            "a known block spends the one unit: no lock-free known-block lookup exists");
+    }
+
+    /**
+     * API-14 — A transaction the pool already holds takes no signature budget: its repeat is decided
+     * by the pool ({@code ALREADY_IN_QUEUE}), not shed. A different transaction still spends the unit.
+     */
+    @Test
+    void aTransactionAlreadyPooledTakesNoSignatureBudget() throws Exception {
+        NodeService gated = new NodeService(engine, mempool, AdmissionControl.builder()
+            .mempoolSig(new RateLimiter(1, 3_600_000, 1)).build());
+        var gatedServlet = NodeApi.servlet(eventloop, gated);
+        Transaction pooled = signedSend(100_000, 0);
+        assertEquals(200, callWith(gatedServlet, HttpRequest.post("http://x/add_transaction")
+            .withBody(pooled.serialize().toBuffer()).build()).getCode());
+        assertEquals(400, callWith(gatedServlet, HttpRequest.post("http://x/add_transaction")
+            .withBody(pooled.serialize().toBuffer()).build()).getCode(),
+            "the repeat of a pooled transaction is answered ALREADY_IN_QUEUE by the pool, not charged");
+        assertEquals(429, callWith(gatedServlet, HttpRequest.post("http://x/add_transaction")
+            .withBody(signedSend(100_000, 1).serialize().toBuffer()).build()).getCode(),
+            "a new transaction spends the unit, which the pooled repeat did not");
+        assertEquals(1, gated.mempoolSize());
+    }
+
+    /**
+     * API-14 — The cheap Host and CSRF checks refuse a request at no cost. The submit budget used to be
+     * debited before them, so a flood of cross-origin POSTs drained the budget and shed every honest
+     * submitter. Now only a request that passes those checks is charged.
+     */
+    @Test
+    void aRefusedBrowserPostDoesNotDebitTheAggregateSubmitBudget() throws Exception {
+        NodeService gated = new NodeService(engine, mempool, AdmissionControl.builder()
+            .submitPow(new RateLimiter(1, 3_600_000, 1)).build());
+        var gatedServlet = NodeApi.servlet(eventloop, gated);
+        var origin = io.activej.http.HttpHeaders.ORIGIN;
+        var host = io.activej.http.HttpHeaders.HOST;
+        var marker = io.activej.http.HttpHeaders.of("X-Rhizome-Request");
+
+        long height = engine.height();
+        for (int i = 0; i < 5; i++) {
+            assertEquals(403, callWith(gatedServlet, HttpRequest.post("http://x/submit")
+                .withHeader(origin, "http://evil").withHeader(host, "x")
+                .withBody(BlockCodec.encode(mineNext(List.of()))).build()).getCode(),
+                "a cross-origin submit is refused by the CSRF guard, not by the budget");
+        }
+        assertEquals(height, engine.height(), "a refused submit must not extend the chain");
+        assertEquals(200, callWith(gatedServlet, HttpRequest.post("http://x/submit")
+            .withHeader(origin, "http://x").withHeader(host, "x").withHeader(marker, "1")
+            .withBody(BlockCodec.encode(mineNext(List.of()))).build()).getCode(),
+            "the single unit of the aggregate budget is still there for an honest submitter");
+        assertEquals(height + 1, engine.height(), "the honest submit is the only one that extended the chain");
+    }
+
+    /**
+     * API-14 — The read budget is charged after the Host check too. A request with a Host outside the
+     * allowlist costs nothing, so a flood of rebound requests cannot shed explorer reads from the
+     * honest operator.
+     */
+    @Test
+    void aHostOutsideTheAllowlistDoesNotDebitTheAggregateReadBudget() throws Exception {
+        NodeService gated = new NodeService(engine, mempool, AdmissionControl.builder()
+            .read(new RateLimiter(1, 3_600_000, 1)).build());
+        var gatedServlet = NodeApi.servlet(eventloop, gated, new RateLimiter(1_000_000, 60_000, 100),
+            null, java.util.Set.of("node.example"));
+        var host = io.activej.http.HttpHeaders.HOST;
+        String wallet = "/wallet?address=" + sender.toHexString();
+
+        for (int i = 0; i < 5; i++) {
+            assertEquals(403, callWith(gatedServlet, HttpRequest.get("http://x" + wallet)
+                .withHeader(host, "rebound.example").build()).getCode(),
+                "a rebound Host is refused by the allowlist, not by the budget");
+        }
+        assertEquals(200, callWith(gatedServlet, HttpRequest.get("http://x" + wallet)
+            .withHeader(host, "node.example").build()).getCode(),
+            "the single unit of the aggregate read budget is still there");
+    }
+
+    /**
+     * API-14 — The mempool twin of the case above: refused browser POSTs to {@code /add_transaction}
+     * must not spend the aggregate signature budget, which bounds the inline Ed25519 checks.
+     */
+    @Test
+    void aRefusedBrowserPostDoesNotDebitTheAggregateMempoolBudget() throws Exception {
+        NodeService gated = new NodeService(engine, mempool, AdmissionControl.builder()
+            .mempoolSig(new RateLimiter(1, 3_600_000, 1)).build());
+        var gatedServlet = NodeApi.servlet(eventloop, gated);
+        var origin = io.activej.http.HttpHeaders.ORIGIN;
+        var host = io.activej.http.HttpHeaders.HOST;
+        var marker = io.activej.http.HttpHeaders.of("X-Rhizome-Request");
+
+        for (int i = 0; i < 5; i++) {
+            assertEquals(403, callWith(gatedServlet, HttpRequest.post("http://x/add_transaction")
+                .withHeader(origin, "http://evil").withHeader(host, "x")
+                .withBody(signedSend(100_000, 0).serialize().toBuffer()).build()).getCode());
+        }
+        assertEquals(0, gated.mempoolSize(), "a refused browser POST never reaches the pool");
+        assertEquals(200, callWith(gatedServlet, HttpRequest.post("http://x/add_transaction")
+            .withHeader(origin, "http://x").withHeader(host, "x").withHeader(marker, "1")
+            .withBody(signedSend(100_000, 0).serialize().toBuffer()).build()).getCode(),
+            "the single unit of the aggregate mempool budget is still there");
+        assertEquals(1, gated.mempoolSize());
+    }
+
+    /**
+     * API-14 — Transaction pushes share the small ingest queue with {@code /submit}. A push past its
+     * client's share of the mempool budget is refused before it is queued for decode, so a few clients
+     * cannot fill that queue and shed block gossip. Browser POSTs the CSRF guard refuses spend none of
+     * the share.
+     */
+    @Test
+    void aTransactionPushPastTheClientShareIsRefusedBeforeItIsQueued() throws Exception {
+        var queued = new AtomicInteger();
+        java.util.concurrent.Executor ingest = task -> {
+            queued.incrementAndGet();
+            task.run();
+        };
+        NodeService node = new NodeService(engine, mempool, AdmissionControl.builder()
+            .mempoolShare(new RateLimiter(2, 3_600_000, 8)).build());
+        var s = NodeApi.servlet(eventloop, node, new RateLimiter(1_000_000, 60_000, 100), null, null, null,
+            null, ingest, null, false, false);
+
+        for (int i = 0; i < 3; i++) {
+            assertEquals(403, callWith(s, HttpRequest.post("http://x/add_transaction")
+                .withHeader(io.activej.http.HttpHeaders.ORIGIN, "http://evil")
+                .withHeader(io.activej.http.HttpHeaders.HOST, "x")
+                .withBody(signedSend(100_000, 0).serialize().toBuffer()).build()).getCode());
+        }
+        for (int nonce = 0; nonce < 2; nonce++) {
+            assertEquals(200, callWith(s, HttpRequest.post("http://x/add_transaction")
+                .withBody(signedSend(100_000, nonce).serialize().toBuffer()).build()).getCode(),
+                "push " + nonce + " is inside the share, the refused browser POSTs spent none of it");
+        }
+        assertEquals(429, callWith(s, HttpRequest.post("http://x/add_transaction_json")
+            .withBody(new byte[] {1}).build()).getCode(), "a push past the share is refused");
+        assertEquals(2, queued.get(), "only the pushes inside the share were queued for decode");
+    }
+
     @Test
     void aggregateReadGateShedsExplorerReadsPastTheGlobalBudget() throws Exception {
         // A distributed flood can stay within every per-IP budget yet sum to unbounded lock-guarded
@@ -336,6 +530,51 @@ class NodeApiTest {
             .withBody(signedSend(100_000, 5).serialize().toBuffer()).build()).getCode());
     }
 
+    /**
+     * The CSRF guard fails closed on a PRESENT Origin it cannot read (API-01): a value that does
+     * not parse as a URI, or an empty one, is refused with the same 403 and body as any
+     * cross-origin POST — the custom header cannot rescue it, with or without a Host allowlist,
+     * and the refusal costs nothing (the mempool does not move). No Origin at all (a peer or
+     * CLI) and a matching one keep passing.
+     */
+    @Test
+    void anUnreadableOriginIsRefusedLikeAnyCrossOriginPost() throws Exception {
+        var origin = io.activej.http.HttpHeaders.ORIGIN;
+        var host = io.activej.http.HttpHeaders.HOST;
+        var marker = io.activej.http.HttpHeaders.of("X-Rhizome-Request");
+        var lenient = new RateLimiter(1_000_000, 60_000, 100);
+        var allowlisted = NodeApi.servlet(eventloop, new NodeService(engine, mempool),
+            lenient, null, java.util.Set.of("x"));
+        var open = NodeApi.servlet(eventloop, new NodeService(engine, mempool), lenient);
+        String crossOriginBody = body(call(HttpRequest.post("http://x/add_transaction")
+            .withHeader(origin, "http://evil").withHeader(host, "x").withHeader(marker, "1")
+            .withBody(signedSend(100_000, 0).serialize().toBuffer()).build()));
+
+        for (String unreadable : List.of("{", "http://x/{evil}", "http://x y", " ", "")) {
+            for (var s : List.of(this.servlet, allowlisted)) {
+                HttpResponse refused = callWith(s, HttpRequest.post("http://x/add_transaction")
+                    .withHeader(origin, unreadable).withHeader(host, "x").withHeader(marker, "1")
+                    .withBody(signedSend(100_000, 1).serialize().toBuffer()).build());
+                assertEquals(403, refused.getCode(), "Origin [" + unreadable + "] must be refused");
+                assertEquals(crossOriginBody, body(refused));
+            }
+            // No Host at all: the unreadable Origin is still refused before the Host early return.
+            HttpResponse noHost = callWith(open, HttpRequest.post("http://x/add_transaction")
+                .withHeader(origin, unreadable).withHeader(marker, "1")
+                .withBody(signedSend(100_000, 1).serialize().toBuffer()).build());
+            assertEquals(403, noHost.getCode(), "Origin [" + unreadable + "] without Host must be refused");
+            assertEquals(crossOriginBody, body(noHost));
+        }
+        assertEquals(0, mempool.size(), "a refused POST must not reach the mempool");
+
+        // Unchanged: a matching Origin passes, and so does a request with no Origin at all.
+        assertEquals(200, callWith(allowlisted, HttpRequest.post("http://x/add_transaction")
+            .withHeader(origin, "http://x").withHeader(host, "x").withHeader(marker, "1")
+            .withBody(signedSend(100_000, 1).serialize().toBuffer()).build()).getCode());
+        assertEquals(200, callWith(allowlisted, HttpRequest.post("http://x/add_transaction")
+            .withBody(signedSend(100_000, 2).serialize().toBuffer()).build()).getCode());
+    }
+
     @Test
     void submitTransactionThenBlockUpdatesState() throws Exception {
         Transaction t = signedSend(100_000, 0);
@@ -419,6 +658,60 @@ class NodeApiTest {
             .withBody(t.serialize().toBuffer()).build());
         assertEquals(400, add.getCode());
         assertEquals("INVALID_CHAIN_ID", new JSONObject(body(add)).getString("status"));
+    }
+
+    /**
+     * CODEC-10 — Attach unsigned bytes to somebody else's signed transfer: data and gas sit outside
+     * a transfer's signed preimage and wire form, so a third party who names {@code "kind":"TRANSFER"}
+     * keeps the signature valid while loading the body the pool retains. The twin is refused before
+     * it is pooled, so it cannot sit in the pool under the honest transfer's id either.
+     */
+    @Test
+    void addTransactionJsonRefusesDataAndGasOnATransfer() throws Exception {
+        Transaction honest = signedSend(100, 0);
+        JSONObject smuggled = honest.toJson().put("kind", "TRANSFER").put("data", "AB".repeat(64 * 1024));
+        assertEquals(honest.hashContents().toHexString(), smuggled.getString("txid"), "the txid ignores data");
+
+        HttpResponse refused = call(HttpRequest.post("http://x/add_transaction_json")
+            .withBody(smuggled.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8)).build());
+        assertEquals(400, refused.getCode());
+        assertEquals(0, mempool.size(), "refusal leaves the pool untouched");
+
+        JSONObject gassed = honest.toJson().put("kind", "TRANSFER").put("gasLimit", 1_000_000L).put("gasPrice", 5L);
+        assertEquals(400, call(HttpRequest.post("http://x/add_transaction_json")
+            .withBody(gassed.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8)).build()).getCode());
+        assertEquals(0, mempool.size());
+
+        HttpResponse clean = call(HttpRequest.post("http://x/add_transaction_json")
+            .withBody(honest.toJson().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8)).build());
+        assertEquals(200, clean.getCode());
+        assertEquals(1, mempool.size(), "the honest transfer still enters under the same id");
+    }
+
+    /**
+     * CODEC-11 — Load a different quantity than the one signed: org.json wraps a decimal above
+     * {@code Long.MAX_VALUE} (the amount 2^64 + 100 reads as 100, the signed value) and reads a
+     * non-numeric string as the default (a nonce of "abc" is the signed 0). Each body is refused 400
+     * before the pool sees it, and the canonical string form of the same quantities still enters.
+     */
+    @Test
+    void addTransactionJsonRefusesAQuantityThatWrapsOrDefaults() throws Exception {
+        Transaction honest = signedSend(100, 0);
+        JSONObject wrapped = honest.toJson()
+            .put("amount", java.math.BigInteger.ONE.shiftLeft(64).add(java.math.BigInteger.valueOf(100)));
+        JSONObject defaulted = honest.toJson().put("accountNonce", "abc");
+        JSONObject fractional = honest.toJson().put("fee", 0.5);
+        for (JSONObject body : new JSONObject[] {wrapped, defaulted, fractional}) {
+            assertEquals(400, call(HttpRequest.post("http://x/add_transaction_json")
+                .withBody(body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8)).build()).getCode(),
+                body.toString());
+            assertEquals(0, mempool.size(), "refusal leaves the pool untouched");
+        }
+
+        JSONObject strings = honest.toJson().put("amount", "100").put("fee", "0").put("accountNonce", "0");
+        assertEquals(200, call(HttpRequest.post("http://x/add_transaction_json")
+            .withBody(strings.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8)).build()).getCode());
+        assertEquals(1, mempool.size(), "the string form is the same transaction");
     }
 
     @Test
@@ -517,18 +810,195 @@ class NodeApiTest {
             .withBody(signedSend(100, 99).serialize().toBuffer()).build());
         assertEquals(429, shed.getCode(), "a push-abuser is shed before the body is decoded");
 
-        // Race-benign outcomes never strike: a duplicate tx (ALREADY_IN_QUEUE) is honest gossip.
+        // A duplicate tx (ALREADY_IN_QUEUE) re-pushed by the client that already pushed it twice is a
+        // replay, refused at the HTTP boundary and never a strike (API-14). The same duplicate relayed
+        // by another client is honest gossip.
         var node2 = new NodeService(engine, mempool);
         Transaction t = signedSend(100_000, 0);
         assertEquals(ExecutionStatus.SUCCESS, node2.submitTransaction(t, "peer-a"));
+        assertFalse(node2.isReplayedPush("peer-a", t.hash()), "one push is not a replay");
         assertEquals(ExecutionStatus.ALREADY_IN_QUEUE, node2.submitTransaction(t, "peer-a"));
-        assertEquals(0, node2.pushStrikeCount("peer-a"), "duplicates must not strike");
+        assertEquals(0, node2.pushStrikeCount("peer-a"), "the second push is the free allowance");
+        assertTrue(node2.isReplayedPush("peer-a", t.hash()), "a third push of its own payload is a replay");
+        assertEquals(ExecutionStatus.ALREADY_IN_QUEUE, node2.submitTransaction(t, "peer-b"));
+        assertEquals(0, node2.pushStrikeCount("peer-b"), "another client relaying the same tx is honest");
+        assertFalse(node2.isReplayedPush("peer-b", t.hash()));
         assertFalse(node2.isPushShed("peer-a"));
     }
 
     /**
-     * API-14 — Spray undecodable bodies at /submit and /add_transaction*: the 400 was returned
-     * before submit* ran, so junk never struck and never shed.
+     * API-14 — Re-sending one known block gets INVALID_BLOCK_ID, which is not a provable fault, so the
+     * repeat used to cost the sender nothing. Once a client has pushed its own block twice, the free
+     * allowance, its next push is a replay, which the HTTP boundary refuses without a strike. Another
+     * client relaying the same block is honest gossip, not a replay.
+     */
+    @Test
+    void aBlockReplayedByOneClientIsAReplayButTheSameBlockFromAnotherIsNot() throws Exception {
+        var node = new NodeService(engine, mempool);
+        Block block = mineNext(List.of());
+        assertEquals(ExecutionStatus.SUCCESS, node.submitBlock(block, "peer-a"));
+        assertFalse(node.isReplayedPush("peer-a", block.hash()), "the first push is not a replay");
+        assertEquals(ExecutionStatus.INVALID_BLOCK_ID, node.submitBlock(block, "peer-a"));
+        assertTrue(node.isReplayedPush("peer-a", block.hash()), "a third push of its own block is a replay");
+        assertEquals(0, node.pushStrikeCount("peer-a"), "a replay is never a strike");
+        assertEquals(ExecutionStatus.INVALID_BLOCK_ID, node.submitBlock(block, "peer-b"));
+        assertFalse(node.isReplayedPush("peer-b", block.hash()), "another client relaying the block is honest gossip");
+        assertEquals(0, node.pushStrikeCount("peer-b"));
+    }
+
+    /**
+     * API-14 — Co-located nodes share one address. A direct loopback client is this host, so it is
+     * exempt from the per-client share (see {@code clientShareKey}) and from the replay refusal: nodes
+     * on one host relay the same block to each other. The same repeat from a remote address is refused
+     * as a replay, without a strike. With {@code RHIZOME_TRUST_XFF} a forwarded hop is not exempt.
+     */
+    @Test
+    void aRepeatFromTheLocalHostIsNotRefusedAsAReplayButARemoteRepeatIs() throws Exception {
+        var setRemote = io.activej.http.HttpRequest.class.getDeclaredMethod("setRemoteAddress", java.net.InetAddress.class);
+        setRemote.setAccessible(true);
+        var node = new NodeService(engine, mempool, AdmissionControl.builder()
+            .submitShare(new RateLimiter(1000, 1000, 8)).build());
+        var s = NodeApi.servlet(eventloop, node);
+        byte[] body = BlockCodec.encode(mineNext(List.of()));
+        java.util.function.Function<String, HttpRequest> push = remote -> {
+            try {
+                var r = HttpRequest.post("http://x/submit").withBody(body).build();
+                setRemote.invoke(r, java.net.InetAddress.getByName(remote));
+                return r;
+            } catch (ReflectiveOperationException | java.net.UnknownHostException e) {
+                throw new IllegalStateException(e);
+            }
+        };
+
+        assertEquals(200, callWith(s, push.apply("127.0.0.1")).getCode());
+        assertEquals(400, callWith(s, push.apply("127.0.0.1")).getCode(), "the local repeat is refused as known");
+        HttpResponse local = callWith(s, push.apply("127.0.0.1"));
+        assertEquals("INVALID_BLOCK_ID", new JSONObject(body(local)).getString("status"),
+            "every further local repeat reaches the engine: a co-located peer's repeat is not a replay");
+        assertEquals(0, node.pushStrikeCount("127.0.0.1"));
+
+        assertEquals(400, callWith(s, push.apply("203.0.113.5")).getCode(), "a remote first push is refused as known");
+        assertEquals(400, callWith(s, push.apply("203.0.113.5")).getCode(), "the second push is the free allowance");
+        HttpResponse remote = callWith(s, push.apply("203.0.113.5"));
+        assertEquals("push replayed", new JSONObject(body(remote)).getString("error"),
+            "a remote client's third push of its payload is refused as a replay");
+        assertEquals(0, node.pushStrikeCount("203.0.113.5"), "and is no strike");
+    }
+
+    /**
+     * API-14 — Under {@code RHIZOME_TRUST_XFF} a direct loopback peer that sends no X-Forwarded-For is
+     * not this host for accounting: the socket is no proof of a co-located sender behind a proxy. Its
+     * share is charged under its loopback key and its repeats are tracked, so the share exemption and
+     * the replay exemption, both decided by {@code NodeApi.directLoopback}, agree and both say no.
+     */
+    @Test
+    void aDirectLoopbackPeerBehindTrustXffIsChargedAndTrackedForReplays() throws Exception {
+        var setRemote = io.activej.http.HttpRequest.class.getDeclaredMethod("setRemoteAddress", java.net.InetAddress.class);
+        setRemote.setAccessible(true);
+        var node = new NodeService(engine, mempool, AdmissionControl.builder()
+            .submitShare(new RateLimiter(1000, 1000, 8)).build());
+        var s = NodeApi.servlet(eventloop, node, new RateLimiter(1_000_000, 60_000, 100), null, null, null, null,
+            null, null, false, true);
+        byte[] body = BlockCodec.encode(mineNext(List.of()));
+        java.util.function.Supplier<HttpRequest> push = () -> {
+            try {
+                var r = HttpRequest.post("http://x/submit").withBody(body).build();
+                setRemote.invoke(r, java.net.InetAddress.getByName("127.0.0.1"));
+                return r;
+            } catch (ReflectiveOperationException | java.net.UnknownHostException e) {
+                throw new IllegalStateException(e);
+            }
+        };
+        var probe = push.get();
+
+        assertFalse(NodeApi.directLoopback(probe, true), "with TRUST_XFF the loopback socket is not exempt");
+        assertEquals("127.0.0.1", NodeApi.clientShareKey(probe, true), "its share is charged under its own key");
+        assertTrue(NodeApi.replayTracked(probe, true), "and its repeats count as replays");
+
+        assertEquals(200, callWith(s, push.get()).getCode());
+        assertEquals(400, callWith(s, push.get()).getCode(), "the second push is refused as known, inside the allowance");
+        HttpResponse third = callWith(s, push.get());
+        assertEquals("push replayed", new JSONObject(body(third)).getString("error"),
+            "the third push from the untrusted loopback key is refused as a replay");
+        assertEquals(0, node.pushStrikeCount("127.0.0.1"), "a replay is no strike");
+    }
+
+    /**
+     * API-14 — A box or token payload that the pool refuses by its fixed grammar (BOX_PAYLOAD_INVALID,
+     * TOKEN_PAYLOAD_INVALID: the size refusals TransactionAdmission makes before the pool keeps
+     * anything) is a deterministic structural fault. Pushing it strikes, and each repeat strikes
+     * again. The executor reverts the same lengths, so no block the pool would admit carries them.
+     */
+    @Test
+    void oversizedAndEmptyBoxAndTokenPayloadsStrikeOnEveryRepeat() throws Exception {
+        var node = new NodeService(engine, mempool);
+        Transaction emptyBox = TransactionImpl.builder()
+            .from(sender).to(sender).amount(new TransactionAmount(0)).fee(new TransactionAmount(0))
+            .chainId(params.chainId()).nonce(0).signingKey(key).kind(TransactionKind.BOX_CREATE)
+            .data(new byte[0]).gasLimit(0).gasPrice(0).build();
+        emptyBox.sign(priv);
+        assertEquals(ExecutionStatus.BOX_PAYLOAD_INVALID, node.submitTransaction(emptyBox, "peer-a"));
+        assertEquals(1, node.pushStrikeCount("peer-a"), "a structurally invalid box payload is provable junk");
+        assertEquals(ExecutionStatus.BOX_PAYLOAD_INVALID, node.submitTransaction(emptyBox, "peer-a"));
+        assertEquals(2, node.pushStrikeCount("peer-a"), "the repeat of the refused box payload strikes again");
+
+        Transaction oversizedSpend = TransactionImpl.builder()
+            .from(sender).to(sender).amount(new TransactionAmount(0)).fee(new TransactionAmount(0))
+            .chainId(params.chainId()).nonce(1).signingKey(key).kind(TransactionKind.BOX_SPEND)
+            .data(new byte[33]).gasLimit(0).gasPrice(0).build();
+        oversizedSpend.sign(priv);
+        assertEquals(ExecutionStatus.BOX_PAYLOAD_INVALID, node.submitTransaction(oversizedSpend, "peer-b"));
+        assertEquals(1, node.pushStrikeCount("peer-b"), "an oversized box spend is refused by its fixed length");
+
+        Transaction oversizedToken = TransactionImpl.builder()
+            .from(sender).to(sender).amount(new TransactionAmount(0)).fee(new TransactionAmount(0))
+            .chainId(params.chainId()).nonce(2).signingKey(key).kind(TransactionKind.TOKEN_TRANSFER)
+            .data(new byte[41]).gasLimit(0).gasPrice(0).build();
+        oversizedToken.sign(priv);
+        assertEquals(ExecutionStatus.TOKEN_PAYLOAD_INVALID, node.submitTransaction(oversizedToken, "peer-c"));
+        assertEquals(1, node.pushStrikeCount("peer-c"), "an oversized token transfer is refused by its fixed length");
+        assertEquals(ExecutionStatus.TOKEN_PAYLOAD_INVALID, node.submitTransaction(oversizedToken, "peer-c"));
+        assertEquals(2, node.pushStrikeCount("peer-c"), "the repeat of the refused token payload strikes again");
+    }
+
+    /**
+     * API-14 — One block replayed over HTTP: the first /submit is accepted and the first repeat is
+     * refused as already known, inside the free allowance. Every later push is a replay, refused before
+     * the engine runs, and never a strike: three or more honest nodes behind one NAT address relay each
+     * block this way, so however many replays arrive, the address is not shed and its own fresh block is
+     * accepted. A direct in-process request has no socket address, so it is keyed as "local" and tracked
+     * like a remote one.
+     */
+    @Test
+    void aBlockReplayedOverHttpIsRefusedPastTheAllowanceAndNeverShed() throws Exception {
+        var node = new NodeService(engine, mempool, AdmissionControl.builder()
+            .submitPow(new RateLimiter(1000, 1000, 1))
+            .submitShare(new RateLimiter(1000, 1000, 8)).build());
+        var s = NodeApi.servlet(eventloop, node);
+        byte[] body = BlockCodec.encode(mineNext(List.of()));
+
+        assertEquals(200, callWith(s, HttpRequest.post("http://x/submit").withBody(body).build()).getCode());
+        HttpResponse known = callWith(s, HttpRequest.post("http://x/submit").withBody(body).build());
+        assertEquals("INVALID_BLOCK_ID", new JSONObject(body(known)).getString("status"),
+            "the second push is the free allowance: the engine answers it as already known");
+        for (int i = 0; i < PushStrikeTable.STRIKE_LIMIT; i++) {
+            assertEquals(400, callWith(s, HttpRequest.post("http://x/submit").withBody(body).build()).getCode());
+        }
+        assertEquals(0, node.pushStrikeCount("local"), "a replay is never a strike");
+        HttpResponse replay = callWith(s, HttpRequest.post("http://x/submit").withBody(body).build());
+        assertEquals("push replayed", new JSONObject(body(replay)).getString("error"),
+            "a push past the allowance is refused as a replay, before the engine runs");
+        assertEquals(200, callWith(s, HttpRequest.post("http://x/submit")
+            .withBody(BlockCodec.encode(mineNext(List.of()))).build()).getCode(),
+            "the address that replayed is not shed: its fresh block is accepted");
+    }
+
+    /**
+     * API-14 — Spray undecodable bodies at /submit and /add_transaction*: each one answers 400 and
+     * strikes its sender, so the sprayer is shed by the strike table. An undecodable /add_transaction
+     * body spends its sender's share of the mempool budget (charged before the decode) but never the
+     * aggregate, and an undecodable /submit body spends one submit unit (the gate precedes its decode,
+     * S6), bounded by the per-client share.
      */
     @Test
     void undecodableBodiesStrikeAndASingleClientCannotDrainAnAggregateBucket() throws Exception {
@@ -541,15 +1011,33 @@ class NodeApiTest {
         }
         assertEquals(3, node.pushStrikeCount("local"), "decode failures strike the client key");
 
-        // One client key may take at most 1/10 of a bucket: the third submit in the window is shed
-        // although the aggregate bucket (25/s) is nowhere near spent.
-        var shared = new NodeService(engine, mempool);
+        // Junk costs the aggregate mempool budget nothing (the decode runs before its debit, API-14):
+        // with a share wide enough for the spray, the strike table sheds the sprayer, and the single
+        // aggregate unit is still there.
+        var shared = new NodeService(engine, mempool, AdmissionControl.builder()
+            .mempoolShare(new RateLimiter(1000, 1000, 8))
+            .mempoolSig(new RateLimiter(1, 3_600_000, 1)).build());
         var s2 = NodeApi.servlet(eventloop, shared);
+        for (int i = 0; i < PushStrikeTable.STRIKE_LIMIT; i++) {
+            assertEquals(400, callWith(s2, HttpRequest.post("http://x/add_transaction_json")
+                .withBody(new byte[] {1}).build()).getCode());
+        }
+        assertEquals(429, callWith(s2, HttpRequest.post("http://x/add_transaction_json")
+            .withBody(new byte[] {1}).build()).getCode(),
+            "the sprayer is shed by its strikes, not by the share");
+        assertTrue(shared.tryMempoolSigBudget(), "the junk took no aggregate unit");
+
+        // One client key may take at most 1/10 of the submit bucket per window: decodable blocks
+        // spend the share, and the third in the window is shed though the bucket (25/s) is unspent.
+        var third = new NodeService(engine, mempool);
+        var s3 = NodeApi.servlet(eventloop, third);
         int share = AdmissionControl.SUBMIT_POW_MAX_PER_SEC / AdmissionControl.CLIENT_SHARE_DIVISOR;
         for (int i = 0; i < share; i++) {
-            assertEquals(400, callWith(s2, HttpRequest.post("http://x/submit").withBody(new byte[] {1}).build()).getCode());
+            assertEquals(200, callWith(s3, HttpRequest.post("http://x/submit")
+                .withBody(BlockCodec.encode(mineNext(List.of()))).build()).getCode());
         }
-        assertEquals(429, callWith(s2, HttpRequest.post("http://x/submit").withBody(new byte[] {1}).build()).getCode());
+        assertEquals(429, callWith(s3, HttpRequest.post("http://x/submit")
+            .withBody(BlockCodec.encode(mineNext(List.of()))).build()).getCode());
     }
 
     /**
@@ -602,7 +1090,7 @@ class NodeApiTest {
         while (a.trySubmit("k") && n < 10_000) n++;
         assertTrue(n >= 1 && n < AdmissionControl.SUBMIT_POW_MAX_PER_SEC / 2, "submit share " + n);
         n = 0;
-        while (a.tryMempoolSig("k") && n < 10_000) n++;
+        while (a.tryMempoolShare("k") && n < 10_000) n++;
         assertTrue(n >= 1 && n < AdmissionControl.MEMPOOL_SIG_MAX_PER_SEC / 2, "mempool share " + n);
         n = 0;
         while (a.tryRead("k", 1) && n < 100_000) n++;
@@ -671,7 +1159,7 @@ class NodeApiTest {
     void ingestHasItsOwnPoolAndScalarRoutesAreOffloaded() throws Exception {
         java.util.concurrent.Executor saturated = r -> { throw new java.util.concurrent.RejectedExecutionException(); };
         var s = NodeApi.servlet(eventloop, new NodeService(engine, mempool),
-            new RateLimiter(1_000_000, 60_000, 100), null, null, null, saturated, null, false, false);
+            new RateLimiter(1_000_000, 60_000, 100), null, null, null, saturated, null, null, false, false);
         // General pool saturated: pool-backed reads and the offloaded scalar shed with 429...
         assertEquals(429, callWith(s, HttpRequest.get("http://x/stats").build()).getCode());
         assertEquals(429, callWith(s, HttpRequest.get("http://x/block_count").build()).getCode());
@@ -687,6 +1175,287 @@ class NodeApiTest {
             assertEquals(429, callWith(s, HttpRequest.get("http://x" + path).build()).getCode(),
                 path + " must run on the worker pool");
         }
+    }
+
+    /**
+     * API-18 — A thread holding the engine lock must not park the single event loop. /features,
+     * /sync and /headers take that lock, so they run on the worker pool like the scalar routes:
+     * while the lock is held the loop still answers a cheap route, and the three complete with 200
+     * (and their bodies) once the lock is released.
+     */
+    @Test
+    void aHeldConsensusLockDoesNotParkTheEventLoop() throws Exception {
+        var pool = Executors.newFixedThreadPool(4, r -> {
+            Thread t = new Thread(r, "test-worker");
+            t.setDaemon(true);
+            return t;
+        });
+        var s = NodeApi.servlet(eventloop, new NodeService(engine, mempool),
+            new RateLimiter(1_000_000, 60_000, 100), null, null, null, pool);
+        var held = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        Thread holder = new Thread(() -> engine.withConsistentView(() -> {
+            held.countDown();
+            try {
+                release.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return null;
+        }), "test-lock-holder");
+        holder.setDaemon(true);
+        holder.start();
+        try {
+            assertTrue(held.await(5, TimeUnit.SECONDS), "the lock holder must take the engine lock");
+            var pending = new ArrayList<Future<HttpResponse>>();
+            for (String path : new String[] {"/features", "/sync?start=1&end=1", "/headers?start=1&end=1"}) {
+                pending.add(serveOnLoop(s, path));
+            }
+            try {
+                assertEquals(200, serveOnLoop(s, "/emission").get(2, TimeUnit.SECONDS).getCode(),
+                    "the event loop must answer a cheap route while the engine lock is held");
+            } catch (TimeoutException e) {
+                fail("the event loop is parked behind the engine lock: /emission did not answer in 2s");
+            }
+            release.countDown();
+            for (Future<HttpResponse> f : pending) {
+                assertEquals(200, f.get(5, TimeUnit.SECONDS).getCode(),
+                    "a lock-taking route completes with its normal status once the lock is released");
+            }
+            assertFalse(body(pending.get(1).get()).isEmpty(), "/sync still streams the genesis block");
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    /**
+     * API-18 — Explorer load saturating the general worker pool must not shed the lock-taking
+     * {@code /sync} and {@code /headers}: they answer 200 as they always did.
+     */
+    @Test
+    void aSaturatedGeneralPoolDoesNotShedTheLockTakingSyncRoutes() throws Exception {
+        java.util.concurrent.Executor saturated = r -> { throw new RejectedExecutionException(); };
+        var sync = Executors.newFixedThreadPool(2, r -> {
+            Thread t = new Thread(r, "test-sync-worker");
+            t.setDaemon(true);
+            return t;
+        });
+        try {
+            var s = NodeApi.servlet(eventloop, new NodeService(engine, mempool),
+                new RateLimiter(1_000_000, 60_000, 100), null, null, null, saturated, null, sync, false, false);
+            for (String path : new String[] {"/sync?start=1&end=1", "/headers?start=1&end=1"}) {
+                assertEquals(200, callWith(s, HttpRequest.get("http://x" + path).build()).getCode(),
+                    path + " must not be shed by a saturated general pool");
+            }
+        } finally {
+            sync.shutdownNow();
+        }
+    }
+
+    /**
+     * API-18 — A saturated pool sheds the lock-taking routes ({@code /features}, {@code /sync},
+     * {@code /headers}) with 429, while the range check that runs before any pool work keeps its 400.
+     */
+    @Test
+    void aSaturatedPoolShedsTheLockTakingSyncRoutesWith429() throws Exception {
+        java.util.concurrent.Executor saturated = r -> { throw new RejectedExecutionException(); };
+        var s = NodeApi.servlet(eventloop, new NodeService(engine, mempool),
+            new RateLimiter(1_000_000, 60_000, 100), null, null, null, saturated);
+        for (String path : new String[] {"/features", "/sync?start=1&end=1", "/headers?start=1&end=1"}) {
+            assertEquals(429, callWith(s, HttpRequest.get("http://x" + path).build()).getCode(), path);
+        }
+        assertEquals(400, callWith(s, HttpRequest.get("http://x/sync?start=0&end=1").build()).getCode(),
+            "validation runs before the pool, so a bad range is still a 400");
+    }
+
+    /**
+     * API-18 — {@code /features} costs one limiter unit and no budget, so on the {@code sync} pool a
+     * flood of it filled the queue that {@code /sync} and {@code /headers} need while the engine lock
+     * was held. It runs on the general pool like {@code /stats}: a saturated sync pool does not shed it.
+     */
+    @Test
+    void featuresDoesNotRunOnTheSyncPool() throws Exception {
+        java.util.concurrent.Executor saturated = r -> { throw new RejectedExecutionException(); };
+        var s = NodeApi.servlet(eventloop, new NodeService(engine, mempool),
+            new RateLimiter(1_000_000, 60_000, 100), null, null, null, null, null, saturated, false, false);
+        assertEquals(429, callWith(s, HttpRequest.get("http://x/sync?start=1&end=1").build()).getCode(),
+            "the sync pool is saturated");
+        assertEquals(200, callWith(s, HttpRequest.get("http://x/features").build()).getCode(),
+            "/features is not queued on the sync pool");
+    }
+
+    /**
+     * API-18 — The 200 of a streamed window is only sent once its first element has come off the
+     * pool: a pool that takes the window read but refuses the first block must still answer 429,
+     * never a 200 whose body then breaks.
+     */
+    @Test
+    void aPoolThatRefusesTheFirstStreamedElementAnswers429NotA200() throws Exception {
+        for (String path : new String[] {"/sync?start=1&end=1", "/headers?start=1&end=1"}) {
+            var s = NodeApi.servlet(eventloop, new NodeService(engine, mempool),
+                new RateLimiter(1_000_000, 60_000, 100), null, null, null, acceptingFirst(1));
+            assertEquals(429, statusOf(s, path), path + " with the first element refused");
+        }
+    }
+
+    /**
+     * API-18 — When the pool saturates after the 200 has gone out, the body is aborted with an error
+     * the peer sees as a failed download, never a silently short 200 body.
+     */
+    @Test
+    void aPoolThatSaturatesMidStreamAbortsTheBodyInsteadOfTruncatingIt() throws Exception {
+        mineOne(params, engine);
+        mineOne(params, engine);
+        var s = NodeApi.servlet(eventloop, new NodeService(engine, mempool),
+            new RateLimiter(1_000_000, 60_000, 100), null, null, null, acceptingFirst(2));
+        HttpResponse response = eventloop.<HttpResponse>submit(() ->
+            s.serve(HttpRequest.get("http://x/sync?start=1&end=3").build())).get(5, TimeUnit.SECONDS);
+        assertEquals(200, response.getCode(), "the window read and the first block were on the pool");
+        ExecutionException refused = assertThrows(ExecutionException.class, () -> eventloop.<HttpResponse>submit(() ->
+            response.loadBody().map($ -> response)).get(5, TimeUnit.SECONDS),
+            "the third block is refused mid-stream: the body must fail, not end early");
+        assertInstanceOf(RejectedExecutionException.class, refused.getCause(),
+            "the body fails with the refused submission, not with some other failure");
+    }
+
+    /**
+     * API-18 — A pruned watermark is read on the pool and still answers 410 with the watermark, and
+     * a failed window read answers the generic 400. This is a status-preservation lock, not a defect
+     * proof: the same answers were given when the window was read inline on the loop.
+     */
+    @Test
+    void thePrunedWatermarkAnswers410AndAFailedReadAnswers400OnThePool() throws Exception {
+        var watermark = new AtomicLong(2);
+        var failing = new AtomicReference<Throwable>();
+        ChainEngine chain = controlledEngine(watermark, failing, new AtomicReference<>());
+        var pool = Executors.newFixedThreadPool(2, r -> {
+            Thread t = new Thread(r, "test-worker");
+            t.setDaemon(true);
+            return t;
+        });
+        try {
+            var s = NodeApi.servlet(eventloop, new NodeService(chain, new MemPool(params,
+                    new SignatureVerifier(), chain, 1000)),
+                new RateLimiter(1_000_000, 60_000, 100), null, null, null, pool);
+            HttpResponse gone = callWith(s, HttpRequest.get("http://x/sync?start=1&end=1").build());
+            assertEquals(410, gone.getCode(), "start below the watermark is GONE");
+            assertEquals(2, new JSONObject(body(gone)).getLong("prunedBelow"));
+            failing.set(new IllegalStateException("store read failed"));
+            assertEquals(400, callWith(s, HttpRequest.get("http://x/sync?start=1&end=1").build()).getCode(),
+                "a read that fails on the pool is the generic 400");
+            assertEquals(400, callWith(s, HttpRequest.get("http://x/headers?start=1&end=1").build()).getCode());
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    /**
+     * API-18 — A failed read of the first streamed element is not the generic 400: the window's status
+     * line is already out, so the body aborts exactly as it did when every element was read inline on
+     * the loop. Only the window read itself (the watermark and tip) answers 400.
+     */
+    @Test
+    void aFailedFirstStreamedReadAbortsTheBodyAfterA200() throws Exception {
+        var failingBlock = new AtomicReference<Throwable>();
+        ChainEngine chain = controlledEngine(new AtomicLong(0), new AtomicReference<>(), failingBlock);
+        var pool = Executors.newFixedThreadPool(2, r -> {
+            Thread t = new Thread(r, "test-worker");
+            t.setDaemon(true);
+            return t;
+        });
+        try {
+            var s = NodeApi.servlet(eventloop, new NodeService(chain, new MemPool(params,
+                    new SignatureVerifier(), chain, 1000)),
+                new RateLimiter(1_000_000, 60_000, 100), null, null, null, pool);
+            failingBlock.set(new IllegalStateException("block store read failed"));
+            HttpResponse response = eventloop.<HttpResponse>submit(() ->
+                s.serve(HttpRequest.get("http://x/sync?start=1&end=1").build())).get(5, TimeUnit.SECONDS);
+            assertEquals(200, response.getCode(), "the window status is sent before its first element is read");
+            ExecutionException aborted = assertThrows(ExecutionException.class, () -> eventloop.<HttpResponse>submit(() ->
+                response.loadBody().map($ -> response)).get(5, TimeUnit.SECONDS),
+                "the failed first element must abort the body, not answer a 400");
+            assertInstanceOf(IllegalStateException.class, aborted.getCause(),
+                "the body fails with the block read's own failure");
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    /**
+     * API-18 — Only a failed read is the generic 400 at the pool boundary. An Error thrown by the read
+     * on the pool fails the promise as a RuntimeException wrapping it, and is not answered as a 400
+     * here (the servlet-wide catch-all that answers every failed handler is outside this boundary).
+     */
+    @Test
+    void anErrorThrownByThePooledReadFailsThePromiseInsteadOfAnswering400() throws Exception {
+        var pool = Executors.newFixedThreadPool(2, r -> {
+            Thread t = new Thread(r, "test-worker");
+            t.setDaemon(true);
+            return t;
+        });
+        var outcome = new CompletableFuture<Object>();
+        try {
+            eventloop.execute(() -> NodeApi.<String>pooledThen(pool,
+                    () -> { throw new AssertionError("store invariant broken"); },
+                    s -> Promise.of(HttpResponse.ok200().build()))
+                .whenComplete((response, e) -> outcome.complete(e != null ? e : response)));
+            Object result = outcome.get(5, TimeUnit.SECONDS);
+            assertInstanceOf(RuntimeException.class, result, "an Error on the pool must fail the promise");
+            assertInstanceOf(AssertionError.class, ((Throwable) result).getCause());
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    /** An engine over an in-memory chain whose watermark, failing reads and failing block reads the test sets; the boot reads are never failed. */
+    private ChainEngine controlledEngine(AtomicLong watermark, AtomicReference<Throwable> failing,
+                                         AtomicReference<Throwable> failingBlock) {
+        ChainStore real = new InMemoryChainStore();
+        ChainStore store = (ChainStore) Proxy.newProxyInstance(ChainStore.class.getClassLoader(),
+            new Class<?>[] {ChainStore.class}, (proxy, method, args) -> {
+                boolean read = method.getName().equals("height") || method.getName().equals("prunedBelow");
+                if (failing.get() != null && read) {
+                    throw failing.get();
+                }
+                if (failingBlock.get() != null && method.getName().equals("blockAt")) {
+                    throw failingBlock.get();
+                }
+                if (method.getName().equals("prunedBelow") && method.getParameterCount() == 0) {
+                    return watermark.get();
+                }
+                try {
+                    return method.invoke(real, args);
+                } catch (InvocationTargetException e) {
+                    throw e.getCause();
+                }
+            });
+        return ChainEngine.boot(params, TestNodeStores.mixing(new InMemoryLedger(), store),
+                new LedgerSnapshot("test", 0, params.chainId()))
+            .clock(clock::get).verifier(new SignatureVerifier()).build();
+    }
+
+    /** An executor that runs the first {@code accepted} tasks inline and refuses the rest, like a pool saturating mid-request. */
+    private static java.util.concurrent.Executor acceptingFirst(int accepted) {
+        var taken = new AtomicInteger();
+        return task -> {
+            if (taken.getAndIncrement() >= accepted) {
+                throw new RejectedExecutionException();
+            }
+            task.run();
+        };
+    }
+
+    /** The status of {@code pathAndQuery} served on the loop, without loading the body. */
+    private int statusOf(io.activej.http.AsyncServlet s, String pathAndQuery) throws Exception {
+        return eventloop.<Integer>submit(() ->
+            s.serve(HttpRequest.get("http://x" + pathAndQuery).build()).map(HttpResponse::getCode))
+            .get(5, TimeUnit.SECONDS);
+    }
+
+    private Future<HttpResponse> serveOnLoop(io.activej.http.AsyncServlet s, String pathAndQuery) {
+        return eventloop.<HttpResponse>submit(() -> s.serve(HttpRequest.get("http://x" + pathAndQuery).build())
+            .then(resp -> resp.loadBody().map($ -> resp)));
     }
 
     @Test

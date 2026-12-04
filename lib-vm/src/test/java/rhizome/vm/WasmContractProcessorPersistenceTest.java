@@ -19,7 +19,9 @@ import org.junit.jupiter.api.Test;
 import rhizome.core.blockchain.ContractApi;
 import rhizome.core.blockchain.ContractProcessor;
 import rhizome.core.blockchain.ContractStateSource;
+import rhizome.core.blockchain.Contracts;
 import rhizome.core.ledger.PublicAddress;
+import rhizome.core.state.PruneCadence;
 import rhizome.core.transaction.TransactionKind;
 
 /**
@@ -59,6 +61,8 @@ class WasmContractProcessorPersistenceTest {
         int applyBlockCalls;
         int revertBlockCalls;
         int directWrites; // per-op mutations that bypassed the atomic block API
+        int pointDeletes; // deleteJournal + deleteReceipts: one synced delete each on a durable store
+        int rangeDeletes; // pruneThrough: one range delete for every journal and receipt it covers
 
         @Override public byte[] getCode(PublicAddress contract) {
             return delegate.getCode(contract);
@@ -97,6 +101,7 @@ class WasmContractProcessorPersistenceTest {
         }
 
         @Override public void deleteJournal(long height) {
+            pointDeletes++;
             journals.remove(height);
         }
 
@@ -109,7 +114,14 @@ class WasmContractProcessorPersistenceTest {
         }
 
         @Override public void deleteReceipts(long height) {
+            pointDeletes++;
             receipts.remove(height);
+        }
+
+        @Override public void pruneThrough(long maxHeight) {
+            rangeDeletes++;
+            journals.keySet().removeIf(h -> h <= maxHeight);
+            receipts.keySet().removeIf(h -> h <= maxHeight);
         }
 
         @Override public void applyBlock(long height, List<StorageChange> changes) {
@@ -237,6 +249,32 @@ class WasmContractProcessorPersistenceTest {
     }
 
     @Test
+    void theFirstPruneAfterALongReorgWindowIsOneRangeDeleteNotOnePointDeletePerHeight() {
+        // A reorg window suspends the prunes, so the RAM maps and the durable columns hold every
+        // height it applied (up to MAX_HEADER_WINDOW). The first block applied after it prunes them
+        // all at once: the interval range delete is due and covers every durable row, so the
+        // per-height synced deletes — one per retained height, under the engine lock — are skipped.
+        DurableTestStore store = new DurableTestStore();
+        WasmContractProcessor processor = new WasmContractProcessor(new WasmVm(), store, 3);
+        long tip = 3 + 2 * PruneCadence.INTERVAL;
+        for (long h = 1; h <= tip; h++) {
+            processor.begin();
+            processor.run(PublicAddress.random(), TransactionKind.DEPLOY,
+                PublicAddress.empty(), COUNTER, 0, GAS_LIMIT, 0);
+            processor.commit(h); // no pruneToChainTip: the window is open
+        }
+        assertEquals(tip, store.journals.size());
+
+        processor.pruneToChainTip(tip);
+
+        assertEquals(Set.of(tip - 2, tip - 1, tip), store.journals.keySet(), "back to retainDepth journals");
+        assertEquals(Set.of(tip - 2, tip - 1, tip), store.receipts.keySet(), "and retainDepth receipts");
+        assertEquals(1, store.rangeDeletes, "one range delete covers the whole backlog");
+        assertEquals(0, store.pointDeletes, "no per-height delete is paid on top of it");
+        assertEquals(List.of(), processor.receipts(tip - 3), "a pruned height serves no receipts");
+    }
+
+    @Test
     void aRevertedCommitPrunesNothing() {
         // The stampStateRoot dry run commits a candidate at tip+1 and reverts it within the same
         // engine critical section, so a prune keyed on commit heights runs one ahead of the chain
@@ -345,6 +383,76 @@ class WasmContractProcessorPersistenceTest {
             PublicAddress.empty(), COUNTER, 0, GAS_LIMIT, 0);
         assertFalse(second.success());
         assertTrue(second.error().contains("collision"), second.error());
+    }
+
+    // ---- intrinsic CALL gas carries the input bytes ----
+    // The pool ranks a CALL by the gas price it pays per byte and a block pays the miner gasUsed ×
+    // gasPrice, so the input bytes must be in gasUsed or the rate the pool ranks by is never paid.
+
+    /** A fresh store holding the counter (it ignores its input) at the address the deploy derived. */
+    private record DeployedCounter(WasmContractProcessor processor, InMemoryContractStore store,
+                                   PublicAddress address) {
+        static DeployedCounter fresh() {
+            InMemoryContractStore store = new InMemoryContractStore();
+            WasmContractProcessor processor = new WasmContractProcessor(new WasmVm(), store);
+            PublicAddress deployer = PublicAddress.random();
+            processor.begin();
+            processor.run(deployer, TransactionKind.DEPLOY, PublicAddress.empty(), COUNTER, 0, GAS_LIMIT, 0);
+            processor.commit(1);
+            processor.begin();
+            return new DeployedCounter(processor, store, Contracts.deriveAddress(deployer, 0));
+        }
+
+        ContractProcessor.ContractResult call(byte[] input, long gasLimit) {
+            return processor.run(PublicAddress.random(), TransactionKind.CALL, address, input, 0, gasLimit, 1);
+        }
+    }
+
+    @Test
+    void aCallPaysTheIntrinsicGasPerInputByteToARealContract() {
+        // Two calls differing only in input length differ in gas by exactly the extra bytes (fresh
+        // state each time: a second counter call would read the stored value and cost more).
+        int n = 1000;
+        var empty = DeployedCounter.fresh().call(new byte[0], GAS_LIMIT);
+        var big = DeployedCounter.fresh().call(new byte[n], GAS_LIMIT);
+        assertTrue(empty.success() && big.success(), "both calls complete");
+        assertEquals((long) n * GasSchedule.PER_BYTE, big.gasUsed() - empty.gasUsed(),
+            "a top-level CALL must pay PER_BYTE for every input byte, as a nested call does");
+    }
+
+    @Test
+    void aLargeCallToAnAddressWithNoContractPaysCallBasePlusItsInputBytes() {
+        // The attack shape: a 128 KiB payload that reverts at once used to pay the flat 500 gas.
+        int n = 128 * 1024;
+        var processor = new WasmContractProcessor(new WasmVm(), new InMemoryContractStore());
+        processor.begin();
+        var result = processor.run(PublicAddress.random(), TransactionKind.CALL,
+            PublicAddress.random(), new byte[n], 0, GAS_LIMIT, 0);
+        assertEquals(ContractProcessor.ContractResult.Status.REVERTED, result.status(), "no contract at the address");
+        assertEquals(GasSchedule.CALL_BASE + (long) n * GasSchedule.PER_BYTE, result.gasUsed(),
+            "an instant reverter still pays for the bytes it made every node carry");
+    }
+
+    @Test
+    void aCallWhoseGasLimitDoesNotCoverItsInputBytesIsOutOfGasAndChangesNothing() {
+        // The input is large enough that the limit is far above anything the call itself would use,
+        // so only the intrinsic charge can be what refuses it.
+        int n = 128 * 1024;
+        long intrinsic = GasSchedule.CALL_BASE + (long) n * GasSchedule.PER_BYTE;
+        DeployedCounter c = DeployedCounter.fresh();
+        var below = c.call(new byte[n], intrinsic - 1);
+        assertEquals(ContractProcessor.ContractResult.Status.OUT_OF_GAS, below.status(),
+            "the intrinsic charge is not covered");
+        assertEquals(intrinsic - 1, below.gasUsed(), "the whole limit is consumed, never more");
+        c.processor().commit(2);
+        assertNull(c.store().getStorage(c.address(), new byte[] {0}), "an out-of-gas call writes nothing");
+
+        // At exactly the intrinsic cost the call gets past the charge (it then runs out of gas in
+        // the module itself), so the boundary sits on the sum and not before it.
+        var at = DeployedCounter.fresh().call(new byte[n], intrinsic);
+        assertEquals(intrinsic, at.gasUsed(), "gas is capped at the limit");
+        assertFalse("out of gas for call".equals(at.error()),
+            "a limit equal to the intrinsic cost is not refused by the intrinsic charge");
     }
 
     // ---- bounded event-log retention (audit: RAM retention of logs) ----

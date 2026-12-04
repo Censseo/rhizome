@@ -36,12 +36,14 @@ fact that this money is worthless outside a test network.
 from __future__ import annotations
 
 import argparse
+import collections
 import hashlib
 import http.server
 import ipaddress
 import json
 import os
 import secrets
+import socket
 import stat
 import subprocess
 import sys
@@ -57,8 +59,8 @@ from pathlib import Path
 
 # Mirrors rhizome.core.common.Constants.DECIMAL_SCALE_FACTOR — this process is stdlib-only
 # Python and cannot import the Java constant, so the value is copied here instead (same
-# category of checked mirror as scripts/local-testnet/profiles/*.env). 1 PDN == 10000 base
-# units; PDN amounts finer than that are rejected rather than silently truncated.
+# category of checked mirror as scripts/local-testnet/profiles/*.env). 1 RHZ == 10000 base
+# units; RHZ amounts finer than that are rejected rather than silently truncated.
 DECIMAL_SCALE_FACTOR = 10000
 
 MAX_DRIP_BODY_BYTES = 4096
@@ -66,9 +68,36 @@ MAX_SOLUTION_LEN = 64
 MAX_NONCE_LEN = 64
 MAX_ADDRESS_LEN = 64  # the wire format is 50 hex chars; a little slack before the hard reject
 
+# A client that stalls mid-request (slow-loris) is dropped after this many seconds, freeing its
+# thread: the whole read of one request (request line, headers, body) must finish within it. The
+# faucet's own requests are short, so a generous bound costs nothing.
+CLIENT_SOCKET_TIMEOUT_SECONDS = 10
+# How long a drip the node has not confirmed keeps the faucet's own nonce counter ahead of the
+# node's, in block intervals of the network served. Past that age the node has most likely dropped
+# it (restart, pool eviction, parked-TTL), so the counter is reset to the node's. A drip that is
+# merely waiting for its block is never reset early.
+PENDING_NONCE_BLOCK_INTERVALS = 6
+# Mirrors NetworkParameters' desiredBlockTimeSec per profile (this process is stdlib-only, see
+# DECIMAL_SCALE_FACTOR); the key set is the names NetworkParameters.byName accepts.
+NETWORK_BLOCK_TIME_SECONDS = {"mainnet": 5, "testnet": 90, "devnet": 5, "staging": 5}
+NETWORKS = tuple(NETWORK_BLOCK_TIME_SECONDS)
+HEX_LITERAL_CHARS = frozenset("0123456789abcdefABCDEF:.")
+
+
+def pending_nonce_ttl_seconds(network: str | None) -> float:
+    """The pending-drip bound for `network`. With no network named, the longest one applies: a
+    spurious 503 after a dropped drip is the safer error than a reset that collides."""
+    block = NETWORK_BLOCK_TIME_SECONDS.get(network, max(NETWORK_BLOCK_TIME_SECONDS.values()))
+    return PENDING_NONCE_BLOCK_INTERVALS * block
+
 
 def today() -> str:
     return datetime.now(timezone.utc).date().isoformat()
+
+
+def address_checksum(version_and_body: bytes) -> bytes:
+    """SHA256(SHA256(version||body))[0:4]: the trailing checksum of PublicAddress."""
+    return hashlib.sha256(hashlib.sha256(version_and_body).digest()).digest()[:4]
 
 
 def is_valid_address(addr: str) -> bool:
@@ -85,8 +114,7 @@ def is_valid_address(addr: str) -> bool:
     if len(raw) != 25:
         return False
     body, checksum = raw[:21], raw[21:]
-    expected = hashlib.sha256(hashlib.sha256(body).digest()).digest()[:4]
-    return checksum == expected
+    return checksum == address_checksum(body)
 
 
 def leading_zero_bits(digest: bytes) -> int:
@@ -104,25 +132,29 @@ def pow_digest(nonce: str, solution: str) -> bytes:
     return hashlib.sha256(f"{nonce}:{solution}".encode("utf-8")).digest()
 
 
-def pdn_to_base_units(pdn_text: str, flag_name: str) -> int:
+def rhz_to_base_units(rhz_text: str, flag_name: str) -> int:
     try:
-        amount = Decimal(pdn_text)
+        amount = Decimal(rhz_text)
     except InvalidOperation:
-        raise SystemExit(f"faucet: invalid {flag_name} PDN amount: {pdn_text!r}")
+        raise SystemExit(f"faucet: invalid {flag_name} RHZ amount: {rhz_text!r}")
     if amount < 0:
-        raise SystemExit(f"faucet: {flag_name} must not be negative: {pdn_text!r}")
+        raise SystemExit(f"faucet: {flag_name} must not be negative: {rhz_text!r}")
     scaled = amount * DECIMAL_SCALE_FACTOR
     if scaled != scaled.to_integral_value():
         raise SystemExit(
             f"faucet: {flag_name} is finer than a base unit (scale {DECIMAL_SCALE_FACTOR}): "
-            f"{pdn_text!r}")
+            f"{rhz_text!r}")
     return int(scaled)
 
 
+# C0, DEL and C1 (U+0080..U+009F) -> a visible \xNN escape, for text written to the log.
+_LOG_ESCAPES = str.maketrans({c: f"\\x{c:02x}" for c in (*range(0x20), *range(0x7F, 0xA0))})
+
+
 def sanitize(text: str | None, limit: int = 300) -> str:
-    """The wallet CLI's stdout/stderr is logged and echoed in /drip error bodies; strip control
-    characters (log/terminal injection from whatever the node happened to say) and cap the
-    length rather than trust it."""
+    """The wallet CLI's stdout/stderr is logged (and, on success only, echoed in the /drip body);
+    strip control characters (log/terminal injection from whatever the node happened to say) and
+    cap the length rather than trust it."""
     if not text:
         return ""
     cleaned = "".join(ch if ch.isprintable() else " " for ch in text)
@@ -135,8 +167,9 @@ def sanitize(text: str | None, limit: int = 300) -> str:
 # restart would fail to parse or (worse) silently treat as empty and hand out a fresh budget.
 # --------------------------------------------------------------------------------------------
 class FaucetState:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, clock=time.time):
         self.path = path
+        self.clock = clock
         self._lock = threading.Lock()
         self._data = self._load()
 
@@ -182,7 +215,7 @@ class FaucetState:
             last = self._data["cooldowns"].get(address)
             if last is None:
                 return 0.0
-            return max(0.0, cooldown_seconds - (time.time() - last))
+            return max(0.0, cooldown_seconds - (self.clock() - last))
 
     def ip_remaining_today(self, ip: str, ip_daily_cap: int) -> int:
         with self._lock:
@@ -197,15 +230,25 @@ class FaucetState:
             self._roll_daily_locked()
             return max(0, daily_budget_base_units - int(self._data["dailyBudget"]["spentBaseUnits"]))
 
-    def record_drip(self, address: str, ip: str, amount_base_units: int) -> None:
+    def record_drip(self, address: str, ip: str, amount_base_units: int,
+                    cooldown_seconds: int) -> None:
         """Called ONLY after the wallet CLI has reported SUCCESS — a drip that never reached the
         chain must never start a cooldown or spend budget. Cooldown, per-IP count and the daily
         spend move together in one locked, persisted write, so a crash right after the on-chain
-        transfer costs at worst one ungoverned drip, never a torn state file."""
+        transfer costs at worst one ungoverned drip, never a torn state file. Entries that can no
+        longer affect a decision (cooldowns that have run out, IP counts from an earlier day) are
+        dropped here, so the state file cannot grow without bound."""
         with self._lock:
             self._roll_daily_locked()
-            self._data["cooldowns"][address] = time.time()
-            usage = self._data["ipUsage"].setdefault(ip, {"date": today(), "count": 0})
+            now = self.clock()
+            cooldowns = self._data["cooldowns"]
+            for expired in [a for a, last in cooldowns.items() if now - last >= cooldown_seconds]:
+                del cooldowns[expired]
+            ip_usage = self._data["ipUsage"]
+            for stale in [k for k, u in ip_usage.items() if u.get("date") != today()]:
+                del ip_usage[stale]
+            cooldowns[address] = now
+            usage = ip_usage.setdefault(ip, {"date": today(), "count": 0})
             if usage.get("date") != today():
                 usage["date"] = today()
                 usage["count"] = 0
@@ -220,24 +263,41 @@ class FaucetState:
 # minutes means a restart losing outstanding challenges is a non-event — the client just asks
 # for a new one). Single-use: consume() deletes the entry, so a solved challenge cannot fund two
 # drips no matter how many times the same solution is replayed.
+#
+# /challenge is unauthenticated and unthrottled, so the store is capped: at the cap issue()
+# refuses (the handler answers 503) rather than grow with the request rate.
 # --------------------------------------------------------------------------------------------
+MAX_OUTSTANDING_CHALLENGES = 4096
+
+
 class ChallengeStore:
-    def __init__(self, difficulty_bits: int, ttl_seconds: int):
+    def __init__(self, difficulty_bits: int, ttl_seconds: int,
+                 max_outstanding: int = MAX_OUTSTANDING_CHALLENGES, clock=time.time):
         self.difficulty_bits = difficulty_bits
         self.ttl_seconds = ttl_seconds
+        self.max_outstanding = max_outstanding
+        self.clock = clock
         self._lock = threading.Lock()
-        self._issued: dict[str, float] = {}  # nonce -> expires_at
+        # nonce -> expires_at, oldest first: one fixed TTL means insertion order is expiry order.
+        self._issued: collections.OrderedDict[str, float] = collections.OrderedDict()
 
     def _purge_expired_locked(self) -> None:
-        now = time.time()
-        for nonce in [n for n, exp in self._issued.items() if exp <= now]:
-            del self._issued[nonce]
+        # The expired entries are a prefix: stop at the first live one instead of scanning the
+        # whole store on every call (a flood must not turn each request into an O(n) walk).
+        now = self.clock()
+        while self._issued:
+            oldest = next(iter(self._issued))
+            if self._issued[oldest] > now:
+                break
+            del self._issued[oldest]
 
-    def issue(self) -> tuple[str, float]:
+    def issue(self) -> tuple[str, float] | None:
         with self._lock:
             self._purge_expired_locked()
+            if len(self._issued) >= self.max_outstanding:
+                return None
             nonce = secrets.token_hex(16)
-            expires_at = time.time() + self.ttl_seconds
+            expires_at = self.clock() + self.ttl_seconds
             self._issued[nonce] = expires_at
             return nonce, expires_at
 
@@ -248,7 +308,9 @@ class ChallengeStore:
             return False
         with self._lock:
             self._purge_expired_locked()
-            if nonce not in self._issued:
+            # Checked per entry too: after a backwards clock step an expired entry can sit
+            # behind a live one, out of the purged prefix.
+            if self._issued.get(nonce, 0.0) <= self.clock():
                 return False
             if leading_zero_bits(pow_digest(nonce, solution)) < self.difficulty_bits:
                 return False
@@ -263,9 +325,9 @@ class Config:
     passphrase_file: Path | None
     wallet_bin: Path
     state_file: Path
-    drip_pdn: str
+    drip_rhz: str
     drip_base_units: int
-    fee_pdn: str
+    fee_rhz: str
     cooldown_seconds: int
     ip_daily_cap: int
     daily_budget_base_units: int
@@ -276,31 +338,79 @@ class Config:
     host: str
     port: int
     trust_xff: bool
+    network: str | None = None  # passed to `send --network`; None leaves the wallet's TOFU rule
+
+
+def cap_key(ip: str) -> str:
+    """The unit the per-IP cap counts. An IPv4 address is its own unit; an IPv6 address is its
+    /64, the allocation one subscriber typically holds, so rotating inside it cannot reset the
+    cap. Text that is not an IP address is returned unchanged."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if addr.version == 6 and addr.ipv4_mapped is not None:
+        return str(addr.ipv4_mapped)
+    if addr.version == 6:
+        return str(ipaddress.IPv6Network((int(addr), 64), strict=False))
+    return str(addr)
+
+
+def xff_hop_address(hop: str) -> str | None:
+    """An X-Forwarded-For hop as the IP literal it names, or None. Parses exactly as the node's
+    NodeApi.resolveXffHop does: an IPv6 literal, optionally bracketed, with no zone id; or a
+    dotted quad of one to three decimal digits per octet, so 010.0.0.1 is 10.0.0.1. A name, a
+    bracketed IPv4 or an octet over 255 is not an address and is never resolved."""
+    if ":" in hop:
+        inner = hop[1:-1] if hop.startswith("[") and hop.endswith("]") else hop
+        if not inner or any(c not in HEX_LITERAL_CHARS for c in inner):
+            return None
+        try:
+            return str(ipaddress.IPv6Address(inner))
+        except ValueError:
+            return None
+    octets = hop.split(".")
+    if len(octets) != 4 or not all(o and len(o) <= 3 and all(c in "0123456789" for c in o)
+                                   for o in octets):
+        return None
+    values = [int(o) for o in octets]
+    if any(v > 255 for v in values):
+        return None
+    return str(ipaddress.IPv4Address(bytes(values)))
 
 
 def client_ip(socket_ip: str, xff_values: list[str], trust_xff: bool) -> str:
-    """Per-IP cap key. With trust_xff, the RIGHT-most X-Forwarded-For entry is used: a reverse
-    proxy appends the address it saw, so the left-most entries are client-supplied and forgeable.
-    Falls back to the socket peer when the header is absent or its last entry is not an IP."""
-    if not trust_xff or not xff_values:
-        return socket_ip
-    last = ",".join(xff_values).split(",")[-1].strip()
-    try:
-        return str(ipaddress.ip_address(last))
-    except ValueError:
-        return socket_ip
+    """Per-IP cap key (see cap_key). With trust_xff, the RIGHT-most X-Forwarded-For entry is
+    used: a reverse proxy appends the address it saw, so the left-most entries are
+    client-supplied and forgeable. Falls back to the socket peer when the header is absent or
+    its last entry is not an IP literal (see xff_hop_address), as the node's RHIZOME_TRUST_XFF
+    does."""
+    if trust_xff and xff_values:
+        hop = xff_hop_address(",".join(xff_values).split(",")[-1].strip())
+        if hop is not None:
+            return cap_key(hop)
+    return cap_key(socket_ip)
 
 
 class Faucet:
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, clock=time.time):
         self.config = config
-        self.state = FaucetState(config.state_file)
+        self.clock = clock
+        self.state = FaucetState(config.state_file, clock)
         self.challenges = ChallengeStore(config.pow_difficulty_bits, config.pow_ttl_seconds)
         # Serializes the whole check-then-submit-then-persist sequence: the wallet CLI reads the
         # faucet account's next nonce from the node and signs against it, so two drips racing
         # each other could sign the same nonce twice. One lock, held for the full drip(), makes
         # every drip strictly sequential — acceptable for a faucet, not for a busy node.
         self._drip_lock = threading.Lock()
+        # Nonces this process submitted that the node has not confirmed yet, mapped to their submit
+        # time. Drips landing in one block must not sign the same nonce, but the node reports only
+        # the confirmed nonce, so the faucet signs one past its own pending drips. Guarded by
+        # _drip_lock. Aged on a monotonic clock, so an NTP step cannot make a drip look young or
+        # old; the attribute is the injection point for tests.
+        self._pending: dict[int, float] = {}
+        self.monotonic = time.monotonic
+        self.pending_ttl = pending_nonce_ttl_seconds(config.network)
         self.faucet_address = self._probe_faucet_address()
 
     def _probe_faucet_address(self) -> str | None:
@@ -320,6 +430,28 @@ class Faucet:
             return None
         return proc.stdout.strip() or None
 
+    def _read_next_nonce(self) -> int | None:
+        if self.faucet_address is None:
+            # The startup probe may have failed transiently: retry it before giving up.
+            self.faucet_address = self._probe_faucet_address()
+            if self.faucet_address is None:
+                return None
+        argv = [str(self.config.wallet_bin), "balance", self.config.node_url, self.faucet_address]
+        try:
+            proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
+                                   text=True, timeout=self.config.wallet_timeout_seconds)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if proc.returncode != 0:
+            return None
+        for line in proc.stdout.splitlines():
+            if line.startswith("nextNonce: "):
+                try:
+                    return int(line[len("nextNonce: "):])
+                except ValueError:
+                    return None
+        return None
+
     def _node_reachable(self) -> bool:
         try:
             req = urllib.request.Request(self.config.node_url.rstrip("/") + "/stats",
@@ -329,9 +461,23 @@ class Faucet:
         except (urllib.error.URLError, OSError, ValueError):
             return False
 
-    def _wallet_send(self, address: str) -> tuple[bool, str]:
+    def _plan_nonce(self, confirmed: int) -> tuple[int, dict[int, float]]:
+        """The nonce for the next drip, given the node's confirmed next nonce, and the pending map
+        that holds if that drip is sent. Pure: nothing is committed until the send succeeds (see
+        drip). Pending drips the node has confirmed are dropped. The oldest remaining one carries
+        the chain, since the node cannot mine a later nonce before it: once it is past pending_ttl
+        the node has most likely lost the chain, and the counter falls back to the node's."""
+        live = {n: t for n, t in self._pending.items() if n >= confirmed}
+        if not live or self.monotonic() - live[min(live)] > self.pending_ttl:
+            return confirmed, {}
+        return max(live) + 1, live
+
+    def _wallet_send(self, address: str, nonce: int) -> tuple[bool, str]:
         argv = [str(self.config.wallet_bin), "send", self.config.node_url,
-                str(self.config.key_file), address, self.config.drip_pdn, self.config.fee_pdn]
+                str(self.config.key_file), address, self.config.drip_rhz, self.config.fee_rhz]
+        if self.config.network:
+            argv += ["--network", self.config.network]
+        argv += ["--nonce", str(nonce)]
         if self.config.passphrase_file:
             argv += ["--passphrase-file", str(self.config.passphrase_file)]
         try:
@@ -365,10 +511,21 @@ class Faucet:
                              "dailyBudgetRemainingBaseUnits": remaining}
             if not self._node_reachable():
                 return 503, {"error": "faucet's node is unreachable"}
-            ok, detail = self._wallet_send(address)
+            confirmed = self._read_next_nonce()
+            if confirmed is None:
+                return 503, {"error": "faucet's nonce could not be read from the node"}
+            nonce, kept = self._plan_nonce(confirmed)
+            ok, detail = self._wallet_send(address, nonce)
             if not ok:
-                return 503, {"error": "transfer failed", "detail": detail}
-            self.state.record_drip(address, ip, self.config.drip_base_units)
+                # Nothing is recorded as pending, and the pending map is left as it was: the
+                # next drip plans from the same state.
+                # The wallet's message (key-file path, credentials directory, node URL, JVM text)
+                # is for the operator's journal, never for an anonymous client.
+                print(f"faucet: transfer to {address} failed: {detail}", file=sys.stderr)
+                return 503, {"error": "transfer failed"}
+            self._pending = {**kept, nonce: self.monotonic()}
+            self.state.record_drip(address, ip, self.config.drip_base_units,
+                                   self.config.cooldown_seconds)
             return 200, {"status": "SUCCESS", "amountBaseUnits": self.config.drip_base_units,
                          "detail": detail}
 
@@ -434,7 +591,9 @@ document.getElementById('go').addEventListener('click', async () => {
   button.disabled = true;
   try {
     out.textContent = 'fetching challenge...';
-    const challenge = await (await fetch('/challenge')).json();
+    const challengeResp = await fetch('/challenge');
+    const challenge = await challengeResp.json().catch(() => ({}));
+    if (!challengeResp.ok) { out.textContent = `HTTP ${challengeResp.status}: ${JSON.stringify(challenge)}`; return; }
     out.textContent = `solving proof of work (${challenge.difficultyBits} bits)...`;
     let solution = 0, digest, bits;
     const started = performance.now();
@@ -463,13 +622,44 @@ document.getElementById('go').addEventListener('click', async () => {
 """
 
 
-def make_handler(faucet: Faucet):
+def make_handler(faucet: Faucet, socket_timeout: float = CLIENT_SOCKET_TIMEOUT_SECONDS):
     class Handler(http.server.BaseHTTPRequestHandler):
         server_version = "RhizomeFaucet/1"
         protocol_version = "HTTP/1.1"
 
+        timeout = socket_timeout  # StreamRequestHandler applies it to the socket
+
+        def handle_one_request(self):
+            # The per-read timeout alone lets a client trickle one byte per interval and hold the
+            # thread for ever. The read of one request (request line, headers, body) therefore
+            # gets one total deadline; _end_read() disarms it before the drip, so the wallet CLI
+            # is never cut off by it.
+            self._read_cut = False
+            self._read_deadline = threading.Timer(socket_timeout, self._abort_read)
+            self._read_deadline.daemon = True
+            self._read_deadline.start()
+            try:
+                super().handle_one_request()
+            finally:
+                self._read_deadline.cancel()
+
+        def _abort_read(self):
+            self._read_cut = True
+            self.close_connection = True
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # already gone
+
+        def _end_read(self) -> bool:
+            """Called once the request's bytes are in. False if the read deadline cut them short."""
+            self._read_deadline.cancel()
+            return not self._read_cut
+
         def log_message(self, fmt, *args):  # noqa: A003 - stdlib override signature
-            sys.stderr.write(f"{self.address_string()} - {fmt % args}\n")
+            # The request line is client-controlled and decoded as latin-1, so a raw 0x9B reaches
+            # here as U+009B (CSI to some terminals): escape C0, DEL and C1 before it hits stderr.
+            sys.stderr.write(f"{self.address_string()} - {(fmt % args).translate(_LOG_ESCAPES)}\n")
 
         def _send_json(self, code: int, obj: dict) -> None:
             body = json.dumps(obj).encode("utf-8")
@@ -495,10 +685,16 @@ def make_handler(faucet: Faucet):
 
         def do_GET(self):  # noqa: A003 - stdlib override signature
             path = urllib.parse.urlsplit(self.path).path
+            if not self._end_read():
+                return
             if path == "/":
                 self._send_html()
             elif path == "/challenge":
-                nonce, expires_at = faucet.challenges.issue()
+                issued = faucet.challenges.issue()
+                if issued is None:
+                    self._send_json(503, {"error": "busy, retry shortly"})
+                    return
+                nonce, expires_at = issued
                 self._send_json(200, {
                     "nonce": nonce,
                     "difficultyBits": faucet.config.pow_difficulty_bits,
@@ -528,6 +724,8 @@ def make_handler(faucet: Faucet):
                 self._send_json(400, {"error": "body too large"})
                 return
             raw = self.rfile.read(length)
+            if not self._end_read():
+                return
             try:
                 payload = json.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, ValueError):
@@ -580,6 +778,10 @@ def build_config(args: argparse.Namespace) -> Config:
     if passphrase_file and not passphrase_file.is_file():
         raise SystemExit(f"faucet: --passphrase-file {passphrase_file} does not exist")
 
+    if args.network is None:
+        print("faucet: WARNING --network is not set: the wallet refuses an unpinned key's first "
+              "send without it (set --network or RHIZOME_FAUCET_NETWORK)", file=sys.stderr)
+
     if args.pow_difficulty_bits < 0 or args.pow_difficulty_bits > 64:
         raise SystemExit("faucet: --pow-difficulty-bits must be between 0 and 64")
     if args.cooldown_seconds < 0:
@@ -589,15 +791,15 @@ def build_config(args: argparse.Namespace) -> Config:
     if args.pow_ttl_seconds <= 0:
         raise SystemExit("faucet: --pow-ttl-seconds must be positive")
 
-    drip_base_units = pdn_to_base_units(args.drip_pdn, "--drip-pdn")
+    drip_base_units = rhz_to_base_units(args.drip_rhz, "--drip-rhz")
     if drip_base_units <= 0:
-        raise SystemExit("faucet: --drip-pdn must be positive")
-    fee_base_units = pdn_to_base_units(args.fee_pdn, "--fee-pdn")
-    daily_budget_base_units = pdn_to_base_units(args.daily_budget_pdn, "--daily-budget-pdn")
+        raise SystemExit("faucet: --drip-rhz must be positive")
+    fee_base_units = rhz_to_base_units(args.fee_rhz, "--fee-rhz")
+    daily_budget_base_units = rhz_to_base_units(args.daily_budget_rhz, "--daily-budget-rhz")
     if daily_budget_base_units < drip_base_units:
-        raise SystemExit("faucet: --daily-budget-pdn is smaller than a single --drip-pdn — "
+        raise SystemExit("faucet: --daily-budget-rhz is smaller than a single --drip-rhz — "
                           "the faucet could never complete one drip")
-    del fee_base_units  # validated only; the wallet CLI is given the PDN text directly
+    del fee_base_units  # validated only; the wallet CLI is given the RHZ text directly
 
     return Config(
         node_url=args.node_url.rstrip("/"),
@@ -605,9 +807,9 @@ def build_config(args: argparse.Namespace) -> Config:
         passphrase_file=passphrase_file,
         wallet_bin=wallet_bin,
         state_file=Path(args.state_file).expanduser(),
-        drip_pdn=args.drip_pdn,
+        drip_rhz=args.drip_rhz,
         drip_base_units=drip_base_units,
-        fee_pdn=args.fee_pdn,
+        fee_rhz=args.fee_rhz,
         cooldown_seconds=args.cooldown_seconds,
         ip_daily_cap=args.ip_daily_cap,
         daily_budget_base_units=daily_budget_base_units,
@@ -618,7 +820,20 @@ def build_config(args: argparse.Namespace) -> Config:
         host=args.host,
         port=args.port,
         trust_xff=args.trust_xff,
+        network=args.network,
     )
+
+
+def env_flag(name: str) -> bool:
+    """A boolean environment switch, read like the node's: exactly true or false (case-insensitive,
+    surrounding whitespace ignored); unset or blank is false; anything else is refused by name."""
+    raw = os.environ.get(name, "")
+    value = raw.strip().lower()
+    if value in ("", "false"):
+        return False
+    if value == "true":
+        return True
+    raise SystemExit(f"faucet: {name} must be true or false, was: {raw!r}")
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -645,18 +860,18 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--state-file", default=env("RHIZOME_FAUCET_STATE_FILE", str(default_state_file)),
                    help="JSON file the faucet persists cooldowns/budget to (read at startup, "
                         "written after every successful drip)")
-    p.add_argument("--drip-pdn", default=env("RHIZOME_FAUCET_DRIP_PDN", "1"),
-                   help="amount handed out per successful drip, in PDN")
-    p.add_argument("--fee-pdn", default=env("RHIZOME_FAUCET_FEE_PDN", "0.001"),
-                   help="transaction fee attached to each drip, in PDN; MUST be at least the "
-                        "target network's minFee (staging: 10 base units = 0.001 PDN; devnet: 0)")
+    p.add_argument("--drip-rhz", default=env("RHIZOME_FAUCET_DRIP_RHZ", "1"),
+                   help="amount handed out per successful drip, in RHZ")
+    p.add_argument("--fee-rhz", default=env("RHIZOME_FAUCET_FEE_RHZ", "0.001"),
+                   help="transaction fee attached to each drip, in RHZ; MUST be at least the "
+                        "target network's minFee (staging: 10 base units = 0.001 RHZ; devnet: 0)")
     p.add_argument("--cooldown-seconds", type=int,
                    default=int(env("RHIZOME_FAUCET_COOLDOWN_SECONDS", "3600")),
                    help="minimum time between two drips to the same address")
     p.add_argument("--ip-daily-cap", type=int, default=int(env("RHIZOME_FAUCET_IP_DAILY_CAP", "5")),
                    help="maximum successful drips per source IP per UTC day")
-    p.add_argument("--daily-budget-pdn", default=env("RHIZOME_FAUCET_DAILY_BUDGET_PDN", "500"),
-                   help="hard stop: total PDN this faucet will hand out per UTC day")
+    p.add_argument("--daily-budget-rhz", default=env("RHIZOME_FAUCET_DAILY_BUDGET_RHZ", "500"),
+                   help="hard stop: total RHZ this faucet will hand out per UTC day")
     p.add_argument("--pow-difficulty-bits", type=int,
                    default=int(env("RHIZOME_FAUCET_POW_DIFFICULTY_BITS", "18")),
                    help="hashcash-style difficulty, in bits of required leading zeros "
@@ -675,13 +890,19 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                         "should be exposed deliberately, e.g. behind a reverse proxy, not by "
                         "accident)")
     p.add_argument("--port", type=int, default=int(env("RHIZOME_FAUCET_PORT", "8085")))
-    p.add_argument("--trust-xff", action="store_true",
+    p.add_argument("--network", default=os.environ.get("RHIZOME_FAUCET_NETWORK") or None,
+                   help="network name passed to `app-wallet send --network` (one of "
+                        + ", ".join(NETWORKS) + "); the wallet pins it to the key on first use")
+    p.add_argument("--trust-xff", action="store_true", default=env_flag("RHIZOME_FAUCET_TRUST_XFF"),
                    help="key the per-IP cap on the right-most X-Forwarded-For address instead of "
                         "the socket peer. ONLY when a reverse proxy you control sets the header "
-                        "(it appends the client address); otherwise clients can forge it")
+                        "(it appends the client address); otherwise clients can forge it. "
+                        "Env: RHIZOME_FAUCET_TRUST_XFF=true|false")
     args = p.parse_args(argv)
     if not args.key_file:
         p.error("--key-file is required (or set RHIZOME_FAUCET_KEY_FILE)")
+    if args.network is not None and args.network not in NETWORKS:
+        p.error(f"--network must be one of {', '.join(NETWORKS)}, was: {args.network!r}")
     return args
 
 

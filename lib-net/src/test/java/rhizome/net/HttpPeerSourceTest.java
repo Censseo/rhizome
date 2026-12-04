@@ -85,6 +85,78 @@ class HttpPeerSourceTest {
             "expected a deadline rejection, got: " + ex.getCause());
     }
 
+    /** Serves {@code body} on {@code /sync} in {@code chunk}-byte pieces, pausing between them. */
+    private void paceSync(byte[] body, int chunk, long pauseMillis) {
+        server.createContext("/sync", exchange -> {
+            exchange.sendResponseHeaders(200, 0); // chunked: the peer alone decides the pace
+            try (var out = exchange.getResponseBody()) {
+                for (int off = 0; off < body.length; off += chunk) {
+                    out.write(body, off, Math.min(chunk, body.length - off));
+                    out.flush();
+                    Thread.sleep(pauseMillis);
+                }
+            } catch (java.io.IOException clientGaveUp) {
+                // the victim cut the exchange: exactly the outcome under test
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+    }
+
+    private static byte[] blockBytes() {
+        return rhizome.core.block.BlockCodec.encode(rhizome.core.block.BlockImpl.builder()
+            .id(7).timestamp(123456789L).difficulty(4)
+            .merkleRoot(rhizome.crypto.SHA256Hash.random())
+            .lastBlockHash(rhizome.crypto.SHA256Hash.random())
+            .nonce(rhizome.crypto.SHA256Hash.random())
+            .build());
+    }
+
+    /**
+     * NET-04 — Hold the sync thread by trickling {@code /sync}. One byte every 100 ms re-arms an
+     * idle bound forever, so the deadline on the /sync body must also demand a minimum average
+     * rate over a sliding window; the stream here ends only after seconds, far past the 0.5 s
+     * deadline, so only that rule can have cut it.
+     */
+    @Test
+    void aTrickleOnSyncIsCutByTheMinimumRateNotLeftToTheIdleBound() {
+        paceSync(java.util.Arrays.copyOf(blockBytes(), 60), 1, 100);
+        var source = new HttpPeerSource(baseUrl, false, new PeerExchange(), Duration.ofMillis(500));
+
+        long t0 = System.nanoTime();
+        var ex = assertThrows(HttpPeerSource.PeerUnavailableException.class, () -> source.blocks(1, 10));
+        long elapsedMs = (System.nanoTime() - t0) / 1_000_000;
+
+        assertTrue(elapsedMs < 3_000, "the trickle must be cut within the window, not ride its bytes: "
+            + elapsedMs + "ms");
+        assertTrue(String.valueOf(ex.getCause()).contains("minimum rate"),
+            "expected the minimum-rate rule to cut it, got: " + ex.getCause());
+    }
+
+    /**
+     * NET-04 — the other half of the rule: an honest but slow link must still converge, which is
+     * why the bound is a rate floor and not a total deadline. 40 KiB/s is five times the floor;
+     * the stream outlives the 0.4 s deadline and the whole window, and is delivered intact.
+     */
+    @Test
+    void aSlowButSteadySyncStreamAboveTheMinimumRateStillCompletes() {
+        byte[] one = blockBytes();
+        int blocks = 190;
+        byte[] body = new byte[one.length * blocks];
+        for (int i = 0; i < blocks; i++) {
+            System.arraycopy(one, 0, body, i * one.length, one.length);
+        }
+        paceSync(body, 2 * 1024, 50);
+        var source = new HttpPeerSource(baseUrl, false, new PeerExchange(), Duration.ofMillis(400));
+
+        long t0 = System.nanoTime();
+        var fetched = source.blocks(1, blocks);
+        long elapsedMs = (System.nanoTime() - t0) / 1_000_000;
+
+        assertEquals(blocks, fetched.size(), "every block of the slow stream must arrive");
+        assertTrue(elapsedMs > 400, "the stream must outlive the deadline to prove anything: " + elapsedMs + "ms");
+    }
+
     /**
      * NET-12 — Tarpit the scalar fetches (/block_count, /total_work, /info): they hold the single
      * sync thread for the bulk 30 s deadline unless they get their own 5 s one.

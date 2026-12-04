@@ -4,6 +4,8 @@ import java.util.function.LongSupplier;
 
 import rhizome.core.blockchain.FeePolicy;
 import rhizome.core.blockchain.NetworkParameters;
+import rhizome.core.box.BoxPayload;
+import rhizome.core.token.TokenPayload;
 import rhizome.core.transaction.Transaction;
 
 import static rhizome.core.mempool.ExecutionStatus.*;
@@ -20,6 +22,11 @@ import static rhizome.core.mempool.ExecutionStatus.*;
  * That parity is the whole point of this class: a transaction admitted here but rejected by the
  * executor would be selected into every candidate block and halt production network-wide, so the
  * pool must never be more permissive than the chain.
+ *
+ * <p>The box/token payload-size gate is the one exception: it is pool policy, not parity. The
+ * processors soft-revert a malformed payload, so the executor would still include such a
+ * transaction; the pool refuses only the lengths the processors always soft-revert, and admits
+ * the largest legal payload of every kind.
  */
 final class TransactionAdmission {
 
@@ -32,7 +39,8 @@ final class TransactionAdmission {
     /**
      * Runs the structural gates in the pool's own cheapest-first order: coinbase exclusion,
      * chainId, negative amounts, the optional minimum-fee floor, the gas-field rules for the
-     * contract/box/token kinds, the activation-height gates and the timestamp sanity window.
+     * contract/box/token kinds, the activation-height gates, the box/token payload size and the
+     * timestamp sanity window.
      * Returns {@code SUCCESS} when the transaction is a candidate for the pool's stateful
      * checks (deduplication, replace-by-fee, cumulative balance, signature, capacity), which
      * run under the pool lock.
@@ -82,7 +90,7 @@ final class TransactionAdmission {
         if (tx.kind().isBox() && (tx.gasLimit() != 0 || tx.gasPrice() != 0)) {
             return INVALID_TRANSACTION_AMOUNT;
         }
-        // Token ops carry no gas and move no PDN (the token amount is in the payload).
+        // Token ops carry no gas and move no RHZ (the token amount is in the payload).
         if (tx.kind().isToken() && (tx.gasLimit() != 0 || tx.gasPrice() != 0 || tx.amount().amount() != 0)) {
             return INVALID_TRANSACTION_AMOUNT;
         }
@@ -99,6 +107,20 @@ final class TransactionAdmission {
         }
         if (tx.kind().isToken() && !params.tokenActiveForNextBlock(confirmedHeight)) {
             return TOKEN_UNAVAILABLE;
+        }
+        // Payload size, per kind: the codec lets every non-transfer kind carry up to MAX_DATA
+        // (128 KiB), yet a box or token payload has a fixed grammar the processors decode strictly,
+        // so most of those bytes could never be applied and would only be retained by every pool
+        // that relays them. The gate is derived from the decoders (the admissibleLength methods
+        // of BoxPayload and TokenPayload) and refuses only lengths the processors soft-revert,
+        // so the block stays valid and the pool is stricter by policy (see the class javadoc).
+        // Contract kinds keep the codec's cap.
+        if (tx.kind().isBox() && !BoxPayload.admissibleLength(tx.kind(), tx.data().length, params.maxBoxSizeBytes())) {
+            return BOX_PAYLOAD_INVALID;
+        }
+        if (tx.kind().isToken() && !TokenPayload.admissibleLength(tx.kind(), tx.data().length,
+                params.maxTokenSymbolBytes(), params.maxTokenNameBytes())) {
+            return TOKEN_PAYLOAD_INVALID;
         }
         if (!tx.senderBindingValid()) {
             return WALLET_SIGNATURE_MISMATCH;

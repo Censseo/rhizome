@@ -8,8 +8,8 @@
 
 Rhizome is a proof-of-work chain with a **5-second block target paced by difficulty** (not by a
 per-block time floor) and a **GHOST-style fork choice** that credits and rewards orphaned (uncle)
-work. It starts from a fresh genesis rather than replaying Pandanite history, precisely so that
-none of the ten catalogued C++ consensus defects (§4) has to be reproduced.
+work. It starts from a fresh genesis with the consensus rules corrected from the outset, so that
+none of the ten catalogued consensus failure modes (§4) is present.
 
 The domain owns everything that decides *whether a block is valid and whether a branch wins*:
 the header preimage, the validation order, difficulty derivation, timestamp rules, the Merkle
@@ -46,7 +46,7 @@ window. It does **not** own what a transaction means once a block is accepted �
 ### C-1 — Full-header block hash preimage *(implemented)*
 
 `hash = H(merkleRoot ‖ lastBlockHash ‖ id ‖ difficulty ‖ numTransactions ‖ timestamp)`, integers
-big-endian. Every header field is committed, unlike the C++ node whose `getHash` covered only
+big-endian. Every header field is committed, unlike a naive design whose hash covers only
 `{merkleRoot, lastBlockHash, difficulty, timestamp}`.
 
 Four optional fields — the **state root** (§5.7), the miner **vote** (C-8), the header-committed
@@ -63,7 +63,8 @@ Cheapest and structural first, proof of work last. This ordering is **DoS armor,
 
 1. `id` continuity; transaction count non-empty and ≤ `maxTransactionsPerBlock`
 2. checkpoint (at a pinned height, only the published hash passes)
-3. `lastBlockHash` chains to the tip — checked from block 2 (Pandanite bug #2)
+3. `lastBlockHash` chains to the tip — checked from block 2 (a common flaw skips the check for
+   an unchecked link lets forks proliferate unnoticed)
 4. timestamp > median-time-past, ≥ parent + `minBlockTime`, ≤ local clock + `maxFutureBlockTime`
 5. difficulty equals the value recomputed from history
 6. Merkle root matches the block's transactions
@@ -97,9 +98,8 @@ it stops anyone from asking which places. There are three tiers, mirroring the c
    atomics, volatiles or final fields. They need no lock and must not take one — `isDegraded` and
    `isReorgInProgress` are polled from paths that must never block behind a block application.
 
-The rule C-3 protects is unchanged: Pandanite's unlocked getters produced torn reads of its
-`BigInt` cumulative work, and its opposed mempool↔blockchain lock orders deadlocked under load
-(§4.9).
+The rule C-3 protects: unlocked getters produce torn reads of a multi-word (`BigInt`) cumulative
+work, and opposed mempool↔blockchain lock orders deadlock under load (§4.9).
 
 Reorg is atomic: the bounded small-reorg path runs the whole pop→apply→restore sequence under one
 `withConsistentView` hold (branch prefetched, so no network I/O under the lock). The header-first
@@ -111,7 +111,8 @@ restore/adopt phases individually atomic — a forward-apply race becomes a clea
 Difficulty is a pure deterministic function of prior **header** timestamps: genesis difficulty,
 stepped once per completed retarget window (`difficultyLookback`, 60 blocks on mainnet), bounded
 and clamped to limit time-warp leverage. Recomputed after every add **and** pop, never read from a
-stored field — the flaw behind Pandanite's hard-coded 536100–536200 exception. Memoised
+stored field — a cached value that survives a reorg is what forces hard-coded per-height
+exceptions in earlier designs. Memoised
 incrementally, but the memo is byte-identical to the derivation.
 
 ### C-5 — Cadence and timestamp rules *(implemented)*
@@ -138,6 +139,10 @@ difficulty pins near `minDifficulty` regardless of real hashrate, collapsing PoW
   from siblings submitted to the node.
 - **Eligibility** — recent (within `uncleMaxDepth` = 7), forks from a recent main-chain block, is
   not the canonical block at its height, and has not been referenced already (no double-crediting).
+- **Selection** — when more orphans are eligible than `maxUnclesPerBlock`, the producer keeps the
+  heaviest (descending difficulty, then hash), so cheap floor-difficulty orphans cannot crowd out
+  honest ones. A producer's choice only, not a validation rule: a block carrying any valid subset
+  is accepted.
 - **Reward scaling** — an included uncle pays `uncleRewardNum/uncleRewardDen` (1/2) of the block
   reward, the nephew a bonus of `miningReward/nephewRewardDivisor` (1/32), each **halved once per
   bit** the uncle's difficulty falls short of the nephew's (`base × 2^(uncleDiff − nephewDiff)`, an
@@ -157,6 +162,12 @@ difficulty pins near `minDifficulty` regardless of real hashrate, collapsing PoW
 
 - Cumulative work is `Σ 2^difficulty` summed as `BigInteger`; a peer's chain is adopted **only if
   strictly greater**.
+- **Exact ties** — equal base work above the fork and equal uncle-inclusive totals are broken
+  deterministically: the tip with the smaller proof-of-work digest `H(hash ‖ nonce)` (the value the PoW
+  check computes, compared as an unsigned 256-bit number) wins. Not the block hash, which excludes the
+  nonce and could be previewed for free by varying the timestamp. The rule is written once, in
+  `ReorgSupport.tipWinsTie`, and called by the header gate and the GHOST vote of both synchronisers
+  (WHITEPAPER §3.7, REORG-12).
 - **Finality window** — a reorg deeper than `maxReorgDepth` (120 blocks, ≈10 min) is refused
   outright, whatever work is claimed.
 - **One work metric, base-only, at the gate** — the "should I look?" prefilter and the "should I
@@ -187,7 +198,7 @@ values. Only economic parameters are votable — not supply, not the PoW. Miner 
 ### C-9 — Order-preserving Merkle tree *(implemented)*
 
 The tree preserves transaction **insertion order** — the root commits to the order, not just the
-set. Sorting (as the C++ did, mutating the caller's vector by reference) would make `[t0,t1]` and
+set. Sorting (as a naive design does, mutating the caller's vector by reference) would make `[t0,t1]` and
 `[t1,t0]` share a root, hence a block hash and its PoW, while nonce validation is order-dependent:
 the same hash could be accepted or rejected depending on receive order, splitting consensus.
 Second-preimage is neutralised by 0x00/0x01 domain separation, a committed `numTransactions`, and
@@ -208,7 +219,7 @@ reward mirrors negative by ratio, an exact `0` only at `S = S*(h)`; consensus cl
 mined reward to `max(R_min, raw(parentSupply, targetAt(h)))` at a single site — the miner revenue
 floor (feature 05), `R_min = 800` base units on mainnet, the consensus-guaranteed minimum subsidy
 at every curve-active height and every supply. The full generation/evaluation algorithm and its
-calibration record (`τ ≈ 20 y`, launch reward ≈2.61 PDN/block, terminal supply, `R_min`, the two
+calibration record (`τ ≈ 20 y`, launch reward ≈2.61 RHZ/block, terminal supply, `R_min`, the two
 reorg-continuity bounds below) are the normative WHITEPAPER §5.3; the checked-in
 `lib-core/src/test/resources/emission/curve-vectors.json` pins the peak curve bit-for-bit and its
 sibling `lib-core/src/test/resources/emission/target-decay-vectors.json` pins the decaying target
@@ -234,15 +245,19 @@ structural pass with no ledger read. Mainnet's calibration: `H_d = 126 144 000` 
 one relaxation time), `E = 1 576 800` (one quarter), `799/800` = 0.4991 %/year,
 `S*_floor = S*/2 = 1 498 962 290 000`; `E_f = 555` (the closed form's 554 is the documented
 off-by-one), floor arrival `1 001 268 000`. For supply to actually track the target down, feature
-08's burn must destroy ≈2 003 538 PDN/year — the target's fall **plus** the floor's own tail
-issuance. **Feature 08 now enforces the obligation** (009-native-coin-burn; still derived, never
+08's burn must destroy ≈2 003 538 RHZ/year — the target's fall **plus** the floor's own tail
+issuance. The flow that funds it includes collected box rent: a `BOX_COLLECT` pays its rent to the miner,
+so that rent is burn-eligible like any other (BURN-08). **Feature 08 now enforces the obligation**
+(009-native-coin-burn; still derived, never
 accumulated — a counter would reach ~3.5× circulating supply over 200 years and describe nothing,
 and it is not header-committed either: `burned(h)` is recoverable from two headers as
 `parent.supply + minted(h) − block.supply`). The rule, at every curve-active height:
 
 - **Pool** — every base unit the block credits the miner that was *not freshly minted*:
-  declared transfer/box/token fees, contract gas revenue, and box storage rent. Excluded by
-  construction: the coinbase subsidy, uncle/nephew rewards, box released value, contract native
+  declared transfer/box/token fees, contract gas revenue, and box storage rent — the rent a
+  `BOX_COLLECT` charges included, which is paid to the miner whichever recipient the collect
+  names. Excluded by construction: the coinbase subsidy, uncle/nephew rewards, box released
+  value (the sub-rent remainder of an abandoned box credited to a collector), contract native
   payouts, and a call's attached value — which is why the burn can never reach into minted coin.
   Accumulated at the credit sites in application order (identical on every node), with checked
   arithmetic; never persisted, never published, never in the state root.
@@ -328,9 +343,9 @@ never** (the test-shaped profile, not a deployed network with operators to notif
 geometric rule exercised and the existing suite's reward baseline deterministic). Below activation,
 and permanently on testnet, the **legacy geometric rule** governs unchanged: the subsidy decays
 geometrically (×2/3) once per `rewardEpochBlocks`, in integer arithmetic. Total issuance =
-`epochBlocks × initialReward × 3 ≈ 100M PDN`. Both knobs are rescaled by the cadence ratio
+`epochBlocks × initialReward × 3 ≈ 100M RHZ`. Both knobs are rescaled by the cadence ratio
 (×18 = 90/5) so the **real-time schedule is preserved**: `rewardEpochBlocks ≈ 12 000 000`,
-`initialReward = 2.7777 PDN`, epoch ≈ 1.9 yr, 48 000 PDN/day. Locked by a cadence-relative test
+`initialReward = 2.7777 RHZ`, epoch ≈ 1.9 yr, 48 000 RHZ/day. Locked by a cadence-relative test
 (`emissionScheduleIsCalibratedForTheBlockCadence`) that recomputes the geometric epoch span, the
 curve's `τ_blocks` **and the decay schedule** (`decayStartHeight` = 20 years, `decayEpochBlocks` =
 one quarter) from `desiredBlockTimeSec`, so changing block time forces all three to be revisited.
@@ -419,7 +434,7 @@ both call `build`, so the pin runs before the stored-genesis re-verification and
 sees the more actionable message first.
 
 Mainnet pins `S₀` non-zero and ships a checked-in classpath resource
-(`genesis/rhizome-mainnet.json`) as its default boot input when `RHIZOME_SNAPSHOT` is unset
+(`genesis/rhizome-mainnet.json`) as its boot input when `RHIZOME_SNAPSHOT` is unset (while that artifact is marked provisional, `fromEnv` refuses mainnet without an operator snapshot, API-23)
 (`SnapshotLoader.forBoot`); testnet and devnet leave the pin **unset** by explicit per-profile
 choice, not by a network-id branch in the check itself — the equality check is gated solely by
 whether a pin is present, so funded genesis snapshots booted under a borrowed testnet/devnet
@@ -501,10 +516,10 @@ profile in ~20 existing suites are unaffected.
 | `maxTxGas` / `maxBlockGas` | 50 000 000 / 250 000 000 |
 | `uncleRewardNum/Den`, `nephewRewardDivisor` | 1/2, 32 |
 | `votingEpochLength` | 1024 |
-| `supplyTarget` (`S*`) | 2 997 924 580 000 base units (299 792 458 PDN) |
+| `supplyTarget` (`S*`) | 2 997 924 580 000 base units (299 792 458 RHZ) |
 | `emissionCoefficient` (`c`) | 23 750 base units |
 | `emissionTableSteps` (`N`) | 256 |
-| `minerRevenueFloor` (`R_min`) | 800 base units (0.08 PDN) — ≈ `R₀/32.6`, **must be > 0** |
+| `minerRevenueFloor` (`R_min`) | 800 base units (0.08 RHZ) — ≈ `R₀/32.6`, **must be > 0** |
 | `emissionCurveHeight` | **1 (mainnet), 1 (devnet), 0 — never (testnet)** |
 
 The three calibration constants (`supplyTarget`, `emissionCoefficient`, `emissionTableSteps`) are
@@ -530,6 +545,5 @@ profile-scaled floor rather than assume the mainnet value stays out of the way.
 
 ## References
 
-- `WHITEPAPER.md` §3 (consensus model), §4 (corrected C++ bugs), §7.1–7.2 (invariants,
-  determinism), §9 (GHOST)
-- Pandanite issues #2, #19/#22, #29, #37
+- `WHITEPAPER.md` §3 (consensus model), §4 (consensus failure modes avoided), §7.1–7.2
+  (invariants, determinism), §9 (GHOST)

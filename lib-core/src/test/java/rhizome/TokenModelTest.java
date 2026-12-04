@@ -20,12 +20,12 @@ class TokenModelTest {
 
     @Test
     void metaRoundTrips() {
-        TokenMeta meta = new TokenMeta(TokenMeta.deriveId(minter, 3), minter, "PNDA", "Panda Coin", 8, 1_000_000, 12);
+        TokenMeta meta = new TokenMeta(TokenMeta.deriveId(minter, 3), minter, "TKNA", "Token Coin", 8, 1_000_000, 12);
         TokenMeta back = TokenMeta.deserialize(meta.serialize());
         assertEquals(meta, back);
         assertEquals(meta.id(), back.id());
-        assertEquals("PNDA", back.symbol());
-        assertEquals("Panda Coin", back.name());
+        assertEquals("TKNA", back.symbol());
+        assertEquals("Token Coin", back.name());
         assertEquals(8, back.decimals());
         assertEquals(1_000_000, back.totalSupply());
     }

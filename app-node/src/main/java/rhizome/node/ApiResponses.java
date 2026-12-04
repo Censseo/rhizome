@@ -48,6 +48,16 @@ final class ApiResponses {
         return Promise.of(guardedResponse(action));
     }
 
+    /** {@link #guarded} for a handler that answers asynchronously: a synchronous failure is the same generic 400. */
+    static Promise<HttpResponse> guardedAsync(Callable<Promise<HttpResponse>> action) {
+        try {
+            return action.call();
+        } catch (Exception e) {
+            log.debug("request rejected: {}", sanitizeForLog(e.toString()));
+            return badRequest("bad request").toPromise();
+        }
+    }
+
     static HttpResponse guardedResponse(Callable<HttpResponse> action) {
         try {
             return action.call();

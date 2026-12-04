@@ -123,6 +123,7 @@ class E2ECurveHeaderSyncTest {
                     .servesHeaders(() -> hostileHeaders)
                     .start()) {
                 meet(victim, liar.url());
+                liar.assertReached("/headers");
                 assertSurvivedIntact(victim, before);
 
                 long forgedHeight = prefixTop + 1;
@@ -176,6 +177,7 @@ class E2ECurveHeaderSyncTest {
                     .servesHeaders(() -> hostileHeaders)
                     .start()) {
                 meet(victim, liar.url());
+                liar.assertReached("/headers");
                 assertSurvivedIntact(victim, before);
 
                 long forgedHeight = prefixTop + 1;
@@ -285,6 +287,7 @@ class E2ECurveHeaderSyncTest {
                     .servesHeaders(() -> hostileHeaders)
                     .start()) {
                 meet(victim, liar.url());
+                liar.assertReached("/headers");
                 assertSurvivedIntact(victim, before);
 
                 long forgedHeight = prefixTop + 1;
@@ -346,6 +349,7 @@ class E2ECurveHeaderSyncTest {
                     .servesHeaders(() -> hostileHeaders)
                     .start()) {
                 meet(victim, liar.url());
+                liar.assertReached("/headers");
                 // The core of this scenario: the encounter must leave the victim exactly as
                 // healthy as any other rejected forgery -- no crash, no degradation, no lost
                 // history or work -- confirming an extreme header field is handled by the same

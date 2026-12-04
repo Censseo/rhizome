@@ -49,7 +49,10 @@ class GossipPropagationTest {
             NodeConfig minerConfig = NodeConfig.defaults(FAST, tempDir.resolve("miner").toString(), portMiner)
                 .withMiner(PublicAddress.random()).withAllowPrivatePeers(true)
                 .withBlockIntervalMs(50)
-                .withPeers(java.util.List.of("http://localhost:" + portReceiver));
+                .withPeers(java.util.List.of("http://localhost:" + portReceiver))
+                // A node with a configured peer mines only after its first sync round; the default
+                // 10 s period would put that round, not the push under test, on this test's clock.
+                .toBuilder().syncPeriodMs(200L).build();
 
             try (RhizomeNode miner = new RhizomeNode(minerConfig)) {
                 miner.start();

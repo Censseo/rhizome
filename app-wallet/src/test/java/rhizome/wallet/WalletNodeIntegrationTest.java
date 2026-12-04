@@ -12,7 +12,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import rhizome.core.blockchain.NetworkParameters;
-import rhizome.core.common.Helpers;
+import rhizome.core.common.Constants;
 import rhizome.crypto.PowAlgorithm;
 import rhizome.core.ledger.LedgerSnapshot;
 import rhizome.core.ledger.PublicAddress;
@@ -32,6 +32,10 @@ class WalletNodeIntegrationTest {
         }
     }
 
+    private static TransactionAmount rhz(long whole) {
+        return new TransactionAmount(whole * Constants.DECIMAL_SCALE_FACTOR);
+    }
+
     @Test
     void fundedWalletSendsCoinsThroughRunningNode() throws Exception {
         NetworkParameters params = NetworkParameters.testnet().toBuilder()
@@ -40,9 +44,9 @@ class WalletNodeIntegrationTest {
         Wallet alice = Wallet.create();
         Wallet bob = Wallet.create();
 
-        // Genesis snapshot funding Alice with 1000 PDN.
+        // Genesis snapshot funding Alice with 1000 RHZ.
         LedgerSnapshot snapshot = new LedgerSnapshot("test", 0, params.chainId());
-        snapshot.put(alice.address(), Helpers.PDN(1000));
+        snapshot.put(alice.address(), new TransactionAmount(1000 * Constants.DECIMAL_SCALE_FACTOR));
         Path snapFile = tempDir.resolve("snapshot.json");
         Files.writeString(snapFile, snapshot.toJson().toString(), StandardCharsets.UTF_8);
 
@@ -59,11 +63,11 @@ class WalletNodeIntegrationTest {
             WalletClient client = new WalletClient(url);
 
             assertEquals(params.chainId(), client.chainId());
-            assertEquals(Helpers.PDN(1000).amount(), client.walletInfo(alice.address()).balance());
+            assertEquals(rhz(1000).amount(), client.walletInfo(alice.address()).balance());
             assertEquals(0, client.walletInfo(alice.address()).nextNonce());
 
-            // Alice sends 100 PDN to Bob.
-            var tx = alice.signedSend(bob.address(), Helpers.PDN(100), new TransactionAmount(0),
+            // Alice sends 100 RHZ to Bob.
+            var tx = alice.signedSend(bob.address(), rhz(100), new TransactionAmount(0),
                 client.chainId(), client.walletInfo(alice.address()).nextNonce(),
                 System.currentTimeMillis());
             assertEquals("SUCCESS", client.submit(tx));
@@ -75,8 +79,8 @@ class WalletNodeIntegrationTest {
                 Thread.sleep(50);
             }
 
-            assertEquals(Helpers.PDN(100).amount(), client.walletInfo(bob.address()).balance());
-            assertEquals(Helpers.PDN(900).amount(), client.walletInfo(alice.address()).balance());
+            assertEquals(rhz(100).amount(), client.walletInfo(bob.address()).balance());
+            assertEquals(rhz(900).amount(), client.walletInfo(alice.address()).balance());
             assertEquals(1, client.walletInfo(alice.address()).nextNonce());
         }
     }

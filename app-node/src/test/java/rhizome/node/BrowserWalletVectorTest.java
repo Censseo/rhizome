@@ -1,8 +1,10 @@
 package rhizome.node;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
@@ -233,19 +235,23 @@ class BrowserWalletVectorTest {
 
     /**
      * Z2-b: the dashboard's {@code isValidAddressChecksum} must agree with
-     * {@code PublicAddress.isValidChecksum}. The JS side was run under QuickJS against these
-     * same four vectors (valid classic, valid PQ, last byte flipped, version byte flipped) and
-     * returned true/true/false/false; here the Java side is pinned to the same answers.
+     * {@code PublicAddress.isValidChecksum}. The same vector file ({@code address-checksum-vectors.json})
+     * is checked by the dashboard render harness (run.js) and by the faucet's unit tests, so the
+     * three checksum implementations are pinned to one set of answers.
      */
     @Test
-    void addressChecksumVectorsAgreeWithTheDashboard() {
-        String badTail = JS_ADDRESS.substring(0, 48) + "27";
-        String badVersion = "01" + JS_ADDRESS.substring(2);
-        assertTrue(rhizome.core.ledger.PublicAddress.of(JS_ADDRESS).isValidChecksum());
-        assertTrue(rhizome.core.ledger.PublicAddress.of(JS_PQ_ADDRESS).isValidChecksum());
-        org.junit.jupiter.api.Assertions.assertFalse(
-            rhizome.core.ledger.PublicAddress.of(badTail).isValidChecksum());
-        org.junit.jupiter.api.Assertions.assertFalse(
-            rhizome.core.ledger.PublicAddress.of(badVersion).isValidChecksum());
+    void addressChecksumVectorsAgreeWithTheDashboard() throws Exception {
+        try (var in = BrowserWalletVectorTest.class.getResourceAsStream(
+                "/dashboard-harness/address-checksum-vectors.json")) {
+            assertNotNull(in, "shared checksum vectors are on the test classpath");
+            var vectors = new org.json.JSONObject(new String(in.readAllBytes(), StandardCharsets.UTF_8))
+                .getJSONArray("vectors");
+            for (int i = 0; i < vectors.length(); i++) {
+                var v = vectors.getJSONObject(i);
+                assertEquals(v.getBoolean("valid"),
+                    rhizome.core.ledger.PublicAddress.of(v.getString("address")).isValidChecksum(),
+                    v.getString("note"));
+            }
+        }
     }
 }

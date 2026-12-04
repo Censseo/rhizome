@@ -258,10 +258,8 @@ public final class SnapshotService implements AutoCloseable {
             }
             ByteBuffer buf = ByteBuffer.allocate(Math.toIntExact(lengths[index]));
             try {
-                while (buf.hasRemaining()) {
-                    if (channel.read(buf, offsets[index] + buf.position()) < 0) {
-                        throw new EOFException("snapshot spool truncated at chunk " + index);
-                    }
+                if (!SpoolChunkReader.readFully(channel, buf, offsets[index])) {
+                    throw new EOFException("snapshot spool truncated at chunk " + index);
                 }
             } catch (IOException e) {
                 throw new UncheckedIOException("snapshot chunk read failed", e);

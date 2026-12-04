@@ -2,6 +2,7 @@ package rhizome.core.blockchain;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -210,8 +211,9 @@ final class UncleRegistry {
 
     /**
      * The uncle references a block at height {@code height} would include when
-     * produced now: eligible orphans from the pool, up to {@code maxUnclesPerBlock},
-     * each committing the orphan's real difficulty. Empty when nothing qualifies.
+     * produced now: the heaviest eligible orphans from the pool (descending difficulty, then
+     * hash), up to {@code maxUnclesPerBlock}, each committing the orphan's real difficulty.
+     * Empty when nothing qualifies.
      *
      * @param currentDifficulty the difficulty the produced block will carry (the tip's at the
      *                          moment of the call) — the eligibility cap is exactly this value,
@@ -225,7 +227,14 @@ final class UncleRegistry {
         long tipHeight = store.height();
         UncleContext ctx = uncleContext(h, depth, tipHeight, store);
         List<UncleRef> out = new ArrayList<>();
-        for (Block orphan : orphans.snapshot()) {
+        // Heaviest first, then hash: when more orphans qualify than the block may carry, the cap
+        // keeps the most work instead of whichever the pool happens to list first. Sorting BEFORE
+        // the eligibility walk is the same selection as sorting after it (eligibility is a pure
+        // filter), and keeps the early break that spares the PoW check on everything below the cap.
+        // A producer's choice only: validateUncles accepts any valid subset.
+        List<Block> candidates = orphans.snapshot();
+        candidates.sort(Comparator.comparingInt(Block::difficulty).reversed().thenComparing(Block::hash));
+        for (Block orphan : candidates) {
             if (out.size() >= params.maxUnclesPerBlock()) {
                 break;
             }

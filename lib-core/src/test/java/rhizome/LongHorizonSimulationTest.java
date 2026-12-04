@@ -84,16 +84,16 @@ class LongHorizonSimulationTest {
         var schedule = params.supplyTargetSchedule();
         EpochSample[] samples = simulateNoBurn(params, 1.0, HORIZON_YEARS);
 
-        // --- Endpoint 1 (research.md Decision 3, year 20 = the decay start): supply ~243.20M PDN.
+        // --- Endpoint 1 (research.md Decision 3, year 20 = the decay start): supply ~243.20M RHZ.
         long decayStartEpoch = schedule.startHeight() / schedule.epochBlocks(); // 80
         long supplyAtDecayStart = samples[(int) decayStartEpoch].supply();
-        long expectedY20 = 243_200_000L * 10_000L; // PDN -> base units
+        long expectedY20 = 243_200_000L * 10_000L; // RHZ -> base units
         assertTrue(Math.abs(supplyAtDecayStart - expectedY20) <= expectedY20 / 200,
             "supply at the decay start (year 20) is " + supplyAtDecayStart / 10_000L
-                + " PDN; the calibration record states ~243.20M PDN (+/-0.5%)");
+                + " RHZ; the calibration record states ~243.20M RHZ (+/-0.5%)");
 
         // --- Endpoint 2 (contract section 8): past floor arrival the uncle-free tail rate is
-        // exactly R_min per block: 800 x 6 307 200 = 504 576 PDN/year. The clamped reward makes
+        // exactly R_min per block: 800 x 6 307 200 = 504 576 RHZ/year. The clamped reward makes
         // this drift-free, so the epoch-walk agrees to within one epoch's rounding.
         int floorEpoch = (int) ((schedule.floorArrivalHeight() - 2)
             / schedule.epochBlocks()) + 1;
@@ -101,10 +101,10 @@ class LongHorizonSimulationTest {
         long supplyLate = samples[samples.length - 1].supply();
         long yearsLate = (samples[samples.length - 1].height() - samples[floorEpoch].height())
             / BLOCKS_PER_YEAR;
-        long tailRate = (supplyLate - supplyEarly) / yearsLate / 10_000L; // PDN/year
+        long tailRate = (supplyLate - supplyEarly) / yearsLate / 10_000L; // RHZ/year
         assertEquals(504_576L, tailRate,
             "the uncle-free tail minting rate past floor arrival must equal the published "
-                + "504 576 PDN/year (R_min x blocks/year)");
+                + "504 576 RHZ/year (R_min x blocks/year)");
 
         // The worst-case uncle variant scales the same tail by 2.0625 -- the WHITEPAPER's
         // published 0.347 %-of-S*-per-year worst case.
@@ -161,7 +161,7 @@ class LongHorizonSimulationTest {
     @Test
     void underFullTrackingSupplyFollowsTheDecayingTargetDown() {
         // SC-004's stated-fee-flow branch: with every block's obligation PLUS the floor's own
-        // tail issuance hypothetically destroyed (feature 08's shape, ~2.0M PDN/year of burn at
+        // tail issuance hypothetically destroyed (feature 08's shape, ~2.0M RHZ/year of burn at
         // the shipped calibration), supply follows the target down and stays on it.
         NetworkParameters params = calibratedMainnet();
         var schedule = params.supplyTargetSchedule();
@@ -185,8 +185,8 @@ class LongHorizonSimulationTest {
                 // target, following it down all the way to the floor.
                 assertTrue(supply <= target + target / 10,
                     "under full tracking, supply at height " + height + " (" + supply
-                        / 10_000L + " PDN) must follow the decaying target (" + target / 10_000L
-                        + " PDN) down -- within 10% above it");
+                        / 10_000L + " RHZ) must follow the decaying target (" + target / 10_000L
+                        + " RHZ) down -- within 10% above it");
                 assertTrue(supply > target - target / 10,
                     "under full tracking, supply must not lag the falling target by more than "
                         + "10% (the crossover band is 3.31%, plus epoch-walk transient) at "

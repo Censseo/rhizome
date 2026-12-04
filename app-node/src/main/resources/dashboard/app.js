@@ -380,6 +380,37 @@ const KIND_NAMES = Object.fromEntries(Object.entries(RzTx.KIND).map(([k, v]) => 
 /** Kinds whose recipient is a key-derived wallet address (carries a checksum). */
 const CHECKSUMMED_KINDS = new Set([RzTx.KIND.TRANSFER, RzTx.KIND.TOKEN_TRANSFER]);
 
+/** A form's optional integer: blank keeps the default (undefined), anything else must be a decimal. */
+const optionalUint = (text, name) => (String(text).trim() === '' ? undefined : RzTx.parseUint(text, name));
+
+/**
+ * The fee, gas and nonce a transaction signs with, decided from the node's answers (`account` from
+ * /wallet, `minFee` from /info) and the form's choices (undefined = the default). Pure, so the render
+ * harness checks it. A transaction under the node's floor is refused here, before it is sent: a
+ * refused push counts as a fault against this client.
+ *  - nonce: the explicit one when given, else the confirmed nextNonce read at signing time;
+ *  - DEPLOY and CALL pay through gas: their fee is reserved at 0, and gasLimit x gasPrice must reach
+ *    minFee, the gasPrice defaulting to the least price that does;
+ *  - every other kind pays the fee field, which defaults to minFee.
+ */
+function signingTerms(kind, fields, account, minFee) {
+  const nonce = fields.nonce !== undefined ? BigInt(fields.nonce) : BigInt(account.nextNonce);
+  if (kind === RzTx.KIND.DEPLOY || kind === RzTx.KIND.CALL) {
+    const gasLimit = BigInt(fields.gasLimit || 0);
+    const gasPrice = fields.gasPrice !== undefined ? BigInt(fields.gasPrice)
+      : gasLimit > 0n ? (minFee + gasLimit - 1n) / gasLimit : 0n;
+    if (gasLimit * gasPrice < minFee) {
+      throw new Error('gas insuffisant : gasLimit × prix du gaz doit atteindre le minFee du nœud (' + minFee + ')');
+    }
+    return { nonce, fee: 0n, gasLimit, gasPrice };
+  }
+  const fee = fields.fee !== undefined ? BigInt(fields.fee) : minFee;
+  if (fee < minFee) {
+    throw new Error('frais inférieurs au minFee du nœud (' + minFee + ' unités de base)');
+  }
+  return { nonce, fee, gasLimit: 0n, gasPrice: 0n };
+}
+
 /**
  * Builds, signs and submits a transaction from the browser wallet. Every signature passes through a
  * confirmation dialog, uses the protocol-constant decimal scale, and refuses a chainId that differs
@@ -389,8 +420,13 @@ async function sendFromWallet(fields) {
   const seed = WalletStore.seed();
   if (!seed) throw new Error('aucune clé dans le wallet — ouvrez la page Wallet');
   const address = WalletStore.address();
-  const [account, stats] = await Promise.all([api('/wallet?address=' + address), api('/stats')]);
+  const [account, stats, info] = await Promise.all([
+    api('/wallet?address=' + address), api('/stats'), api('/info')]);
   App.stats = stats;
+  if (!/^\d+$/.test(String(info.minFee))) {
+    throw new Error('/info sans minFee : nœud trop ancien pour signer depuis le dashboard');
+  }
+  const minFee = BigInt(info.minFee);
   if (scaleMismatch(stats)) {
     throw new Error('le nœud annonce une échelle décimale ' + stats.decimalScaleFactor
       + ' au lieu de ' + DECIMAL_SCALE + ' — signature refusée');
@@ -407,17 +443,21 @@ async function sendFromWallet(fields) {
   }
   const kind = fields.kind || RzTx.KIND.TRANSFER;
   const amount = BigInt(fields.amount || 0n);
-  const fee = BigInt(fields.fee || 0n);
-  if (amount < 0n || fee < 0n) throw new Error('montant et frais doivent être positifs');
-  const nonce = BigInt(account.nextNonce) + BigInt(fields.nonceOffset || 0);
+  const terms = signingTerms(kind, fields, account, minFee);
+  if (amount < 0n || terms.fee < 0n) throw new Error('montant et frais doivent être positifs');
   const badChecksum = CHECKSUMMED_KINDS.has(kind) && !RzTx.isValidAddressChecksum(fields.to);
 
   const confirmed = await confirmDialog('Confirmer la signature', [
     ['Type', KIND_NAMES[kind] || String(kind)],
     ['Destinataire', fields.to],
-    ['Montant', fmtCoins(amount) + ' PDN (' + amount + ' unités de base)'],
-    ['Frais', fee + ' unités de base'],
-    ['Nonce', nonce.toString()],
+    ['Montant', fmtCoins(amount) + ' RHZ (' + amount + ' unités de base)'],
+    ['Frais', terms.fee + ' unités de base (minFee du nœud : ' + minFee + ')'],
+    ...(kind === RzTx.KIND.DEPLOY || kind === RzTx.KIND.CALL ? [
+      ['Gas limit', terms.gasLimit.toString()],
+      ['Prix du gaz', terms.gasPrice + ' unités de base par gas'],
+      ['Gas réservé (max)', (terms.gasLimit * terms.gasPrice) + ' unités de base'],
+    ] : []),
+    ['Nonce', terms.nonce.toString()],
     ['Réseau', cleanChain(stats.network) + ' (chainId ' + chainId + ')'],
   ], {
     intro: pin ? null : 'Première signature : ce wallet sera lié à ce réseau. Réseau : '
@@ -432,14 +472,14 @@ async function sendFromWallet(fields) {
   const built = RzTx.buildSigned({
     to: fields.to,
     amount,
-    fee,
+    fee: terms.fee,
     timestamp: Date.now(),
     chainId,
-    nonce,
+    nonce: terms.nonce,
     kind,
     data: fields.data,
-    gasLimit: fields.gasLimit || 0,
-    gasPrice: fields.gasPrice || 0,
+    gasLimit: terms.gasLimit,
+    gasPrice: terms.gasPrice,
   }, seed);
   await submitWire(built.wire);
   return built;
@@ -504,7 +544,9 @@ async function boot() {
     try {
       App.stats = await api('/stats');
       document.getElementById('tip-height').textContent = '#' + App.stats.height;
-      document.getElementById('peer-count').textContent = App.stats.peers + ' pair(s)';
+      const sync = syncStatus(App.stats.syncProgress);
+      document.getElementById('peer-count').textContent =
+        App.stats.peers + ' pair(s)' + (sync ? ' · sync ' + sync[0] : '');
     } catch (e) { /* transient */ }
   }, 5000);
   installAutoLock();
@@ -527,6 +569,18 @@ function route() {
 }
 
 /* ================= page: dashboard ================= */
+
+/**
+ * Where a catch-up sync stands, from /stats's syncProgress: [percent, detail], or null when no
+ * long round runs. While headers are verified the height stays frozen for minutes with one core
+ * busy, so this is what tells a node catching up from a wedged one.
+ */
+function syncStatus(p) {
+  if (!p || !(Number(p.total) > 0)) return null;
+  const pct = Math.floor(100 * Number(p.done) / Number(p.total)) + ' %';
+  const what = p.phase === 'headers' ? 'en-têtes vérifiés ' : 'blocs appliqués ';
+  return [pct, what + p.done + ' / ' + p.total + ' → #' + p.targetHeight];
+}
 
 function renderDashboard() {
   const tiles = el('div', { class: 'tiles' });
@@ -563,6 +617,12 @@ function renderDashboard() {
         ['Transactions', s.windowTxCount, 'sur ' + s.windowBlocks + ' blocs'],
         ['Travail total', BigInt(s.totalWork).toString(2).length + ' bits', 'log2 du cumul'],
       ];
+      const sync = syncStatus(s.syncProgress);
+      if (sync) {
+        tileData.unshift(['Synchronisation', sync[0], sync[1]]);
+      } else if (s.initialSyncComplete === false) {
+        tileData.unshift(['Synchronisation', 'en attente', 'premier tour de sync, minage suspendu']);
+      }
       if (s.stateRoot) {
         tileData.push(['State root', short(s.stateRoot, 6), 'état authentifié (SMT)']);
       }
@@ -907,7 +967,7 @@ async function renderTxDetail(txid) {
         el('dt', null, 'Horodatage'), el('dd', null, new Date(Number(t.timestamp)).toLocaleString('fr-FR')),
         ...(t.kind && t.kind !== 'TRANSFER' ? [
           el('dt', null, 'Gas limit'), el('dd', null, String(t.gasLimit)),
-          el('dt', null, 'Gas price'), el('dd', null, String(t.gasPrice)),
+          el('dt', null, 'Gas price'), el('dd', null, BigInt(t.gasPrice).toString()),
           el('dt', null, 'Data'), el('dd', { class: 'mono' }, short(t.data || '', 48)),
         ] : []))));
     } catch (e) {
@@ -1129,7 +1189,7 @@ function renderWalletUnlocked() {
 
   const toInput = el('input', { class: 'mono', placeholder: 'Adresse destinataire (50 hex)' });
   const amountInput = el('input', { placeholder: 'Montant (ex : 12,5)' });
-  const feeInput = el('input', { placeholder: 'Frais (unités de base)', value: '0' });
+  const feeInput = el('input', { placeholder: 'Frais (défaut : minFee du nœud)' });
   const resultZone = el('div');
 
   $view.append(
@@ -1152,7 +1212,7 @@ function renderWalletUnlocked() {
             const built = await sendFromWallet({
               to: toInput.value.trim(),
               amount: parseCoins(amountInput.value),
-              fee: RzTx.parseUint(feeInput.value || '0', 'frais'),
+              fee: optionalUint(feeInput.value, 'frais'),
             });
             resultZone.replaceChildren(el('div', { class: 'result-box ok' },
               'Transaction acceptée par le mempool — txid ',
@@ -1214,7 +1274,9 @@ function walletSecurityCard() {
 /**
  * Native-token panel of the wallet: holdings, mint, transfer, burn. Token
  * amounts here are raw units — each token carries its own decimals, shown in
- * the holdings list.
+ * the holdings list. The node serves `balance` and `totalSupply` as decimal
+ * strings (a minter may choose up to 2^63-1, past what a JS Number holds):
+ * read them with BigInt, never Number().
  */
 function tokensCard(address) {
   const holdingsZone = el('div');
@@ -1234,9 +1296,9 @@ function tokensCard(address) {
             el('td', { class: 'mono' }, el('a', {
               href: '#', onclick: ev => { ev.preventDefault(); transferId.value = t.id; },
             }, short(t.id, 8))),
-            el('td', { class: 'num' }, String(t.balance)),
+            el('td', { class: 'num' }, BigInt(t.balance).toString()),
             el('td', { class: 'num' }, String(t.decimals)),
-            el('td', { class: 'num' }, String(t.totalSupply)))))));
+            el('td', { class: 'num' }, BigInt(t.totalSupply).toString()))))));
     } catch (e) {
       holdingsZone.replaceChildren(el('div', { class: 'result-box err' }, String(e)));
     }
@@ -1250,9 +1312,9 @@ function tokensCard(address) {
   const transferTo = el('input', { class: 'mono', placeholder: 'Destinataire (50 hex)' });
   const transferAmount = el('input', { placeholder: 'Montant (brut)' });
 
-  async function tokenTx(kind, to, data, label) {
+  async function tokenTx(kind, to, data, label, nonce) {
     try {
-      const built = await sendFromWallet({ to, kind, data });
+      const built = await sendFromWallet({ to, kind, data, nonce });
       out.replaceChildren(el('div', { class: 'result-box ok' },
         label + ' soumis — txid ', el('span', { class: 'mono' }, short(built.txid, 14))));
       setTimeout(refreshHoldings, 3000);
@@ -1272,10 +1334,11 @@ function tokensCard(address) {
           class: 'small', onclick: async () => {
             try {
               const account = await api('/wallet?address=' + address);
-              const id = RzTx.deriveTokenId(address, BigInt(account.nextNonce));
+              const nonce = BigInt(account.nextNonce);
+              const id = RzTx.deriveTokenId(address, nonce);
               await tokenTx(RzTx.KIND.TOKEN_MINT, address,
                 RzTx.encodeTokenMint(mintSupply.value.trim(), mintDecimals.value.trim() || '0',
-                  mintSymbol.value.trim(), mintName.value.trim()), 'TOKEN_MINT');
+                  mintSymbol.value.trim(), mintName.value.trim()), 'TOKEN_MINT', nonce);
               out.append(el('div', { class: 'muted', style: 'margin-top:6px' },
                 'Token id (au minage) : ', el('span', { class: 'mono' }, id)));
             } catch (e) { toast(e.message, true); }
@@ -1378,6 +1441,7 @@ function renderDeploy(zone, templateId) {
     if (f) hexArea.value = RzTx.bytesToHex(new Uint8Array(await f.arrayBuffer()));
   });
   const gasInput = el('input', { value: '5000000' });
+  const gasPriceInput = el('input', { placeholder: 'auto (plancher minFee)' });
   const info = el('div', { class: 'muted', style: 'margin-top:8px' });
   const resultZone = el('div');
 
@@ -1414,6 +1478,7 @@ function renderDeploy(zone, templateId) {
     el('label', { class: 'f' }, 'Ou bytecode WASM'), hexArea,
     el('label', { class: 'f' }, 'Ou fichier .wasm'), fileInput,
     el('label', { class: 'f' }, 'Gas limit'), gasInput,
+    el('label', { class: 'f' }, 'Prix du gaz (unités de base par gas)'), gasPriceInput,
     info,
     el('button', {
       onclick: async ev => {
@@ -1422,10 +1487,12 @@ function renderDeploy(zone, templateId) {
           const code = await currentCode();
           if (!code.length) throw new Error('aucun bytecode');
           const account = await api('/wallet?address=' + wallet);
-          const predicted = RzTx.deriveContractAddress(wallet, BigInt(account.nextNonce));
+          const nonce = BigInt(account.nextNonce);
+          const predicted = RzTx.deriveContractAddress(wallet, nonce);
           const built = await sendFromWallet({
-            to: EMPTY_ADDRESS, kind: RzTx.KIND.DEPLOY, data: code,
+            to: EMPTY_ADDRESS, kind: RzTx.KIND.DEPLOY, data: code, nonce,
             gasLimit: RzTx.parseUint(gasInput.value || '0', 'gas'),
+            gasPrice: optionalUint(gasPriceInput.value, 'prix du gaz'),
           });
           resultZone.replaceChildren(el('div', { class: 'result-box ok' },
             'DEPLOY soumis — txid ', el('span', { class: 'mono' }, short(built.txid, 16)),
@@ -1448,6 +1515,7 @@ function renderInteract(zone, presetAddress) {
   const rawArea = el('textarea', { class: 'mono', placeholder: 'Payload hex (vide = appel sans données)' });
   const valueInput = el('input', { placeholder: 'Valeur attachée (0)', value: '0' });
   const gasInput = el('input', { value: '1000000' });
+  const gasPriceInput = el('input', { placeholder: 'auto (plancher minFee)' });
   const resultZone = el('div');
   const inspectZone = el('div');
 
@@ -1522,7 +1590,8 @@ function renderInteract(zone, presetAddress) {
     el('label', { class: 'f' }, 'Interface'), tplSelect, methodSelect, argsZone, rawArea,
     el('div', { class: 'row' },
       el('div', null, el('label', { class: 'f' }, 'Valeur attachée (unités de base)'), valueInput),
-      el('div', null, el('label', { class: 'f' }, 'Gas limit'), gasInput)),
+      el('div', null, el('label', { class: 'f' }, 'Gas limit'), gasInput),
+      el('div', null, el('label', { class: 'f' }, 'Prix du gaz (unités par gas)'), gasPriceInput)),
     el('div', { class: 'row' },
       el('button', {
         class: 'secondary', onclick: async ev => {
@@ -1551,6 +1620,7 @@ function renderInteract(zone, presetAddress) {
               data: buildPayload(),
               amount: RzTx.parseUint(valueInput.value || '0', 'valeur'),
               gasLimit: RzTx.parseUint(gasInput.value || '0', 'gas'),
+              gasPrice: optionalUint(gasPriceInput.value, 'prix du gaz'),
             });
             resultZone.replaceChildren(el('div', { class: 'result-box ok' },
               'CALL soumis — txid ', el('a', { href: '#/explorer/tx/' + built.txid, class: 'mono' },
@@ -1715,13 +1785,14 @@ function renderAgents() {
             const buf = await fetch('/dashboard/templates/' + agentTpl.wasm).then(r => r.arrayBuffer());
             const code = new Uint8Array(buf);
             const account = await api('/wallet?address=' + wallet);
-            const predicted = RzTx.deriveContractAddress(wallet, BigInt(account.nextNonce));
+            const nonce = BigInt(account.nextNonce);
+            const predicted = RzTx.deriveContractAddress(wallet, nonce);
             await sendFromWallet({
-              to: EMPTY_ADDRESS, kind: RzTx.KIND.DEPLOY, data: code, gasLimit: 2_000_000n,
+              to: EMPTY_ADDRESS, kind: RzTx.KIND.DEPLOY, data: code, gasLimit: 2_000_000n, nonce,
             });
             await sendFromWallet({
               to: predicted, kind: RzTx.KIND.CALL, data: new Uint8Array([0]),
-              gasLimit: 500_000n, nonceOffset: 1,
+              gasLimit: 500_000n, nonce: nonce + 1n,
             });
             AgentStore.add({ name: nameInput.value.trim() || 'agent', address: predicted });
             refreshList();
@@ -1750,6 +1821,14 @@ function renderAgents() {
 
 /* ================= page: boxes ================= */
 
+/** Display value of a register; an I64 is signed 64-bit big-endian two's complement (BoxRegister.i64). */
+function registerValue(reg) {
+  return reg.type === 'STRING' ? '« ' + cleanChain(reg.string) + ' »'
+    : reg.type === 'I64' ? BigInt.asIntN(64, BigInt('0x' + (reg.hex || '0'))).toString()
+    : reg.type === 'BOOL' ? (reg.hex === '01' ? 'true' : 'false')
+    : reg.hex;
+}
+
 function renderBoxes() {
   $view.append(el('h1', null, 'Data boxes'),
     el('p', { class: 'sub' }, 'Objets d’état de première classe pour le stockage on-chain (mémoire d’agent, oracles, annuaires) — valeur verrouillée proportionnelle à la taille, rente de stockage, registres typés.'));
@@ -1769,12 +1848,8 @@ function renderBoxes() {
   const listZone = el('div');
 
   function registerView(reg) {
-    const value = reg.type === 'STRING' ? '« ' + cleanChain(reg.string) + ' »'
-      : reg.type === 'I64' ? BigInt('0x' + (reg.hex || '0')).toString()
-      : reg.type === 'BOOL' ? (reg.hex === '01' ? 'true' : 'false')
-      : reg.hex;
     return el('div', { class: 'mono muted', style: 'font-size:12px' },
-      el('span', { class: 'badge' }, reg.type), ' ', short(String(value), 32));
+      el('span', { class: 'badge' }, reg.type), ' ', short(String(registerValue(reg)), 32));
   }
 
   function boxCard(b, refresh) {
@@ -1807,11 +1882,6 @@ function renderBoxes() {
           },
         }, 'Détruire'));
     }
-    if (App.stats.height >= b.expiresAtHeight) {
-      actions.append(el('button', {
-        class: 'small', onclick: () => boxTx(RzTx.KIND.BOX_COLLECT, RzTx.encodeBoxTarget(b.id), 'BOX_COLLECT'),
-      }, 'Collecter la rente'));
-    }
     return el('div', { class: 'tpl' },
       el('div', { class: 'mono', style: 'font-size:12px' }, short(b.id, 14)),
       el('p', { style: 'margin:6px 0' },
@@ -1827,7 +1897,7 @@ function renderBoxes() {
   // from the current registers as JSON — crude but complete for v1.
   function editRegistersPrompt(b) {
     const current = (b.registers || []).map(r => ({
-      type: r.type, value: r.type === 'STRING' ? cleanChain(r.string) : r.type === 'I64' ? BigInt('0x' + (r.hex || '0')).toString() : r.type === 'BOOL' ? (r.hex === '01' ? 'true' : 'false') : r.hex,
+      type: r.type, value: r.type === 'STRING' ? cleanChain(r.string) : registerValue({ type: r.type, hex: r.hex }),
     }));
     const raw = prompt('Registres (JSON [{type, value}], types: ' + REGISTER_TYPES.join('/') + ') :',
       JSON.stringify(current));
@@ -1902,9 +1972,10 @@ function renderBoxes() {
             ev.target.disabled = true;
             try {
               const account = await api('/wallet?address=' + wallet);
-              const boxId = RzTx.deriveBoxId(wallet, BigInt(account.nextNonce));
+              const nonce = BigInt(account.nextNonce);
+              const boxId = RzTx.deriveBoxId(wallet, nonce);
               const built = await sendFromWallet({
-                to: wallet, kind: RzTx.KIND.BOX_CREATE,
+                to: wallet, kind: RzTx.KIND.BOX_CREATE, nonce,
                 data: RzTx.encodeBoxCreate(currentRegs()),
                 amount: RzTx.parseUint(valueInput.value || '0', 'valeur'),
               });
@@ -1925,7 +1996,7 @@ function renderBoxes() {
           el('dt', null, 'State root'), el('dd', { class: 'mono' },
             App.stats.stateRoot ? short(App.stats.stateRoot, 16) : '—')),
         el('p', { class: 'muted', style: 'font-size:12.5px' },
-          'Une box verrouille de la valeur proportionnelle à sa taille (anti-dust). Passé la période, la rente devient exigible : n’importe qui peut la collecter (BOX_COLLECT) — une box sans payeur finit détruite, l’état ne grossit pas indéfiniment.'))));
+          'Une box verrouille de la valeur proportionnelle à sa taille (anti-dust). Passé la période, la rente devient exigible : le producteur du bloc la collecte (BOX_COLLECT, frappé dans le bloc et versé au mineur) — un wallet ne peut pas la soumettre. Une box sans payeur finit détruite, l’état ne grossit pas indéfiniment.'))));
   refreshList();
   regsZone.append(regRow());
   refreshMin();

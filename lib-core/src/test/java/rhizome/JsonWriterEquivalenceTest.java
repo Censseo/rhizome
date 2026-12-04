@@ -305,6 +305,45 @@ class JsonWriterEquivalenceTest {
         assertNonceKeyIsAccountNonce(written);
     }
 
+    /**
+     * L15: {@code gasPrice} is the one transaction quantity nothing bounds below 2^53 — consensus
+     * only requires {@code value + gasLimit x gasPrice} to be affordable, so a call with
+     * {@code gasLimit = 0} may name any price up to 2^63-1 — and a bare JSON number above 2^53 loses
+     * digits in a JS {@code Number}. Both writers therefore emit it as a decimal string (the way
+     * {@code timestamp} already is), and {@code fromJson} reads the string back exactly, so the
+     * transaction hash survives the JSON round trip. Amount, fee, gasLimit and nonce stay numbers:
+     * balances are bounded by the supply (~3e12), gasLimit by {@code maxTxGas}, nonce is a counter.
+     */
+    @Test
+    void gasPriceAboveTwoPow53IsADecimalStringInBothWritersAndRoundTrips() {
+        long gasPrice = (1L << 62) + 1;
+        Transaction tx = buildSigned(SignatureScheme.ED25519, null, TransactionKind.CALL,
+            new byte[] {1, 2, 3}, 0, gasPrice, 0, 0, 11, 1_750_000_000_000L, hexLetterAddress());
+
+        byte[] written = write(tx);
+        assertSameJson(tx.toJson(), written);
+
+        String expected = Long.toString(gasPrice);
+        assertEquals(expected, tx.toJson().getString("gasPrice"), "org.json writer");
+        assertEquals(expected, new JSONObject(new String(written, StandardCharsets.UTF_8))
+            .getString("gasPrice"), "JsonSink writer");
+
+        Transaction back = Transaction.of(new JSONObject(new String(written, StandardCharsets.UTF_8)));
+        assertEquals(gasPrice, back.gasPrice(), "the decimal string parses back to the exact long");
+        assertEquals(tx.hashContents(), back.hashContents(), "the hash survives the JSON round trip");
+    }
+
+    /** The pre-L15 form (a bare number) must keep parsing: a submitter that never moved still works. */
+    @Test
+    void fromJsonStillAcceptsAGasPriceWrittenAsABareNumber() {
+        long gasPrice = (1L << 62) + 1;
+        Transaction tx = buildSigned(SignatureScheme.ED25519, null, TransactionKind.CALL,
+            new byte[] {1, 2, 3}, 0, gasPrice, 0, 0, 11, 1_750_000_000_000L, hexLetterAddress());
+
+        JSONObject legacyForm = tx.toJson().put("gasPrice", gasPrice);
+        assertEquals(gasPrice, Transaction.of(legacyForm).gasPrice());
+    }
+
     // ---- Block matrix ---------------------------------------------------------------------
 
     private static byte[] write(Block block) {

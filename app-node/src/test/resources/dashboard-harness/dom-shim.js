@@ -168,6 +168,7 @@
     querySelectorAll() {
       return [];
     },
+    addEventListener() {},
   };
 
   /** Every element ever created, in creation order — the driver's assertion surface. */

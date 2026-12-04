@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 import java.util.function.UnaryOperator;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -57,20 +58,71 @@ class NodeConfigFromEnvTest {
         assertTrue(c.peerToken().isEmpty());
     }
 
+    /** Every boolean switch the node reads, with the way to observe it on the parsed config. */
+    private static final Map<String, Function<NodeConfig, Boolean>> BOOLEAN_SWITCHES = Map.of(
+        "RHIZOME_ALLOW_OPEN_API", NodeConfig::allowOpenApi,
+        "RHIZOME_ALLOW_PRIVATE_PEERS", NodeConfig::allowPrivatePeers,
+        "RHIZOME_SNAP_ALLOW_HTTP", NodeConfig::snapAllowHttp,
+        "RHIZOME_PROTECT_READS", NodeConfig::protectReads,
+        "RHIZOME_TRUST_XFF", NodeConfig::trustXff);
+
     @Test
-    void theBooleanSwitchesAreOnlyTrueForTheLiteralTrue() {
-        // A typo must fail closed. "1", "yes" and "TRUE " are all distinguishable mistakes, and
-        // only the last should turn a dangerous switch on.
-        for (String value : new String[] {"1", "yes", "on", "", " "}) {
-            NodeConfig c = NodeConfig.fromEnv(env(
-                "RHIZOME_TRUST_XFF", value, "RHIZOME_ALLOW_OPEN_API", value,
-                "RHIZOME_PROTECT_READS", value));
-            assertFalse(c.trustXff(), "trustXff must not be enabled by '" + value + "'");
-            assertFalse(c.allowOpenApi(), "allowOpenApi must not be enabled by '" + value + "'");
-            assertFalse(c.protectReads(), "protectReads must not be enabled by '" + value + "'");
+    void everyBooleanSwitchReadsTrueAndFalseCaseInsensitivelyAndUnsetIsFalse() {
+        BOOLEAN_SWITCHES.forEach((variable, read) -> {
+            for (String on : new String[] {"true", "TRUE", " True "}) {
+                assertTrue(read.apply(NodeConfig.fromEnv(env(variable, on))),
+                    variable + "='" + on + "' enables it");
+            }
+            for (String off : new String[] {"false", "FALSE", " False "}) {
+                assertFalse(read.apply(NodeConfig.fromEnv(env(variable, off))),
+                    variable + "='" + off + "' disables it");
+            }
+            for (String unset : new String[] {"", " "}) {
+                assertFalse(read.apply(NodeConfig.fromEnv(env(variable, unset))),
+                    variable + "='" + unset + "' is unset, so the default");
+            }
+        });
+    }
+
+    @Test
+    void aBooleanSwitchOtherThanTrueOrFalseIsAStartupErrorNamingTheVariable() {
+        // "1", "yes" and "on" used to read false without a word, so RHIZOME_TRUST_XFF=yes behind a
+        // proxy left every client sharing one rate-limit identity (H5) and RHIZOME_PROTECT_READS=1
+        // left the reads open. A switch the operator meant to flip must either flip or refuse.
+        BOOLEAN_SWITCHES.keySet().forEach(variable -> {
+            for (String bad : new String[] {"1", "0", "yes", "no", "on", "off", "t", "truee", "enabled"}) {
+                var refused = assertThrows(IllegalArgumentException.class,
+                    () -> NodeConfig.fromEnv(env(variable, bad)), variable + "=" + bad);
+                assertTrue(refused.getMessage().contains(variable), refused.getMessage());
+                assertTrue(refused.getMessage().contains(bad),
+                    "the message quotes the offending value: " + refused.getMessage());
+            }
+        });
+    }
+
+    @Test
+    void anApiOrPeerTokenShorterThanSixteenCharactersIsAStartupError() {
+        for (String variable : new String[] {"RHIZOME_API_TOKEN", "RHIZOME_PEER_TOKEN"}) {
+            String shortToken = "k".repeat(15);
+            var refused = assertThrows(IllegalArgumentException.class,
+                () -> NodeConfig.fromEnv(env(variable, shortToken)), variable);
+            assertTrue(refused.getMessage().contains(variable), refused.getMessage());
+            assertTrue(refused.getMessage().contains("16"), "states the minimum: " + refused.getMessage());
+            assertFalse(refused.getMessage().contains(shortToken), "a secret is never echoed");
+            // Measured after trimming: padding cannot buy length the secret does not have.
+            assertThrows(IllegalArgumentException.class,
+                () -> NodeConfig.fromEnv(env(variable, "  " + shortToken + "  ")), variable);
         }
-        NodeConfig on = NodeConfig.fromEnv(env("RHIZOME_TRUST_XFF", " TRUE "));
-        assertTrue(on.trustXff(), "trimmed and case-insensitive 'true' enables it");
+        String ok = "k".repeat(16);
+        assertEquals(ok, NodeConfig.fromEnv(env("RHIZOME_API_TOKEN", ok)).apiToken().orElseThrow());
+        assertEquals(ok, NodeConfig.fromEnv(env("RHIZOME_PEER_TOKEN", " " + ok + " ")).peerToken().orElseThrow());
+    }
+
+    @Test
+    void anUnsetOrBlankTokenIsStillNoToken() {
+        NodeConfig c = NodeConfig.fromEnv(env("RHIZOME_API_TOKEN", "", "RHIZOME_PEER_TOKEN", " "));
+        assertTrue(c.apiToken().isEmpty());
+        assertTrue(c.peerToken().isEmpty());
     }
 
     @Test
@@ -123,8 +175,57 @@ class NodeConfigFromEnvTest {
     @Test
     void anUnknownNetworkIsAHardFailure() {
         // A typo here silently puts the node on the wrong chain, so it must not fall back.
-        assertThrows(IllegalArgumentException.class,
+        var refused = assertThrows(IllegalArgumentException.class,
             () -> NodeConfig.fromEnv(k -> "RHIZOME_NETWORK".equals(k) ? "mainnett" : null));
+        assertTrue(refused.getMessage().contains("mainnett"), refused.getMessage());
+    }
+
+    @Test
+    void anAbsentOrBlankNetworkIsAStartupErrorListingTheValidNames() {
+        // There is no default network: an absent RHIZOME_NETWORK used to boot the real chain.
+        UnaryOperator<String> absent = k -> null;
+        for (String blank : new String[] {"", "   "}) {
+            UnaryOperator<String> set = k -> "RHIZOME_NETWORK".equals(k) ? blank : null;
+            for (UnaryOperator<String> environment : List.of(absent, set)) {
+                var refused = assertThrows(IllegalArgumentException.class,
+                    () -> NodeConfig.fromEnv(environment), "blank='" + blank + "'");
+                assertTrue(refused.getMessage().contains("RHIZOME_NETWORK"), refused.getMessage());
+                assertTrue(refused.getMessage().contains("mainnet, testnet, devnet, staging"),
+                    "lists the valid names: " + refused.getMessage());
+            }
+        }
+    }
+
+    @Test
+    void mainnetIsRefusedWhileItsShippedGenesisAllocationIsProvisional() {
+        // genesis/rhizome-mainnet.json is marked provisional: a mainnet process must not boot on
+        // a placeholder supply. The refusal reads the marker from the artifact itself.
+        var refused = assertThrows(IllegalArgumentException.class,
+            () -> NodeConfig.fromEnv(env("RHIZOME_NETWORK", "mainnet")));
+        assertTrue(refused.getMessage().contains("provisional"), refused.getMessage());
+        assertTrue(refused.getMessage().contains("RHIZOME_SNAPSHOT"),
+            "says what to do: " + refused.getMessage());
+        assertThrows(IllegalArgumentException.class,
+            () -> NodeConfig.fromEnv(env("RHIZOME_NETWORK", "mainnet", "RHIZOME_SNAPSHOT", "  ")),
+            "a blank RHIZOME_SNAPSHOT is no operator allocation");
+    }
+
+    @Test
+    void mainnetWithAnOperatorSnapshotIsAccepted() {
+        NodeConfig c = NodeConfig.fromEnv(env("RHIZOME_NETWORK", "mainnet",
+            "RHIZOME_SNAPSHOT", "/var/lib/rhizome/genesis.json"));
+        assertEquals(rhizome.core.blockchain.NetworkParameters.cleanMainnet().chainId(), c.params().chainId());
+        assertEquals("/var/lib/rhizome/genesis.json", c.snapshotPath().orElseThrow());
+    }
+
+    @Test
+    void theOtherNetworksBootWithoutAnOperatorSnapshot() {
+        assertEquals(rhizome.core.blockchain.NetworkParameters.testnet().chainId(),
+            NodeConfig.fromEnv(env("RHIZOME_NETWORK", "testnet")).params().chainId());
+        assertEquals(rhizome.core.blockchain.NetworkParameters.devnet().chainId(),
+            NodeConfig.fromEnv(env("RHIZOME_NETWORK", "devnet")).params().chainId());
+        assertEquals(rhizome.core.blockchain.NetworkParameters.staging().chainId(),
+            NodeConfig.fromEnv(env("RHIZOME_NETWORK", "staging")).params().chainId());
     }
 
     @Test
@@ -134,10 +235,31 @@ class NodeConfigFromEnvTest {
     }
 
     @Test
-    void snapSyncIsOnlyTheLiteralSnap() {
-        assertTrue(NodeConfig.fromEnv(env("RHIZOME_SYNC", "SNAP")).snapSync());
+    void aMalformedPeerEntryIsAStartupErrorNamingTheEntry() {
+        // PeerRegistry.addSeeds drops an entry that is not an http(s) URL with a host, so
+        // "host:3000" (no scheme) used to leave the node running alone — mining a private chain.
+        for (String bad : new String[] {"host:3000", "peer.example", "ftp://peer.example", "http://", "https:///x"}) {
+            var refused = assertThrows(IllegalArgumentException.class,
+                () -> NodeConfig.fromEnv(env("RHIZOME_PEERS", "http://a:1, " + bad + " ,http://b:2")), bad);
+            assertTrue(refused.getMessage().contains("RHIZOME_PEERS"), refused.getMessage());
+            assertTrue(refused.getMessage().contains(bad), "names the entry: " + refused.getMessage());
+        }
+    }
+
+    @Test
+    void rhizomeSyncIsSnapOrFullAndAnyOtherValueIsAStartupErrorNamingTheVariable() {
+        assertTrue(NodeConfig.fromEnv(env("RHIZOME_SYNC", "snap")).snapSync());
+        assertTrue(NodeConfig.fromEnv(env("RHIZOME_SYNC", " SNAP ")).snapSync());
+        assertFalse(NodeConfig.fromEnv(env()).snapSync(), "unset is a full sync");
+        assertFalse(NodeConfig.fromEnv(env("RHIZOME_SYNC", "")).snapSync(), "blank is unset");
         assertFalse(NodeConfig.fromEnv(env("RHIZOME_SYNC", "full")).snapSync());
-        assertFalse(NodeConfig.fromEnv(env("RHIZOME_SYNC", "snapshot")).snapSync());
+        // "snapshot" and "snp" used to fall through to a full sync in silence (L10 follow-up).
+        for (String typo : new String[] {"snp", "snapshot", "snap1", "fast", "1", "true"}) {
+            var refused = assertThrows(IllegalArgumentException.class,
+                () -> NodeConfig.fromEnv(env("RHIZOME_SYNC", typo)), typo);
+            assertTrue(refused.getMessage().contains("RHIZOME_SYNC"), refused.getMessage());
+            assertTrue(refused.getMessage().contains(typo), "quotes the value: " + refused.getMessage());
+        }
     }
 
     @Test

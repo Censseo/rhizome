@@ -4,7 +4,6 @@ import org.junit.jupiter.api.Test;
 
 import rhizome.core.block.Block;
 import rhizome.core.block.dto.BlockDto;
-import rhizome.core.user.User;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -15,13 +14,13 @@ class BlockTest {
     @Test
     void checkBlockJsonSerialization() {
         var a = Block.empty();
-        var miner = User.create();
-        var receiver = User.create();
+        var miner = TestParty.create();
+        var receiver = TestParty.create();
         var t = miner.mine();
         a.addTransaction(t);
         // send tiny shares to receiver:
         for(int i = 0; i < 5; i++) {
-            a.addTransaction(miner.send(receiver, 1));
+            a.addTransaction(miner.send(receiver, 10_000));
         }
         Block b;
         b = Block.of(a.toJson());
@@ -31,13 +30,13 @@ class BlockTest {
     @Test
     void checkBlockStructSerialization() {
         var a = Block.empty();
-        var miner = User.create();
-        var receiver = User.create();
+        var miner = TestParty.create();
+        var receiver = TestParty.create();
         var t = miner.mine();
         a.addTransaction(t);
         // send tiny shares to receiver:
         for(int i = 0; i < 5; i++) {
-            a.addTransaction(miner.send(receiver, 1));
+            a.addTransaction(miner.send(receiver, 10_000));
         }
         var d = a.serialize();
         var b = Block.of(d, a.transactions());
@@ -47,13 +46,13 @@ class BlockTest {
     @Test
     void checkBlockNetworkSerialization() {
         var blockA = Block.empty();
-        var miner = User.create();
-        var receiver = User.create();
+        var miner = TestParty.create();
+        var receiver = TestParty.create();
         var transaction = miner.mine();
         blockA.addTransaction(transaction);
         // send tiny shares to receiver:
         for(int i = 0; i < 5; i++) {
-            blockA.addTransaction(miner.send(receiver, 1));
+            blockA.addTransaction(miner.send(receiver, 10_000));
         }
         var blockADto = blockA.serialize();
         var blockABuf = blockADto.toBuffer();

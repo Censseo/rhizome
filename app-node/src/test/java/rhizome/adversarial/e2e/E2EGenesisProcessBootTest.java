@@ -48,10 +48,11 @@ class E2EGenesisProcessBootTest {
     @TempDir
     Path tempDir;
 
-    /** How long a scenario waits for a healthy child's HTTP port to come up. Empirically a cold
-     *  boot with no snapshot resolves in well under a second; this leaves generous headroom for a
-     *  loaded CI box without inflating the failure-path budgets below, which do not need it. */
-    private static final long BOOT_WAIT_MS = 15_000;
+    /** How long a scenario waits for a healthy child's HTTP port to come up. A cold boot takes about
+     *  two seconds, but on a shared disk boots of 12 and 16 seconds were measured, with the main
+     *  thread inside the first {@code RocksDB.open}, so the wait leaves room for that. Every use is
+     *  a wait for something that must happen, so a healthy run never pays for the headroom. */
+    private static final long BOOT_WAIT_MS = 60_000;
 
     /** How long a scenario waits to confirm a fail-fast child's port NEVER opens. Empirically a
      *  rejected config or an oversized/missing snapshot fails during argument parsing (well under
@@ -68,7 +69,9 @@ class E2EGenesisProcessBootTest {
      * empty ledger) under a genuine shell environment, hoping the real {@code System.getenv()}
      * path or the real classpath-resource loading disagrees with what the injected-lookup-function
      * unit tests already lock down — the one thing none of them can prove, since none of them ever
-     * runs as a separate process with real environment variables.
+     * runs as a separate process with real environment variables. Mainnet's shipped resource is
+     * provisional, so a mainnet process without an operator snapshot is refused before its port
+     * opens (API-23); its pinned genesis is recomputed in this JVM for the comparison instead.
      */
     @Test
     void configPrecedenceHoldsAcrossFileResourceAndEmptyThroughRealOsProcesses() throws Exception {
@@ -87,26 +90,28 @@ class E2EGenesisProcessBootTest {
                     + "(supply 0), not silently pick up some other source");
         }
 
-        // (b) mainnet, no RHIZOME_SNAPSHOT: falls back to the shipped classpath resource, which
-        // pins the real S0.
-        String mainnetHash;
+        // (b) mainnet, no RHIZOME_SNAPSHOT: the shipped allocation is provisional, so the process
+        // refuses to start before it ever opens its port (API-23).
         try (ProcessHarness mainnetDefault = ProcessHarness.builder()
                 .dataDir(tempDir.resolve("mainnet-default"))
                 .network("mainnet")
                 .start()) {
-            assertTrue(mainnetDefault.awaitPortOpen(BOOT_WAIT_MS, POLL_INTERVAL_MS),
-                "a default mainnet node with no snapshot override never opened its port: stderr="
+            assertTrue(mainnetDefault.awaitExit(BOOT_WAIT_MS),
+                "a mainnet process with the provisional shipped allocation must exit, not run: stderr="
                     + mainnetDefault.stderr());
-            JSONObject genesis = getJson(mainnetDefault.port(), "/block?blockId=1");
-            assertEquals(Long.toString(NetworkParameters.cleanMainnet().genesisSupply()),
-                genesis.getString("supply"),
-                "a real mainnet PROCESS with no snapshot override must commit the pinned S0");
-            mainnetHash = genesis.getString("hash");
+            assertNotEquals(0, mainnetDefault.exitCode(),
+                "a mainnet process must refuse to boot on the provisional shipped allocation");
+            assertTrue(mainnetDefault.stderr().contains("provisional"),
+                "the refusal names the provisional allocation: " + mainnetDefault.stderr());
+            assertFalse(mainnetDefault.awaitPortOpen(NEVER_OPENS_WAIT_MS, POLL_INTERVAL_MS),
+                "a refused mainnet process must never accept a TCP connection");
+        }
 
-            // Recomputed independently, IN THIS JVM, from nothing the child process's boot path
-            // touched: read the identical shipped resource by hand and rebuild genesis with the
-            // pure function the unit suites already lock -- so agreement cannot be an artifact of
-            // both sides sharing one (possibly buggy) code path.
+        // Recomputed independently, IN THIS JVM, from the shipped resource read by hand, with the
+        // pure function the unit suites already lock: the reference the operator-allocation node
+        // below is compared against.
+        String mainnetHash;
+        {
             String resourcePath = NetworkParameters.cleanMainnet().genesisSnapshotResource().orElseThrow();
             byte[] resourceBytes;
             try (InputStream in = getClass().getClassLoader().getResourceAsStream(resourcePath)) {
@@ -115,11 +120,8 @@ class E2EGenesisProcessBootTest {
             }
             LedgerSnapshot expected = LedgerSnapshot.fromJson(
                 new JSONObject(new String(resourceBytes, StandardCharsets.UTF_8)));
-            String expectedHash = GenesisBlock.build(NetworkParameters.cleanMainnet(), expected)
+            mainnetHash = GenesisBlock.build(NetworkParameters.cleanMainnet(), expected)
                 .hash().toHexString();
-            assertEquals(expectedHash, mainnetHash,
-                "the real process's genesis hash does not match GenesisBlock.build() over the "
-                    + "shipped allocation, recomputed independently in this JVM");
         }
 
         // (c) mainnet, RHIZOME_SNAPSHOT pointing at a real file with the SAME total as the pin but
@@ -223,9 +225,13 @@ class E2EGenesisProcessBootTest {
         // any store, so today this passes structurally; the point of asserting it is to catch a
         // future reordering (e.g. a store opened before the snapshot read) the moment it starts
         // to matter.
+        Path retryAllocation = E2EFixtures.premine(tempDir.resolve("retry-allocation.json"),
+            NetworkParameters.cleanMainnet(),
+            Map.of(E2EFixtures.Identity.generate(), NetworkParameters.cleanMainnet().genesisSupply()));
         try (ProcessHarness retry = ProcessHarness.builder()
                 .dataDir(dataDir)
                 .network("mainnet")
+                .snapshot(retryAllocation)
                 .start()) {
             assertTrue(retry.awaitPortOpen(BOOT_WAIT_MS, POLL_INTERVAL_MS),
                 "a correctly-configured retry at the SAME data directory a failed attempt just "

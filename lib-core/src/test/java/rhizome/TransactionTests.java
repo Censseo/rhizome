@@ -5,7 +5,6 @@ import org.junit.jupiter.api.Test;
 import rhizome.core.transaction.Transaction;
 import rhizome.core.transaction.TransactionImpl;
 import rhizome.core.transaction.dto.TransactionDto;
-import rhizome.core.user.User;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -24,11 +23,11 @@ class TransactionTests {
 
     @Test
     void checkTransactionJsonSerialization() {
-        User miner = User.create();
-        User receiver = User.create();
+        TestParty miner = TestParty.create();
+        TestParty receiver = TestParty.create();
 
         Transaction t = miner.mine();
-        Transaction t2 = miner.send(receiver, 30.0);
+        Transaction t2 = miner.send(receiver, 300_000);
 
         assertTrue(t2.signatureValid());
 
@@ -51,11 +50,11 @@ class TransactionTests {
 
     @Test
     void checkTransactionStructSerialization() {
-        User miner = User.create();
-        User receiver = User.create();
+        TestParty miner = TestParty.create();
+        TestParty receiver = TestParty.create();
 
         Transaction t = miner.mine();
-        Transaction t2 = miner.send(receiver, 30.0);
+        Transaction t2 = miner.send(receiver, 300_000);
 
         assertTrue(t2.signatureValid());
 
@@ -83,8 +82,8 @@ class TransactionTests {
         // P7: the block-size pre-check now sums sizeBytes() instead of building a DTO per tx via
         // serialize().getSize(). The two must be exactly equal for every kind or the block-size cap
         // check would diverge from the real wire size.
-        User u = User.create();
-        Transaction transfer = u.send(User.create(), 12.5);
+        TestParty u = TestParty.create();
+        Transaction transfer = u.send(TestParty.create(), 125_000);
         Transaction coinbase = u.mine();
         assertEquals(transfer.serialize().getSize(), ((TransactionImpl) transfer).sizeBytes());
         assertEquals(coinbase.serialize().getSize(), ((TransactionImpl) coinbase).sizeBytes());
@@ -107,11 +106,11 @@ class TransactionTests {
 
     @Test
     void checkTransactionCopy() {
-        User miner = User.create();
-        User receiver = User.create();
+        TestParty miner = TestParty.create();
+        TestParty receiver = TestParty.create();
 
         Transaction t = miner.mine();
-        Transaction t2 = miner.send(receiver, 30.0);
+        Transaction t2 = miner.send(receiver, 300_000);
 
         Transaction a = Transaction.of(t);
         Transaction b = Transaction.of(t2);

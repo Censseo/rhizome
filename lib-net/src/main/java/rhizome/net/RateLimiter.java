@@ -7,7 +7,7 @@ import java.util.function.LongSupplier;
 /**
  * Per-client SLIDING-window rate limiter with a hard cap on the number of tracked
  * clients — so it cannot leak memory under a spray of distinct source IPs
- * (Pandanite issue #52, where the limiter accumulated IPs without eviction).
+ * (a limiter that accumulates IPs without eviction would).
  *
  * <p>The window glides rather than resetting: each client keeps the current and the
  * previous window's counters, and the admitted rate is the weighted sum

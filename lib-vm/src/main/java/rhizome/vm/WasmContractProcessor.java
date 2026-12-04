@@ -79,8 +79,9 @@ public final class WasmContractProcessor implements ContractProcessor {
 
     /**
      * Amortized cadence of the durable interval prune ({@code pruneThrough} range tombstones) —
-     * see {@link PruneCadence}: the per-height deletes run on every appended block, the interval
-     * deleteRange is only the backstop for rows committed before a restart.
+     * see {@link PruneCadence}: the per-height deletes run on every appended block that is not an
+     * interval one, the interval deleteRange covers the rows committed before a restart and, on its
+     * own block, the per-height deletes too.
      */
     private final PruneCadence durablePrune = new PruneCadence();
 
@@ -201,8 +202,11 @@ public final class WasmContractProcessor implements ContractProcessor {
         // (charge saturates at used=limit=0 — there is no budget to take a fee FROM), which is
         // harmless: no execution happens and the sender gains nothing. Changing that would
         // alter historical fees — a consensus change, not a fix.
+        // The input bytes are part of the intrinsic cost: they ride in the transaction whatever the
+        // call then does, and the mempool ranks a CALL by the gas price it pays per byte, so a
+        // revert-at-once call must still be charged for them (a nested call already is).
         try {
-            meter.charge(GasSchedule.CALL_BASE);
+            meter.charge(GasSchedule.CALL_BASE + (long) input.length * GasSchedule.PER_BYTE);
         } catch (OutOfGasException e) {
             return ContractResult.outOfGas(meter.used(), "out of gas for call");
         }
@@ -234,7 +238,7 @@ public final class WasmContractProcessor implements ContractProcessor {
         // Same intrinsic charge as call() so a dry-run's gasUsed reflects the real cost of the
         // execution it reports (and the /call_readonly gas budget accounts for it).
         try {
-            meter.charge(GasSchedule.CALL_BASE);
+            meter.charge(GasSchedule.CALL_BASE + (long) input.length * GasSchedule.PER_BYTE);
         } catch (OutOfGasException e) {
             return ContractResult.outOfGas(meter.used(), "out of gas for call");
         }
@@ -671,16 +675,23 @@ public final class WasmContractProcessor implements ContractProcessor {
     public void pruneToChainTip(long chainTip) {
         // headMap(cutoff, true) instead of a full-map removeIf: the index's key order makes the
         // expired prefix the head, so the prune visits only the heights it drops.
-        journals.pruneThrough(chainTip, baseStore::deleteJournal); // drop the durable copy too
-        receiptsByHeight.pruneThrough(chainTip, baseStore::deleteReceipts); // receipts prune on the journal schedule (F3)
+        long cutoff = chainTip - retainDepth;
+        // The interval range delete below drops every durable journal and receipt at or below the
+        // cutoff, so when it is due the per-height deletes would only repeat it. They are not free:
+        // one synced delete per retained height, under the engine lock — and the first block applied
+        // after a reorg window that was adopted prunes up to MAX_HEADER_WINDOW heights at once.
+        boolean rangeDelete = durablePrune.due(cutoff);
+        journals.pruneThrough(chainTip, rangeDelete ? null : baseStore::deleteJournal); // drop the durable copy too
+        receiptsByHeight.pruneThrough(chainTip,
+            rangeDelete ? null : baseStore::deleteReceipts); // receipts prune on the journal schedule (F3)
         changesByHeight.pruneThrough(chainTip, null);
         logsByHeight.pruneThrough(chainTip, null);
         // Interval prune of the durable rows, AMORTIZED via PruneCadence: the per-height deletes
         // above only reach heights still present in the RAM maps, which are EMPTY after a restart
         // — without an interval prune, every journal/receipt written before it would stay on
         // disk forever.
-        if (durablePrune.due(chainTip - retainDepth)) {
-            baseStore.pruneThrough(chainTip - retainDepth);
+        if (rangeDelete) {
+            baseStore.pruneThrough(cutoff);
         }
     }
 }

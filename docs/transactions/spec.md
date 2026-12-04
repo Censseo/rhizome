@@ -29,7 +29,7 @@ envelope, the signature/nonce/replay rules, the ledger, execution ordering, fees
 | Block selection by miner revenue | [BlockAssembler.java](../../lib-core/src/main/java/rhizome/core/blockchain/BlockAssembler.java) |
 | Account nonces | [NonceStore.java](../../lib-core/src/main/java/rhizome/core/blockchain/NonceStore.java), [InMemoryNonceStore.java](../../lib-core/src/main/java/rhizome/core/blockchain/InMemoryNonceStore.java) |
 | Cached parallel signature verification | [SignatureVerifier.java](../../lib-core/src/main/java/rhizome/core/blockchain/SignatureVerifier.java) |
-| Addresses / users | [PublicAddress.java](../../lib-core/src/main/java/rhizome/core/ledger/PublicAddress.java), [core/user/](../../lib-core/src/main/java/rhizome/core/user/) |
+| Addresses | [PublicAddress.java](../../lib-core/src/main/java/rhizome/core/ledger/PublicAddress.java) |
 
 **Does not own**
 
@@ -52,16 +52,29 @@ existed**. Box and token kinds reuse that same suffix with the gas fields pinned
 no VM). Every transaction is self-delimiting on the wire, so a block packs variable-length
 transactions back to back, bounded by `maxBlockSizeBytes`; the transaction wire cap is 128 KiB.
 
-Amounts and fees are integers in base units (`decimalScaleFactor` = 10 000 → "PDN") and are
+Amounts and fees are integers in base units (`decimalScaleFactor` = 10 000 → "RHZ") and are
 conceptually **unsigned**: any negative amount or fee is rejected — a negative withdrawal would
 mint money for the sender, a negative deposit would drive the recipient below zero.
+
+In a transaction's **JSON** form (`Transaction.toJson` and the `JsonSink` writer, kept byte-equivalent
+by `JsonWriterEquivalenceTest`) `timestamp` and `gasPrice` are decimal strings, because a 64-bit
+value above 2^53 would be rounded by a JavaScript `Number`: nothing bounds a `gasPrice` below that
+(`value + gasLimit × gasPrice` only has to be affordable, so `gasLimit = 0` allows any price).
+`amount`, `fee`, `gasLimit` and `accountNonce` stay numbers — bounded by the supply, by `maxTxGas` and
+by being a counter. `fromJson` reads every 64-bit field (`timestamp`, `amount`, `fee`, `accountNonce`,
+`gasLimit`, `gasPrice`) either way and strictly: a JSON integer or a decimal string in `[0, 2^63 - 1]`,
+and anything else — above the range (org.json would wrap it), negative, non-numeric (org.json would
+read it as the default), a float, a boolean, a null — is refused with 400, never defaulted or wrapped
+(CODEC-11). `chainId` gets the same rule over `[0, 2^31 - 1]`. The kind and the raw `data` / gas fields are
+judged before the hex payload is decoded. A token transaction's `amount` is zero;
+its token quantity is in `data` and appears in no JSON number. See [node-api](../node-api/spec.md) A-18.
 
 ### T-2 — Replay protection: chain-id + account nonce *(implemented)*
 
 The signed preimage commits `chainId` (prevents cross-network replay) and a strictly-sequential
-per-sender **account nonce** (prevents replay and ordering ambiguity within a network). Pandanite's
-`hashContents` had neither, and its anti-replay key included the *signature*, so Ed25519
-malleability (#37) allowed double execution.
+per-sender **account nonce** (prevents replay and ordering ambiguity within a network). A content
+hash with neither, whose anti-replay key includes the *signature*, lets Ed25519 malleability
+produce a second identity for one spend and allow double execution.
 
 Replay protection is a per-account **monotonic counter** — one committed leaf per account, not an
 unbounded `(address, nonce)` seen-set.
@@ -79,8 +92,8 @@ unbounded `(address, nonce)` seen-set.
    `maxBlockGas`) are checked here, **before any instruction runs**.
 2. **Application pass** (transactional): balances go through a **checked-arithmetic** ledger.
    Insufficient balance (underflow) and 64-bit overflow are both rejected cleanly with **full
-   rollback** — unchecked `uint64` arithmetic is what inflated balances in Pandanite's
-   `invalid.json` incident (§4.1).
+   rollback** — unchecked `uint64` arithmetic lets an underflowing withdrawal inflate balances
+   (§4.1).
 
 Money is conserved: each transaction is debited then credited, and the coinbase is pinned to the
 block's scheduled reward.
@@ -107,23 +120,55 @@ snapshot-bootstrapped node obtains replay-protection state **verifiably**. Each 
 Fees are consensus-**optional** — a block may include a zero-fee transaction and still be valid —
 but relaying and block-building enforce a mempool policy that keeps spam expensive:
 
-- Mainnet `minFee` = 10 base units (0.001 PDN); for a contract `CALL` the declared gas budget
+- Mainnet `minFee` = 10 base units (0.001 RHZ); for a contract `CALL` the declared gas budget
   `gasLimit × gasPrice` counts toward the floor. Testnet sets `minFee = 0` so local devnets
   transact with unfunded fees.
-- The block builder fills greedily **by miner revenue** — fronting each sender's ready nonce run,
-  with deterministic tie-breaks — rather than in raw address order, so a fee market forms under
-  contention instead of first-come ordering.
+- The block builder fills greedily **by miner revenue per serialized byte** — fronting each sender's
+  ready nonce run, with deterministic tie-breaks — rather than in raw address order, so a fee market
+  forms under contention instead of first-come ordering. A contract call is weighed by its declared
+  gas budget where that exceeds its bytes. Where the gas budget is the larger weight its rate is its
+  gas price, so the budget buys no rank; where the bytes are larger it is `gasLimit × gasPrice` per
+  byte. A call's input bytes are part of its intrinsic gas (`CALL_BASE + input bytes × PER_BYTE`, see
+  [contracts](../contracts/spec.md) V-2), so even a call that reverts at once pays the block at least
+  `gasPrice × (500 + input bytes)`: the declared rate is a lower bound of what the block pays per byte
+  for the input. What the rate does not see is a call that uses less than its gas limit. Rates are
+  compared exactly in integers (POOL-13).
 
 ### T-6 — Mempool DoS resistance *(implemented)*
 
 - A per-sender cap, plus eviction of **fully-parked** (nonce-gapped, never-minable) transactions in
-  favour of ready or higher-fee ones — so the pool cannot be cheaply and permanently stuffed to
-  censor honest traffic.
+  favour of ready or higher-rate ones — so the pool cannot be cheaply and permanently stuffed to
+  censor honest traffic. The parked victim is the lowest rate per byte; a ready newcomer displaces it
+  whatever its rate, a gapped one only when it pays strictly more per byte.
+- A full pool (by count or by bytes) displaces **live** transactions too: a newcomer takes the
+  cheapest live run tails it strictly outbids per serialized byte, a tail before its run's front, and
+  a front only when the newcomer also outbids it. The whole displacement is planned before anything is
+  removed, so a refused newcomer evicts nothing. A **gapped** newcomer, not minable at once, displaces
+  no live transaction at all (POOL-13).
 - That eviction runs **only after the newcomer's signature verifies**, so it is never a free
   unauthenticated lever.
+- The pool is bounded in **bytes** as well as in transactions (a count alone let 128 KiB payloads
+  fill the heap): a transaction is billed its wire length, plus the `data` of a transfer, whose
+  wire form omits it. Defaults, fixed in `MemPool` with no environment variable: 64 MiB in all,
+  2 MiB per sender, and a quarter of the global budget for **parked** bytes: those outside the
+  sender's contiguous nonce run from its confirmed next nonce, a live sender's gapped tail
+  included, so a tiny front cannot launder a tail that is parked once the front is mined. A refusal
+  is `QUEUE_FULL`. The per-sender budget is checked beside the per-sender count cap; the global and
+  parked ones after the signature and **before** any eviction, so a refused newcomer never evicts
+  anyone. Replace-by-fee is billed for the bytes it adds. Pool policy only: no block rule depends
+  on it.
 - A box/token transaction is refused at admission below its activation height (the executor's gate
   was admission-asymmetric, so on a delayed-activation network a premature box/token tx would be
   selected into and invalidate every candidate block).
+- A box or token payload is refused at admission (`BOX_PAYLOAD_INVALID` / `TOKEN_PAYLOAD_INVALID`)
+  when its length is one the processors can never apply, though the codec admits up to 128 KiB of
+  `data` for every kind but a transfer: exactly 32 bytes for a spend, exactly 40 for a token transfer
+  or burn, at most the registers a box of `maxBoxSizeBytes` holds for a create or update, at most the
+  longest symbol and name for a mint, each with the shortest decodable length as a floor. The bounds
+  are `BoxPayload.admissibleLength` and `TokenPayload.admissibleLength`, derived from the decoders, so
+  the largest legal payload of every kind still pools and is applied; a refused one is a payload the
+  processor soft-reverts in a block. Pool policy only: no block rule depends on it. Contract kinds
+  keep the codec's cap, bounded by the byte budget above.
 - Gas ceilings are mirrored at admission.
 
 ### T-7 — Cached parallel signature verification *(implemented)*
@@ -166,4 +211,4 @@ memoised on the validation path and hashing reuses a `ThreadLocal` digest.
 
 - `WHITEPAPER.md` §5.1 (transaction), §5.2 (execution), §5.3 (economics, fee market), §6.5
   (nonces as authenticated state), §7.1 (invariants), §7.3 (transaction-layer bounds)
-- `WHITEPAPER.md` §4.1, §4.6 — the C++ defects this design corrects
+- `WHITEPAPER.md` §4.1, §4.6 — the failure modes this design avoids

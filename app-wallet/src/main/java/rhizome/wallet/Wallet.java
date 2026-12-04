@@ -40,10 +40,6 @@ public final class Wallet {
         return new Wallet(pair.privateKey(), pair.publicKey(), null);
     }
 
-    private static Wallet fromPrivate(PrivateKey privateKey) {
-        return fromPrivate(privateKey, null);
-    }
-
     private static Wallet fromPrivate(PrivateKey privateKey, TofuPin chainIdPin) {
         return new Wallet(privateKey, privateKey.publicKey(), chainIdPin);
     }
@@ -77,7 +73,7 @@ public final class Wallet {
 
     /**
      * Env var that explicitly allows writing an UNENCRYPTED key file in non-interactive mode
-     * (value {@code 1}). Without it (or the CLI's {@code --plaintext}), {@link #save} refuses to
+     * (value {@code true}). Without it (or the CLI's {@code --plaintext}), {@link #save} refuses to
      * write a plaintext seed when no passphrase can be resolved and no console exists (audit S-3).
      */
     private static final String PLAINTEXT_ENV = "RHIZOME_WALLET_PLAINTEXT";
@@ -119,7 +115,7 @@ public final class Wallet {
 
     /**
      * As {@link #save(Path, char[])}; {@code allowPlaintext} (the CLI's {@code --plaintext}, or
-     * {@value #PLAINTEXT_ENV}{@code =1}) explicitly permits an unencrypted key file when no
+     * {@value #PLAINTEXT_ENV}{@code =true}) explicitly permits an unencrypted key file when no
      * passphrase is available. Without that opt-in a plaintext write is REFUSED in
      * non-interactive mode (no console): a silently unencrypted seed on disk is spendable by
      * anyone who reads it (audit S-3). Interactive sessions keep the loud warning and must
@@ -162,7 +158,7 @@ public final class Wallet {
     }
 
     private static void checkPlaintextAllowed(Path keyFile, boolean allowPlaintext) throws IOException {
-        if (allowPlaintext || "1".equals(System.getenv(PLAINTEXT_ENV))) {
+        if (allowPlaintext || WalletCli.envSwitch(PLAINTEXT_ENV)) {
             System.err.println("WARNING: writing wallet private key UNENCRYPTED to " + keyFile
                 + " — set " + PASSPHRASE_ENV + " to encrypt the key at rest (AES-256-GCM).");
             return;
@@ -172,7 +168,7 @@ public final class Wallet {
             // Non-interactive (script, cron, CI): nobody can answer a prompt, so a plaintext
             // seed would hit the disk with only a warning nobody reads. Fail closed instead.
             throw new IOException("refusing to write the wallet private key UNENCRYPTED in "
-                + "non-interactive mode: pass --plaintext or set " + PLAINTEXT_ENV + "=1 to "
+                + "non-interactive mode: pass --plaintext or set " + PLAINTEXT_ENV + "=true to "
                 + "override, or supply a passphrase (--passphrase-file / " + PASSPHRASE_ENV + ")");
         }
         System.err.println("WARNING: writing wallet private key UNENCRYPTED to " + keyFile
@@ -381,6 +377,17 @@ public final class Wallet {
                         : new TofuPin(legacy.chainId(), legacy.nodeUrl(), false);
                 }
             } else {
+                // A passphrase the operator supplied must meet an encrypted file. Accepting the
+                // plaintext copy silently would let a swapped-in key stand in for the real one.
+                String envPassphrase = System.getenv(PASSPHRASE_ENV);
+                if ((passphrase != null && passphrase.length > 0)
+                        || (envPassphrase != null && !envPassphrase.isEmpty())) {
+                    throw new IOException("wallet key file " + keyFile + " is not encrypted, but a "
+                        + "passphrase was supplied: refusing, so a plaintext key cannot silently take the "
+                        + "place of an encrypted one. To use this plaintext key on purpose, load it without "
+                        + "the passphrase (drop --passphrase-file and unset " + PASSPHRASE_ENV + "); to "
+                        + "encrypt it, create a new key with keygen and a passphrase.");
+                }
                 warnIfGroupOrOtherReadable(keyFile);
                 plaintext = content;
                 pin = extractPin(plaintext);
@@ -709,8 +716,8 @@ public final class Wallet {
 
     /**
      * Signs a native-token transaction (TOKEN_MINT/TRANSFER/BURN). Token ops carry no gas
-     * and move no PDN — the token amount is in {@code data}; {@code to} is the recipient
-     * for mint/transfer (ignored for burn). Only the {@code fee} moves in PDN.
+     * and move no RHZ — the token amount is in {@code data}; {@code to} is the recipient
+     * for mint/transfer (ignored for burn). Only the {@code fee} moves in RHZ.
      */
     public Transaction signedToken(rhizome.core.transaction.TransactionKind kind, PublicAddress to,
                                    byte[] data, long fee, int chainId, long nonce, long timestamp) {
