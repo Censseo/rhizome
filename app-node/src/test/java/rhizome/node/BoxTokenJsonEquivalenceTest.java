@@ -246,6 +246,9 @@ class BoxTokenJsonEquivalenceTest {
         return new JSONObject().put("scans", arr);
     }
 
+    /** L15: a token quantity is attacker-chosen up to 2^63-1, so it is a decimal string, never a
+     *  JSON number a JS {@code Number} would round. The oracle states that rule independently of
+     *  the production writer. */
     private static JSONObject legacyTokenJson(TokenMeta meta) {
         return new JSONObject()
             .put("id", legacyHexLower(meta.id().toBytes()))
@@ -253,7 +256,7 @@ class BoxTokenJsonEquivalenceTest {
             .put("symbol", meta.symbol())
             .put("name", meta.name())
             .put("decimals", meta.decimals())
-            .put("totalSupply", meta.totalSupply())
+            .put("totalSupply", Long.toString(meta.totalSupply()))
             .put("createdHeight", meta.createdHeight());
     }
 
@@ -456,7 +459,7 @@ class BoxTokenJsonEquivalenceTest {
     // ---- /token, /token_balance, /tokens --------------------------------------------------------
 
     private static List<String> stringEscapingCorpus() {
-        return List.of("", "</script>", "\"", "\\", "\u0000text", "a\u2028b", "PNDA");
+        return List.of("", "</script>", "\"", "\\", "\u0000text", "a\u2028b", "TKNA");
     }
 
     @Test
@@ -483,7 +486,7 @@ class BoxTokenJsonEquivalenceTest {
 
     @Test
     void tokenBalanceEndpointIsLowercaseHex() {
-        TokenMeta meta = new TokenMeta(TokenId.of(filledId(0xE5)), filledAddress(0xE6), "PNDA", "Panda Coin",
+        TokenMeta meta = new TokenMeta(TokenId.of(filledId(0xE5)), filledAddress(0xE6), "TKNA", "Token Coin",
             8, 1_000_000L, 1L);
         PublicAddress holder = filledAddress(0xE7);
         seedToken(meta, holder, 12345L);
@@ -495,7 +498,7 @@ class BoxTokenJsonEquivalenceTest {
         JSONObject legacy = new JSONObject()
             .put("token", legacyHexLower(meta.id().toBytes()))
             .put("address", legacyHexLower(holder.toBytes()))
-            .put("balance", node.tokenBalance(TokenBalanceKey.of(meta.id(), holder)));
+            .put("balance", Long.toString(node.tokenBalance(TokenBalanceKey.of(meta.id(), holder))));
         assertSameJson(legacy, response);
 
         JSONObject actual = new JSONObject(body(response));
@@ -507,7 +510,7 @@ class BoxTokenJsonEquivalenceTest {
     void tokensEndpointByMinterHasNoBalanceFieldByHolderDoes() {
         PublicAddress minter = filledAddress(0xE8);
         PublicAddress holder = filledAddress(0xE9);
-        TokenMeta meta = new TokenMeta(TokenId.of(filledId(0xEA)), minter, "PNDA", "Panda Coin", 8, 500L, 1L);
+        TokenMeta meta = new TokenMeta(TokenId.of(filledId(0xEA)), minter, "TKNA", "Token Coin", 8, 500L, 1L);
         seedToken(meta, holder, 250L);
 
         HttpResponse byMinter = TokenApi.tokens(node,
@@ -527,7 +530,48 @@ class BoxTokenJsonEquivalenceTest {
         JSONObject actualByHolder = new JSONObject(body(byHolder));
         assertTrue(actualByHolder.getJSONArray("tokens").getJSONObject(0).has("balance"),
             "holder listing must carry a balance field");
-        assertEquals(250L, actualByHolder.getJSONArray("tokens").getJSONObject(0).getLong("balance"));
+        assertEquals("250", actualByHolder.getJSONArray("tokens").getJSONObject(0).getString("balance"));
+    }
+
+    /** Quantities that a JS {@code Number} cannot hold: 2^53 + 1 (the first unrepresentable
+     *  integer), 2^62 (the lot's reference case) and the largest mintable supply. */
+    private static final long[] BEYOND_JS_SAFE_INTEGER = {(1L << 53) + 1, 1L << 62, Long.MAX_VALUE};
+
+    @Test
+    void tokenQuantitiesAboveTwoPow53AreDecimalStringsOnEveryRoute() {
+        PublicAddress minter = filledAddress(0xF1);
+        PublicAddress holder = filledAddress(0xF2);
+        int fill = 0xF3;
+        for (long quantity : BEYOND_JS_SAFE_INTEGER) {
+            TokenMeta meta = new TokenMeta(TokenId.of(filledId(fill++)), minter, "BIG", "Big supply", 0,
+                quantity, 3L);
+            seedToken(meta, holder, quantity);
+            String id = rhizome.core.common.Utils.bytesToHex(meta.id().toBytes());
+            String exact = Long.toString(quantity);
+
+            HttpResponse show = TokenApi.token(node, HttpRequest.get("http://x/token?id=" + id).build());
+            assertSameJson(legacyTokenJson(meta), show);
+            assertEquals(exact, new JSONObject(body(show)).getString("totalSupply"));
+            assertTrue(body(show).contains("\"totalSupply\":\"" + exact + "\""),
+                "the wire text carries the quantity as a quoted decimal: " + body(show));
+
+            HttpResponse balance = TokenApi.tokenBalance(node, HttpRequest.get(
+                "http://x/token_balance?id=" + id + "&address=" + holder.toHexString()).build());
+            assertEquals(exact, new JSONObject(body(balance)).getString("balance"));
+            assertTrue(body(balance).contains("\"balance\":\"" + exact + "\""), body(balance));
+
+            HttpResponse held = TokenApi.tokens(node,
+                HttpRequest.get("http://x/tokens?holder=" + holder.toHexString()).build());
+            JSONObject entry = null;
+            for (Object o : new JSONObject(body(held)).getJSONArray("tokens")) {
+                if (id.equalsIgnoreCase(((JSONObject) o).getString("id"))) {
+                    entry = (JSONObject) o;
+                }
+            }
+            assertTrue(entry != null, "the holder listing carries the token");
+            assertEquals(exact, entry.getString("balance"));
+            assertEquals(exact, entry.getString("totalSupply"));
+        }
     }
 
     private static JSONObject legacyTokensResponse(NodeService node, List<byte[]> ids, byte[] holderKey) {
@@ -537,7 +581,8 @@ class BoxTokenJsonEquivalenceTest {
             if (meta != null) {
                 JSONObject entry = legacyTokenJson(meta);
                 if (holderKey != null) {
-                    entry.put("balance", node.tokenBalance(TokenBalanceKey.of(TokenId.of(id), PublicAddress.of(holderKey))));
+                    entry.put("balance", Long.toString(
+                        node.tokenBalance(TokenBalanceKey.of(TokenId.of(id), PublicAddress.of(holderKey)))));
                 }
                 arr.put(entry);
             }

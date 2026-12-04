@@ -64,8 +64,8 @@ class ReplayAttackTest {
 
     /**
      * REPLAY-03 — cross-network replay. The chain id sits in the signed preimage, so a
-     * transaction authorised for one network carries no authority on another. Pandanite's
-     * {@code hashContents} had neither chain id nor account nonce (WHITEPAPER §4.6).
+     * transaction authorised for one network carries no authority on another. A
+     * {@code hashContents} with neither chain id nor account nonce cannot enforce this (WHITEPAPER §4.6).
      */
     @Test
     void aTransactionSignedForAnotherNetworkCarriesNoAuthorityHere() {

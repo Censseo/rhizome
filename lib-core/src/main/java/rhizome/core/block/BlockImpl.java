@@ -142,9 +142,9 @@ public final class BlockImpl implements Block {
      * differently. The preimage commits to
      * {@code merkleRoot || lastBlockHash || id || difficulty || numTransactions || timestamp}
      * (integers big-endian), then the optional {@code stateRoot}, {@code vote}
-     * and uncle references only when set. Pandanite's C++ omitted {@code id} and
-     * the transaction count, which left the PoW-algorithm switch keyed on a value
-     * the PoW itself did not commit to; the clean chain closes that hole.
+     * and uncle references only when set. A preimage that omits {@code id} and
+     * the transaction count leaves the PoW-algorithm switch keyed on a value
+     * the PoW itself does not commit to; this preimage closes that hole.
      */
     public SHA256Hash hash() {
         SHA256Hash cached = cachedHash;

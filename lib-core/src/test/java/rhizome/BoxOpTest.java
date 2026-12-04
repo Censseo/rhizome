@@ -90,8 +90,12 @@ class BoxOpTest {
     }
 
     private Transaction collect(byte[] boxId) {
+        return collect(boxId, miner);
+    }
+
+    private Transaction collect(byte[] boxId, PublicAddress to) {
         return TransactionImpl.builder()
-            .kind(TransactionKind.BOX_COLLECT).from(PublicAddress.empty()).to(miner)
+            .kind(TransactionKind.BOX_COLLECT).from(PublicAddress.empty()).to(to)
             .amount(new TransactionAmount(0)).fee(new TransactionAmount(0)).isTransactionFee(false)
             .chainId(params.chainId()).nonce(0).timestamp(1234L)
             .data(BoxPayload.encodeTarget(boxId)).build();
@@ -177,7 +181,7 @@ class BoxOpTest {
     // ---- update ----
 
     @Test
-    void updateByOwnerReplacesRegistersToppingUpValueAndResetsRentClock() {
+    void updateByOwnerReplacesRegistersAndToppingUpValueWithoutMovingTheRentClock() {
         assertEquals(ExecutionStatus.SUCCESS, execute(block(2, coinbase(2), create(5000, 0))));
         byte[] id = Box.deriveId(sender, 0);
         assertEquals(ExecutionStatus.SUCCESS,
@@ -186,7 +190,8 @@ class BoxOpTest {
         Box box = boxes.getCommitted(id);
         assertEquals(6000, box.value());
         assertEquals(List.of(BoxRegister.i64(99)), box.registers());
-        assertEquals(7, box.rentPaidHeight()); // clock reset
+        // 5 blocks elapsed < one period (10): no period was paid, so the clock stays put (D2).
+        assertEquals(2, box.rentPaidHeight());
         assertEquals(2, box.createdHeight());  // creation preserved
     }
 
@@ -298,9 +303,33 @@ class BoxOpTest {
         assertNotNull(box); // partial charge: box survives
         assertEquals(5000 - rent, box.value());
         assertEquals(List.of(reg), box.registers()); // registers preserved
-        assertEquals(50, box.rentPaidHeight());       // rent clock advanced
+        // The clock advances by the 4 PAID periods only (D2): 2 + 40 = 42, the 8 blocks of the
+        // fifth period stay owed-in-progress instead of being forgiven by a reset to 50.
+        assertEquals(2 + periods * params.storagePeriodBlocks(), box.rentPaidHeight());
         // Miner received the rent on top of this block's reward.
         assertEquals(minerBefore + params.miningReward(50) + rent, ledger.getWalletValue(miner).amount());
+    }
+
+    @Test
+    void partialCollectKeepsTheFractionalRemainderOfTheClock() {
+        // Created at 2, collected at 25: 23 blocks elapsed = 2 whole periods (20) + 3 left over.
+        // The clock moves to 22, not 25, so the 3 blocks already served count toward the next period.
+        assertEquals(ExecutionStatus.SUCCESS, execute(block(2, coinbase(2), create(5000, 0))));
+        byte[] id = Box.deriveId(sender, 0);
+        long size = boxes.getCommitted(id).serializedSize();
+        assertEquals(ExecutionStatus.SUCCESS, execute(block(25, coinbase(25), collect(id))));
+        assertEquals(5000 - 2 * size, boxes.getCommitted(id).value());
+        assertEquals(22, boxes.getCommitted(id).rentPaidHeight());
+
+        // 9 blocks past the new clock: not yet collectable.
+        assertEquals(ExecutionStatus.SUCCESS, execute(block(31, coinbase(31), collect(id))));
+        assertEquals(5000 - 2 * size, boxes.getCommitted(id).value());
+        assertEquals(22, boxes.getCommitted(id).rentPaidHeight());
+
+        // 10 blocks past it: due again at 32, where a reset to 25 would only make it due at 35.
+        assertEquals(ExecutionStatus.SUCCESS, execute(block(32, coinbase(32), collect(id))));
+        assertEquals(5000 - 3 * size, boxes.getCommitted(id).value());
+        assertEquals(32, boxes.getCommitted(id).rentPaidHeight());
     }
 
     @Test
@@ -316,8 +345,76 @@ class BoxOpTest {
     }
 
     @Test
+    void collectPaysTheRentToTheMinerAndNothingToTheCollectorItNames() {
+        // BURN-08: the rent a partial collect charges is miner revenue like the rent an update or
+        // a spend charges (and so enters the burn pool), whoever the BOX_COLLECT names as its
+        // recipient. Routing it to the named recipient let a miner name another of its own
+        // addresses and take the whole rent outside the pool.
+        PublicAddress collector = PublicAddress.random();
+        assertEquals(ExecutionStatus.SUCCESS, execute(block(2, coinbase(2), create(5000, 0))));
+        byte[] id = Box.deriveId(sender, 0);
+        long size = boxes.getCommitted(id).serializedSize();
+        long minerBefore = ledger.getWalletValue(miner).amount();
+
+        assertEquals(ExecutionStatus.SUCCESS, execute(block(50, coinbase(50), collect(id, collector))));
+
+        long rent = ((50 - 2) / params.storagePeriodBlocks()) * size;
+        assertEquals(5000 - rent, boxes.getCommitted(id).value());
+        assertEquals(minerBefore + params.miningReward(50) + rent, ledger.getWalletValue(miner).amount(),
+            "the miner is paid the collected rent on top of the subsidy");
+        assertEquals(0, ledger.balanceOrZero(collector), "the named recipient is paid no rent");
+    }
+
+    @Test
+    void collectOfAnAbandonedBoxPaysItsRentToTheMinerAndReleasesOnlyTheRemainderToTheCollector() {
+        // BURN-08: a box that cannot pay its rent and stay above the dust floor is collected whole.
+        // The accrued rent is still rent (miner, pooled); only the sub-floor remainder is the box's
+        // own coin, released to the collector exactly as a spend releases it to the owner.
+        // size 82, floor 82; created at 2 with 100, collected at 12: one period, rent 82, remainder 18.
+        PublicAddress collector = PublicAddress.random();
+        assertEquals(ExecutionStatus.SUCCESS, execute(block(2, coinbase(2), create(100, 0))));
+        byte[] id = Box.deriveId(sender, 0);
+        long minerBefore = ledger.getWalletValue(miner).amount();
+
+        assertEquals(ExecutionStatus.SUCCESS, execute(block(12, coinbase(12), collect(id, collector))));
+
+        assertNull(boxes.getCommitted(id));
+        assertEquals(minerBefore + params.miningReward(12) + 82, ledger.getWalletValue(miner).amount(),
+            "the miner is paid the accrued rent");
+        assertEquals(18, ledger.balanceOrZero(collector),
+            "the collector receives only what is left of the box after its rent");
+    }
+
+    @Test
+    void collectOfABoxWhoseFloorOverflowsTakesTheWholeBoxInsteadOfWrapping() {
+        // The dust floor is size × minValuePerByte. No pinned profile can overflow it (at most
+        // 65 536 × 1 000), but the product is a long: a wrapped floor would read as "the box can
+        // pay its rent and stay above the floor" and recreate it below a floor it can never meet.
+        // Like accruedRent, the floor saturates, so such a box is the abandoned case: the miner
+        // takes the rent, the collector the remainder, the box is gone.
+        PublicAddress collector = PublicAddress.random();
+        assertEquals(ExecutionStatus.SUCCESS, execute(block(2, coinbase(2), create(5000, 0))));
+        byte[] id = Box.deriveId(sender, 0);
+        assertEquals(82, boxes.getCommitted(id).serializedSize());
+        long minerBefore = ledger.getWalletValue(miner).amount();
+
+        // 82 × 2^62 = 41 × 2^63 wraps to Long.MIN_VALUE.
+        NetworkParameters overflowing = params.toBuilder().minValuePerByte(1L << 62).build();
+        BoxProcessor overflowingBoxes = new DefaultBoxProcessor(boxStore, overflowing);
+        assertEquals(ExecutionStatus.SUCCESS,
+            Executor.executeBlock(block(12, coinbase(12), collect(id, collector)), ledger,
+                (SHA256Hash h) -> false, overflowing, null, null, overflowingBoxes));
+
+        assertNull(boxes.getCommitted(id));
+        assertEquals(minerBefore + params.miningReward(12) + 82, ledger.getWalletValue(miner).amount(),
+            "the miner is paid the accrued rent");
+        assertEquals(5000 - 82, ledger.balanceOrZero(collector),
+            "the collector receives what is left of the box after its rent");
+    }
+
+    @Test
     void updatePaysAccruedRentToTheMinerNotBackToTheOwner() {
-        // M7 regression: re-arming the rent clock via UPDATE must cost the accrued rent. Create at
+        // M7 regression: an UPDATE must pay the rent accrued so far. Create at
         // height 2 (rentPaid=2), update at 42 with topup 0: 40 elapsed / period 10 → 4 periods of
         // rent come OUT of the box and go to the miner; the owner does NOT get them back, so
         // zero-amount updates can no longer keep a box alive for free.
@@ -331,7 +428,9 @@ class BoxOpTest {
         long rent = ((42 - 2) / params.storagePeriodBlocks()) * size; // 4 periods
         Box box = boxes.getCommitted(id);
         assertEquals(5000 - rent, box.value());
-        assertEquals(42, box.rentPaidHeight()); // clock re-armed — but paid for
+        // The clock advances by the 4 PAID periods (2 + 40); it lands on the update height here
+        // only because 40 elapsed blocks are a whole number of periods.
+        assertEquals(2 + 4 * params.storagePeriodBlocks(), box.rentPaidHeight());
         assertEquals(ownerBefore, ledger.getWalletValue(sender).amount(),
             "the rent must not return to the owner");
         assertEquals(minerBefore + params.miningReward(42) + rent, ledger.getWalletValue(miner).amount());
@@ -339,18 +438,48 @@ class BoxOpTest {
 
     @Test
     void updateWithinOnePeriodPaysNoRent() {
-        // Control: an update before any full period elapses stays free, preserving the pre-M7
-        // behavior for active boxes inside their paid period.
+        // An update before any full period elapses charges nothing — and, since no period was
+        // paid, leaves the rent clock where it was (D2). Moving the clock up to this height is the
+        // loophole updateEveryPeriodMinusOneBlockStillOwesTheWholeRent exploits.
         assertEquals(ExecutionStatus.SUCCESS, execute(block(2, coinbase(2), create(5000, 0))));
         byte[] id = Box.deriveId(sender, 0);
         assertEquals(ExecutionStatus.SUCCESS, execute(block(11, coinbase(11), update(id, 0, 1))));
         assertEquals(5000, boxes.getCommitted(id).value());
-        assertEquals(11, boxes.getCommitted(id).rentPaidHeight());
+        assertEquals(2, boxes.getCommitted(id).rentPaidHeight());
+    }
+
+    @Test
+    void updateEveryPeriodMinusOneBlockStillOwesTheWholeRent() {
+        // INFL-13: a zero-amount update sent one block short of each period used to charge nothing
+        // (no FULL period elapsed) yet reset the clock to the current height, so the box was never
+        // collectable and never paid. The clock now advances by whole PAID periods only.
+        assertEquals(ExecutionStatus.SUCCESS, execute(block(2, coinbase(2), create(5000, 0))));
+        byte[] id = Box.deriveId(sender, 0);
+        long size = boxes.getCommitted(id).serializedSize();
+        long period = params.storagePeriodBlocks();
+        long minerBefore = ledger.getWalletValue(miner).amount();
+
+        long totalReward = 0;
+        long nonce = 1;
+        // Heights 11, 20, 29, 38: each is period-1 = 9 blocks after the previous attempt.
+        for (long height = 2 + period - 1; height <= 38; height += period - 1) {
+            assertEquals(ExecutionStatus.SUCCESS,
+                execute(block(height, coinbase(height), update(id, 0, nonce++))));
+            totalReward += params.miningReward(height);
+        }
+
+        // 36 blocks elapsed since creation: three whole periods were due and have been paid, the
+        // sixth block of the fourth stays pending.
+        Box box = boxes.getCommitted(id);
+        assertEquals(5000 - 3 * size, box.value());
+        assertEquals(2 + 3 * period, box.rentPaidHeight());
+        assertEquals(minerBefore + totalReward + 3 * size, ledger.getWalletValue(miner).amount(),
+            "the miner collects every rent charge");
     }
 
     @Test
     void updateThatCannotCoverAccruedRentSoftReverts() {
-        // A box too poor to pay its accrued rent and stay above the dust floor cannot re-arm its
+        // A box too poor to pay its accrued rent and stay above the dust floor cannot advance its
         // clock: the op soft-reverts (block stays valid), leaving the box collectable/spendable.
         assertEquals(ExecutionStatus.SUCCESS, execute(block(2, coinbase(2), create(200, 0))));
         byte[] id = Box.deriveId(sender, 0);
@@ -359,7 +488,7 @@ class BoxOpTest {
         assertEquals(ExecutionStatus.SUCCESS, execute(block(202, coinbase(202), update(id, 0, 1))));
         Box box = boxes.getCommitted(id);
         assertEquals(200, box.value());            // untouched
-        assertEquals(2, box.rentPaidHeight());     // clock NOT re-armed
+        assertEquals(2, box.rentPaidHeight());     // clock NOT advanced
     }
 
     @Test

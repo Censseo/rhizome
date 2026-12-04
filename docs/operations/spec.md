@@ -56,18 +56,18 @@ coverage the campaign never had.
 ### O-1 — Network profile selection *(implemented)*
 
 `RHIZOME_NETWORK` selects one of exactly four profiles through
-`NetworkParameters.byName(String)` — `mainnet` (default when unset), `testnet`, `devnet`, or
-`staging`; any other value is a hard startup failure by design (a typo must never silently
-start an operator on mainnet). `staging` (chainId 4) is the mainnet-faithful public network this
-deployment shape targets: it derives from `cleanMainnet().toBuilder()` and changes only its
-identity, its own pinned genesis allocation
-(`lib-core/src/main/resources/genesis/rhizome-staging.json`, already compiled into the
-jar/native image — no separate fetch or mount needed, and `RHIZOME_SNAPSHOT` should normally
-stay unset for it) and its difficulty floor (`genesisDifficulty`/`minDifficulty` = 8, see O-9's
-sibling note in Known limits) — every other consensus constant (PUFFERFISH2, 5 s block target,
-120-block finality window, the emission curve's activation height, decay schedule and burn
-share) is mainnet's, unchanged, because this profile exists to rehearse mainnet's tuning, not to
-diverge from it.
+`NetworkParameters.byName(String)` — `mainnet`, `testnet`, `devnet`, or `staging`. There is no
+default: an absent or blank value is a hard startup failure, as is any other value (a typo must
+never silently start an operator on mainnet). `mainnet` is also refused while its shipped genesis
+allocation is provisional, unless an operator supplies `RHIZOME_SNAPSHOT`. `staging` (chainId 4)
+is the mainnet-faithful public network this deployment shape targets: it derives from
+`cleanMainnet().toBuilder()` and changes only its identity, its own pinned genesis allocation
+(`lib-core/src/main/resources/genesis/rhizome-staging.json`, already compiled into the jar/native
+image — no separate fetch or mount needed, and `RHIZOME_SNAPSHOT` should normally stay unset for
+it) and its difficulty floor (`genesisDifficulty`/`minDifficulty` = 8, see O-9's sibling note in
+Known limits). Every other consensus constant (PUFFERFISH2, 5 s block target, 120-block finality
+window, the emission curve's activation height, decay schedule and burn share) is mainnet's,
+unchanged, because this profile exists to rehearse mainnet's tuning, not to diverge from it.
 
 ### O-2 — Reverse-proxy TLS termination and `RHIZOME_TRUST_XFF` *(implemented)*
 
@@ -77,14 +77,36 @@ in front for TLS termination — never bind the node's own port non-loopback wit
 `RHIZOME_TRUST_XFF=true`, which would let any client forge the header the node trusts to key
 rate limits, push-strike tables and scan ownership (see [node-api](../node-api/spec.md)
 Known limits and README's own words on the flag). The one rule the reference nginx config exists
-to enforce: `X-Forwarded-For` must be **overwritten** with `$remote_addr`, never appended to
-with `$proxy_add_x_forwarded_for` — nginx's common shorthand appends, which would still let an
-attacker's own forged header value reach the node as the *first* hop `NodeApi.resolveXffHop`
-reads, defeating `RHIZOME_TRUST_XFF` while looking safe. `RHIZOME_ALLOWED_HOSTS` must additionally
+to enforce: the node reads the **right-most** `X-Forwarded-For` hop (`NodeApi.resolveXffHop` takes
+the text after the last comma), so the only hop that counts is the one the proxy wrote last. That is
+why the node's own port must be reachable only from the proxy: anything the client sent sits to
+the left and is ignored. The reference config overwrites the header with `$remote_addr`. nginx's
+shorthand `$proxy_add_x_forwarded_for` also ends with the real client address, so it would be read
+correctly, but it still forwards the client's own text to the node; overwriting keeps that text out
+entirely. Never configure the node to read the *left-most* hop: that is the one value a client can
+forge, defeating `RHIZOME_TRUST_XFF` while looking safe. `RHIZOME_ALLOWED_HOSTS` must additionally
 list the proxy's advertised hostname, or the DNS-rebinding `Host` allowlist
 ([node-api](../node-api/spec.md) A-3) refuses traffic the proxy itself forwards legitimately.
 
-### O-3 — Deployment artifacts *(implemented, staging-shaped, unvalidated against a live systemd/nginx)*
+Behind that proxy `RHIZOME_TRUST_XFF=true` is **required**, not a tuning option. A loopback-bound
+node whose `RHIZOME_ADVERTISE` or `RHIZOME_ALLOWED_HOSTS` names a non-loopback host is presumed to
+sit behind a proxy, and `RhizomeNode.assemble` refuses to start it for two independent exposures:
+
+- **Shared identity** — without `RHIZOME_TRUST_XFF` every client arrives from `127.0.0.1`, so one
+  client drains the single rate-limit bucket and trips the push-strike table for everyone, and the
+  SSE stream table is shared by the whole Internet. An API token does not fix this, so the flag is
+  required **whatever the token**.
+- **Open operator routes** — without `RHIZOME_API_TOKEN`, `/add_peer`, `/scan/register` and
+  `/call_readonly` are open to the world through the proxy. `RHIZOME_TRUST_XFF` does not fix this,
+  so a token-less proxied node additionally needs the explicit `RHIZOME_ALLOW_OPEN_API=true`, which
+  accepts open operator routes and never waives the first exposure.
+
+The refusal names whichever exposure applies (both, when both do). It is a textual check on those
+two settings, not a probe of the network: a node that names no public host — the `Host` allowlist
+switched `off`, nothing advertised — is not recognised as proxied (adversarial scenarios API-16
+and API-19).
+
+### O-3 — Deployment artifacts *(implemented, staging-shaped; checked offline, not run on a live host)*
 
 [node.env.example](../../scripts/local-testnet/deploy/node.env.example) is the field-by-field
 mirror of `NodeConfig`'s own defaults and validation — "if they and this file ever disagree,
@@ -93,30 +115,34 @@ owned `root:root`, since it can hold bearer tokens and systemd reads `Environmen
 publicly reachable node, and drive it with
 [rhizome-node.service](../../scripts/local-testnet/deploy/rhizome-node.service) (systemd
 `EnvironmentFile=`, no leading `-` — a missing env file is a misconfiguration that must refuse
-to start, not a silent mainnet boot). Both the systemd unit and the nginx config were authored
-and hand-checked against their respective directive syntax on a box with neither `systemctl`
-nor `nginx` installed — neither has been run through `systemd-analyze verify` or `nginx -t`
-against a live instance; run those yourself before trusting either in production (see each
+to start, not a silent mainnet boot). The systemd unit passes `systemd-analyze verify` (systemd 252),
+and the nginx template passes `nginx -t` on nginx 1.28 with stub certificates. Neither has been
+enabled, started or reloaded on a host with real certificates. Run the pre-deploy checks in
+[runbooks](runbooks.md) RB-08 on the target machine before trusting either in production (see each
 file's own header comment for exactly what was and was not checked).
 
 [verify-genesis.sh](../../scripts/local-testnet/deploy/verify-genesis.sh) checks that a
 deployed node's `/info` (`chainId`, `network`) and block-1 hash (`/block?blockId=1`) match
 caller-supplied expected values — never hard-coded in the script, so it verifies any of the
 repo's pinned networks, not only `staging` — before an operator trusts it or adds it as a peer.
+It is a configuration check, not an integrity proof: the expected values and the answer both come
+from the operator's own inputs and the node under test, so it shows the node announces what the
+operator wrote down, not that the chain is genuine. The `--token` is sent only over `https://` or
+to a loopback address, and the node's output is stripped of control characters before printing.
 
-**A stale guess, flagged rather than silently propagated.**
-[rhizome-faucet.service](../../scripts/local-testnet/deploy/rhizome-faucet.service)'s header
-says it is a template authored *before* any `faucet.py` existed in this repository, and its
-`ExecStart` guesses flag names accordingly. A real `faucet.py` now exists (O-8) and its actual
-flags disagree with that guess: the unit's `--keyfile`/`--listen-port` must be corrected to
-`--key-file`/`--port` (the real flags — see O-8 and
-[faucet/README.md](../../scripts/local-testnet/faucet/README.md)) before this unit is used
-as-is; it has not been updated to match.
+**Unit flags checked against the script.**
+[rhizome-faucet.service](../../scripts/local-testnet/deploy/rhizome-faucet.service) passes
+`--node-url`, `--key-file`, `--state-file`, `--port`, `--wallet-bin` and `--network`, all of which
+are `faucet.py`'s real flags ([faucet/README.md](../../scripts/local-testnet/faucet/README.md)).
+Its install paths are assumptions, and it has been checked with `systemd-analyze verify` only, not
+run on a host. Before first start it needs the one-time chain-id pin described in that README.
 
 ### O-4 — Telemetry: `/stats` and `/metrics` *(implemented)*
 
 `GET /stats` is the JSON operator surface: `height`, `tipHash`, `difficulty`, `peers`,
-`mempool`, `avgBlockIntervalMs`, `reorgInProgress` (bool), `degraded` (string|null — see
+`mempool`, `avgBlockIntervalMs`, `reorgInProgress` (bool), `initialSyncComplete` (bool — false
+while a node with configured peers still holds block ingest and mining until its first sync round,
+[networking](../networking/spec.md) P-11), `degraded` (string|null — see
 README's "Node health signals" section, restated verbatim in
 [runbooks.md](runbooks.md) RB-02 rather than re-defined), `syncRoundsWithoutProgress`,
 `syncPeersBanned`, `prunedBelow`, plus the emission fragment
@@ -191,7 +217,7 @@ wallet does (shelling out to `app-wallet`'s `send`), and persists its own rate-l
 JSON file so a restart cannot reset a cooldown or refill the daily budget. Its abuse controls —
 per-address cooldown, per-IP daily cap, a hashcash-style proof-of-work challenge on `/drip` — are
 stated in its own README as friction, not an identity system; the actual backstop is the global
-daily budget (`--daily-budget-pdn`), which bounds the faucet's total loss regardless of how
+daily budget (`--daily-budget-rhz`), which bounds the faucet's total loss regardless of how
 requests were distributed, combined with the fact that this is test-network money with no value
 outside the network it was minted on. `GET /status` reports `dailyBudgetBaseUnits`,
 `dailyBudgetSpentBaseUnits`, `dailyBudgetRemainingBaseUnits`, `nodeReachable`, `faucetAddress`
@@ -219,8 +245,10 @@ diverge exactly at the boundary height, the shape
 [E2E-91](../adversarial/spec.md) exercises directly
 (`E2EActivationSkewTest#nodesWithSkewedConsensusV2HeightsDivergeExactlyAtTheEarlierBoundaryAndTheStricterNodeNeverAdoptsTheRefusedBlock`).
 The procedure is therefore: stage the new binary on every node ahead of the target height,
-confirm via each node's own build/version (there is no `/version` route today — confirm by
-binary checksum or deployment record) that the whole seed set is on the new build, *then* let
+confirm that the whole seed set is on the new build — remotely by `/info` `rulesetVersion`,
+which changes with any consensus constant, and on each host by the boot log line
+`Rhizome node started: build=<version>+<commit>` or the release's `SHA256SUMS`
+([runbooks.md](runbooks.md) RB-07) — *then* let
 the chain progress past the activation height — never the reverse order.
 
 ### O-9 — Single-machine test harness scope *(implemented, single-box)*
@@ -269,8 +297,9 @@ mirror cannot silently drift from the source of truth it mirrors.
 ## Invariants (must never regress)
 
 - A node with `RHIZOME_TRUST_XFF=true` must never bind a non-loopback address directly reachable
-  by anything other than its own trusted reverse proxy — the flag trusts the *first* hop of a
-  client-controlled header, and a directly-reachable port lets any client forge it.
+  by anything other than its own trusted reverse proxy — the flag trusts the *right-most* hop of
+  the `X-Forwarded-For` header, which the proxy appends, and a directly-reachable port lets any
+  client forge that hop.
 - The faucet's signing key must never appear in this git repository, in a build artifact, or in
   a log line — `faucet.py` checks its key file's permission bits at startup and warns (never
   refuses) on an over-permissive mode, but the boundary itself — key outside the working tree,
@@ -281,6 +310,9 @@ mirror cannot silently drift from the source of truth it mirrors.
   verified as "done" from a single node's perspective — convergence only holds once **every**
   node in the trust set presents the same value, and the node config supports no dual-accept
   grace window ([runbooks.md](runbooks.md) RB-05).
+- Startup refuses an `RHIZOME_API_TOKEN` or `RHIZOME_PEER_TOKEN` shorter than 16 characters, and a
+  boolean switch that is not `true` or `false` (case-insensitive): a deployment that still writes
+  `1` or `yes` refuses to boot, and the error names the variable.
 - A consensus activation height is a compiled-in constant; upgrading across one requires the
   **whole seed set** to be running a binary that agrees on that height before the chain reaches
   it, never after.

@@ -231,6 +231,8 @@ class DashboardApiTest {
         assertEquals(3, stats.getLong("windowTxCount"));
         assertTrue(stats.getLong("avgBlockIntervalMs") > 0);
         assertNotNull(stats.getString("totalWork"));
+        // A node with no configured peer has nothing to wait for (networking P-11).
+        assertTrue(stats.getBoolean("initialSyncComplete"));
     }
 
     /** A self-contained engine/node/servlet triple for a NON-default {@link NetworkParameters}

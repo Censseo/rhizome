@@ -10,14 +10,12 @@ import rhizome.crypto.PowCosts;
 /**
  * Consensus configuration for a Rhizome chain.
  *
- * <p>Rhizome starts a <em>clean</em> chain (fresh genesis, corrected rules) whose genesis
+ * <p>Rhizome starts a <em>clean</em> chain (fresh genesis) whose genesis
  * ledger is seeded from a {@code LedgerSnapshot} — for mainnet, an explicit, pinned allocation
- * (see {@link #genesisSupply}), not an import of the Pandanite chain. The parameters here
- * deliberately fix the design flaws found in the Pandanite C++ implementation:
+ * (see {@link #genesisSupply}). The parameters here deliberately avoid known design flaws:
  * <ul>
  *   <li><b>chainId</b> — a network identifier that belongs in the signed
- *       transaction preimage, so signatures cannot be replayed across networks
- *       (Pandanite had none).</li>
+ *       transaction preimage, so signatures cannot be replayed across networks.</li>
  *   <li><b>proof-of-work</b> — {@link PowAlgorithm#PUFFERFISH2} from genesis; no
  *       mid-chain algorithm switch to reason about.</li>
  *   <li><b>mining reward</b> — computed with integer-only arithmetic
@@ -287,7 +285,7 @@ public final class NetworkParameters {
      * schedule and every block pays a constant {@code R_min} — set an explicit, profile-scaled
      * floor there rather than assuming the mainnet value stays out of the way.
      *
-     * <p>Calibration: {@code 800} base units (0.08 PDN) on mainnet ≈ {@code R₀/32.6} at the
+     * <p>Calibration: {@code 800} base units (0.08 RHZ) on mainnet ≈ {@code R₀/32.6} at the
      * provisional genesis allocation — research.md Decision 3 (the low-subsidy regime against
      * {@code minDifficulty}/{@code maxReorgDepth}, crossover at {@code S ≈ 0.9669 × S*}, tail
      * emission ≈ 0.168 % of {@code S*} per year).
@@ -555,6 +553,12 @@ public final class NetworkParameters {
         }
         if (tokenActivationHeight < 0) {
             throw new IllegalArgumentException("tokenActivationHeight must be >= 0");
+        }
+        // The rent period is a divisor (rent accrues per FULL period) and the expiry threshold of
+        // BOX_COLLECT: a zero or negative one divides by zero in the rent math and makes every box
+        // collectable as soon as it exists.
+        if (storagePeriodBlocks <= 0) {
+            throw new IllegalArgumentException("storagePeriodBlocks must be > 0");
         }
         // Degenerate consensus constants must fail fast at build time, not mid-chain under the
         // engine lock (audit: unvalidated params): a zero lookback divides by zero on every
@@ -949,8 +953,8 @@ public final class NetworkParameters {
      *
      * <p>Every epoch of {@link #rewardEpochBlocks} blocks the reward is scaled by
      * {@code rewardDecayNum/rewardDecayDen} using integer multiply-then-divide, so
-     * the result is identical on every platform. This is the fix for Pandanite's
-     * {@code double}-based reward, which risked consensus forks on rounding.
+     * the result is identical on every platform. This avoids a
+     * {@code double}-based reward, which risks consensus forks on rounding.
      */
     public long miningReward(long height) {
         if (height < 0) {
@@ -1034,9 +1038,8 @@ public final class NetworkParameters {
 
     /**
      * The clean Rhizome mainnet: Pufferfish2 PoW from genesis, seeded from an explicit, pinned
-     * allocation (see {@link #genesisSupply}) — not a Pandanite balance snapshot. Reward
-     * economics mirror Pandanite's shape (50 PDN base, 2/3 decay) but are computed in integer
-     * arithmetic.
+     * allocation (see {@link #genesisSupply}). Reward economics are a 50 RHZ base with 2/3
+     * decay, computed in integer arithmetic.
      */
     public static NetworkParameters cleanMainnet() {
         long scale = 10_000L;
@@ -1091,7 +1094,7 @@ public final class NetworkParameters {
             .maxUnclesPerBlock(2)
             .uncleMaxDepth(7)
             // Mempool admission floor (policy, not consensus): every relayed transaction must
-            // promise the miner at least this much revenue — 0.001 PDN for a transfer/box/token
+            // promise the miner at least this much revenue — 0.001 RHZ for a transfer/box/token
             // op, or an equivalent declared gas budget for a contract call. At the default 0 the
             // pool accepts unlimited zero-fee transactions, and with fee-blind block selection an
             // attacker could fill every block with free spam, censoring honest traffic at zero
@@ -1103,16 +1106,16 @@ public final class NetworkParameters {
             // Emission schedule, recalibrated for the 5-second cadence (see
             // WHITEPAPER.md §5.3). The decay epoch is measured in BLOCKS, so a value
             // tuned for slow blocks collapses in real time when blocks are fast: the
-            // Pandanite-style 666,666-block epoch spans ~1.9 years at 90 s/block but
+            // 666,666-block epoch spans ~1.9 years at 90 s/block but
             // only ~38 days at 5 s/block, draining the whole subsidy in a few years.
             // Both knobs are therefore rescaled by the cadence ratio (×18 = 90/5) so
-            // the REAL-TIME schedule is preserved: ~1.9-year epochs, ~48k PDN/day at
-            // launch, ~100M PDN total — independent of the block rate.
-            .initialReward(50L * scale * 5L / 90L) // 2.7777 PDN/block (was 50 PDN @ 90 s)
+            // the REAL-TIME schedule is preserved: ~1.9-year epochs, ~48k RHZ/day at
+            // launch, ~100M RHZ total — independent of the block rate.
+            .initialReward(50L * scale * 5L / 90L) // 2.7777 RHZ/block (was 50 RHZ @ 90 s)
             .rewardEpochBlocks(666_666L * 18L)     // ~12,000,000 blocks ≈ 1.9 years @ 5 s
             .rewardDecayNum(2L)
             .rewardDecayDen(3L)
-            // Pinned genesis supply S0 (see genesisSupply javadoc): PROVISIONAL 100M PDN
+            // Pinned genesis supply S0 (see genesisSupply javadoc): PROVISIONAL 100M RHZ
             // (research.md Decision 4), the least-surprise calibration anchor for the
             // feature-03 emission curve pending governance ratification of the final
             // allocation. Must equal the shipped artifact's recomputed total exactly —
@@ -1125,7 +1128,7 @@ public final class NetworkParameters {
             // the artifact, at launch.
             // Supply-driven logarithmic emission curve constants (004-integer-log-curve;
             // WHITEPAPER.md §5.3; research.md Decision 6): calibrated for tau ~= 20 years at
-            // this 5-second cadence, targeting the speed-of-light supply S* (299,792,458 PDN).
+            // this 5-second cadence, targeting the speed-of-light supply S* (299,792,458 RHZ).
             .supplyTarget(2_997_924_580_000L)
             .emissionCoefficient(23_750L)
             .emissionTableSteps(256)
@@ -1136,7 +1139,7 @@ public final class NetworkParameters {
             // nothing already-mined is being reinterpreted, and c/S* are calibrated against this
             // profile's pinned S0 (genesisSupply above), which only exists once genesis is reached.
             .emissionCurveHeight(1L)
-            // Miner revenue floor R_min (research.md Decision 3): 800 base units = 0.08 PDN, the
+            // Miner revenue floor R_min (research.md Decision 3): 800 base units = 0.08 RHZ, the
             // consensus-guaranteed minimum subsidy under an active curve (≈ R₀/32.6 at the
             // provisional allocation; crossover at S ≈ 0.9669 × S*; tail emission ≈ 0.168 % of
             // S* per year until feature 08's burn counterbalances it). Live from height 1 on

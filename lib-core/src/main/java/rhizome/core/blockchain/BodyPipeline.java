@@ -1,11 +1,14 @@
 package rhizome.core.blockchain;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import rhizome.core.block.Block;
 import rhizome.core.common.Constants;
@@ -23,6 +26,7 @@ import rhizome.core.common.Constants;
  * arithmetic, the one-fetch-outstanding invariant, the interrupt handling, the
  * {@code shutdownNow} in the finally — was duplicated, which is the kind of duplication where the
  * two copies drift on the detail that matters and no test notices.
+ * Beyond those three, an optional {@link WindowCheck} is made on each window as it arrives.
  *
  * <p>What the pipeline does NOT change is the point: application stays strictly serial and in
  * order on the calling thread, so the applied sequence — and therefore every {@code addBlock}
@@ -33,6 +37,14 @@ import rhizome.core.common.Constants;
  */
 final class BodyPipeline {
 
+    /**
+     * Absolute ceiling on the wait for one window. The transport already cuts a stalled peer (idle
+     * deadline) and a trickling one (minimum average rate); this bounds what is left, a peer
+     * delivering just above that floor. Sized so an honest window still lands: the largest one the
+     * 64 MiB aggregate cap admits clears within it at about 110 KiB/s.
+     */
+    static final Duration FETCH_TIMEOUT = Duration.ofMinutes(10);
+
     private BodyPipeline() {
     }
 
@@ -40,6 +52,17 @@ final class BodyPipeline {
     @FunctionalInterface
     interface WindowApply {
         boolean apply(List<Block> blocks);
+    }
+
+    /**
+     * What to check of one window the moment it arrives. Runs on the calling thread before the next
+     * window is requested, so a window that fails it is the last one fetched; {@code false} aborts
+     * the pipeline before anything of that window is applied. {@code [start..end]} is the range the
+     * window was asked for, so the check can tell a short window from a complete one.
+     */
+    @FunctionalInterface
+    interface WindowCheck {
+        boolean accept(long start, long end, List<Block> blocks);
     }
 
     /**
@@ -67,6 +90,27 @@ final class BodyPipeline {
      */
     static boolean run(String threadName, PeerSource peer, long from, long to,
                        FetchFailurePolicy onFetchFailure, WindowApply applyWindow) {
+        return run(threadName, peer, from, to, FETCH_TIMEOUT, onFetchFailure, applyWindow);
+    }
+
+    /**
+     * As above, with an explicit bound on the wait for each window. On expiry the fetch is cancelled
+     * and {@link PeerUnavailableException} is thrown: the same "transport failure, retry next round,
+     * never a ban" verdict both synchronizers already restore from — which, on the headers-first
+     * path, is what closes the reorg window that this wait is held under.
+     */
+    static boolean run(String threadName, PeerSource peer, long from, long to, Duration fetchTimeout,
+                       FetchFailurePolicy onFetchFailure, WindowApply applyWindow) {
+        return run(threadName, peer, from, to, fetchTimeout, (start, end, blocks) -> true,
+            onFetchFailure, applyWindow);
+    }
+
+    /**
+     * As above, with every window checked as it arrives, before the next one is requested and
+     * before any block of it is applied (see {@link WindowCheck}).
+     */
+    static boolean run(String threadName, PeerSource peer, long from, long to, Duration fetchTimeout,
+                       WindowCheck check, FetchFailurePolicy onFetchFailure, WindowApply applyWindow) {
         List<long[]> windows = new ArrayList<>();
         for (long start = from; start <= to; start += Constants.BLOCKS_PER_FETCH) {
             windows.add(new long[] {start, Math.min(to, start + Constants.BLOCKS_PER_FETCH - 1)});
@@ -82,14 +126,22 @@ final class BodyPipeline {
         try {
             Future<List<Block>> pending = submitFetch(fetcher, peer, windows.get(0));
             for (int i = 0; i < windows.size(); i++) {
+                long[] window = windows.get(i);
                 List<Block> blocks;
                 try {
-                    blocks = pending.get();
+                    blocks = pending.get(fetchTimeout.toMillis(), TimeUnit.MILLISECONDS);
+                } catch (TimeoutException e) {
+                    pending.cancel(true);
+                    throw new PeerUnavailableException("peer window " + window[0] + ".." + window[1]
+                        + " not delivered within " + fetchTimeout.toMillis() + " ms", e);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     return false;
                 } catch (ExecutionException e) {
                     onFetchFailure.onFetchFailure(e.getCause()); // throws, or falls through to abort
+                    return false;
+                }
+                if (!check.accept(window[0], window[1], blocks)) {
                     return false;
                 }
                 // Start the next window's fetch BEFORE applying this one, so the two overlap.

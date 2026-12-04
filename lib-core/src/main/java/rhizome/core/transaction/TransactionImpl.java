@@ -45,7 +45,7 @@ public final class TransactionImpl implements Transaction, Comparable<Transactio
     /**
      * Network identifier ({@code NetworkParameters.chainId}). Part of the signed
      * preimage so a signature is only valid on the network it was produced for
-     * (Pandanite had no such separation, allowing cross-network replay).
+     * (without such separation a transaction can be replayed across networks).
      */
     @Builder.Default
     private int chainId = 0;
@@ -53,8 +53,8 @@ public final class TransactionImpl implements Transaction, Comparable<Transactio
     /**
      * Account sequence number: the sender's transaction count at signing time.
      * Part of the signed preimage, making every transaction unique regardless of
-     * amount/recipient/timestamp collisions (Pandanite relied on the timestamp,
-     * so two identical sends in the same instant were "the same" transaction).
+     * amount/recipient/timestamp collisions (relying on the timestamp alone makes
+     * two identical sends in the same instant "the same" transaction).
      */
     @Builder.Default
     private long nonce = 0;
@@ -243,7 +243,7 @@ public final class TransactionImpl implements Transaction, Comparable<Transactio
     /**
      * The signed content hash — the transaction's identity, excluding the
      * signature (Ed25519 malleability means a signature-inclusive id can be
-     * double-executed; Pandanite issue #37).
+     * double-executed).
      *
      * <p>Preimage: {@code to || from(if not coinbase) || fee || amount ||
      * timestamp || chainId || nonce} (integers big-endian). Chain-id and account
@@ -301,7 +301,7 @@ public final class TransactionImpl implements Transaction, Comparable<Transactio
     /**
      * Canonical ordering by content hash — used to order transactions
      * deterministically (e.g. inside a block) without mutating the block the
-     * way Pandanite's in-place merkle sort did.
+     * way an in-place merkle sort would.
      */
     @Override
     public int compareTo(Transaction other) {

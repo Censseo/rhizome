@@ -172,7 +172,7 @@ class MetricsApiTest {
             "rhizome_last_block_timestamp_seconds", "rhizome_reorg_in_progress",
             "rhizome_degraded", "rhizome_sync_rounds_without_progress",
             "rhizome_sync_peers_banned", "rhizome_sync_eclipsed", "rhizome_pruned_below",
-            "rhizome_supply_base_units", "rhizome_max_reorg_depth",
+            "rhizome_supply_base_units", "rhizome_max_reorg_depth", "rhizome_initial_sync_complete",
         };
         var values = parseMetrics(text);
         for (String name : required) {
@@ -184,6 +184,7 @@ class MetricsApiTest {
         assertEquals("0", values.get("rhizome_reorg_in_progress"));
         assertEquals("0", values.get("rhizome_degraded"));
         assertEquals("0", values.get("rhizome_sync_eclipsed"));
+        assertEquals("1", values.get("rhizome_initial_sync_complete"));
         assertTrue(Long.parseLong(values.get("rhizome_height")) > 0);
         assertTrue(Double.parseDouble(values.get("rhizome_total_work")) >= 0);
         assertTrue(Double.parseDouble(values.get("rhizome_last_block_timestamp_seconds")) > 0);

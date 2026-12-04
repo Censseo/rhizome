@@ -104,6 +104,8 @@ RUN chmod 0755 /usr/local/bin/rhizome-node
 # other network profiles) are compiled into the jars this image links, per NodeConfig's
 # per-network RHIZOME_SNAPSHOT default.
 ENV RHIZOME_DATA=/data
+# RHIZOME_NETWORK has no default: pass it with `docker run -e RHIZOME_NETWORK=staging ...` (or another
+# profile), or the container refuses to start.
 RUN mkdir -p /data && chown rhizome:rhizome /data
 VOLUME ["/data"]
 

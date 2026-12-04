@@ -74,7 +74,25 @@ const STATS_LEGACY = (function () {
   return s;
 })();
 
+/**
+ * The TEXT the node writes for `GET /tokens?holder=` and `GET /transaction` (L15): a token supply
+ * of 2^62, a balance one unit below it and a gas price above 2^53 are decimal STRINGS on the
+ * wire, so the dashboard's own JSON.parse keeps every digit. Kept as text, not as literals,
+ * so the harness parses exactly what a browser would.
+ */
+const TOKENS_HELD_TEXT = '{"tokens":[{"id":"' + 'ab'.repeat(32) + '","minter":"' + 'AB'.repeat(25)
+  + '","symbol":"BIG","name":"Big supply","decimals":0,"totalSupply":"4611686018427387904",'
+  + '"createdHeight":3,"balance":"4611686018427387903"}]}';
+
+const TX_GAS_PRICE_TEXT = '{"height":7,"transaction":{"to":"' + 'AB'.repeat(25) + '","amount":0,'
+  + '"timestamp":"1750000000000","fee":0,"chainId":7,"accountNonce":11,"kind":"CALL","gasLimit":0,'
+  + '"gasPrice":"4611686018427387905","data":"010203","txid":"' + 'CD'.repeat(32)
+  + '","from":"' + 'EF'.repeat(25) + '","signingKey":"' + '12'.repeat(32) + '","signature":"'
+  + '34'.repeat(64) + '"}}';
+
 globalThis.RZ_STUBS = {
+  tokensHeldText: TOKENS_HELD_TEXT,
+  txGasPriceText: TX_GAS_PRICE_TEXT,
   features: FEATURES,
   manifest: MANIFEST,
   blocks: BLOCKS,

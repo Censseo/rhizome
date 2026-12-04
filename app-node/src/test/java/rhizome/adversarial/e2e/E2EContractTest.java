@@ -42,10 +42,10 @@ class E2EContractTest {
     @TempDir
     Path tempDir;
 
-    private static final long PREMINE = 500_000_000L;
-    private static final long GAS_LIMIT = 200_000L; // a counter deploy costs ~156K (code bytes at the storage byte rate)
+    static final long PREMINE = 500_000_000L;
+    static final long GAS_LIMIT = 200_000L; // a counter deploy costs ~156K (code bytes at the storage byte rate)
 
-    private static byte[] counterWasm() {
+    static byte[] counterWasm() {
         try (var in = E2EContractTest.class.getResourceAsStream("/counter.wasm")) {
             return in.readAllBytes();
         } catch (IOException e) {
@@ -53,7 +53,7 @@ class E2EContractTest {
         }
     }
 
-    private static Transaction contractTx(E2EFixtures.Identity sender, PublicAddress to,
+    static Transaction contractTx(E2EFixtures.Identity sender, PublicAddress to,
                                           TransactionKind kind, byte[] data, long gasLimit, long nonce) {
         Transaction tx = TransactionImpl.builder()
             .from(sender.address()).to(to)

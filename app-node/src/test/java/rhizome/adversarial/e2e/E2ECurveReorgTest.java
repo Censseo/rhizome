@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.function.UnaryOperator;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -24,6 +25,7 @@ import rhizome.core.mempool.ExecutionStatus;
 import rhizome.core.merkletree.MerkleTree;
 import rhizome.core.transaction.Transaction;
 import rhizome.core.transaction.TransactionAmount;
+import rhizome.node.NodeConfig;
 import rhizome.node.RhizomeNode;
 
 /**
@@ -37,6 +39,13 @@ class E2ECurveReorgTest {
 
     @TempDir
     Path tempDir;
+
+    /**
+     * Sync and discovery rounds are driven by hand. On the network schedule a node re-syncs from its
+     * peer between a mint's build and its submit, and that moves the tip under the test's own block.
+     */
+    private static final UnaryOperator<NodeConfig> MANUAL_SYNC =
+        config -> config.toBuilder().syncPeriodMs(600_000L).build();
 
     /**
      * A profile tuned so a real chain CAN cross {@code supplyTarget} through ordinary honest
@@ -195,8 +204,8 @@ class E2ECurveReorgTest {
             NetworkParameters params = crossableProfile();
             assertCurveNotSwallowedByTheFloor(params);
 
-            RhizomeNode shortBranch = network.node("short").params(params).start();
-            RhizomeNode longBranch = network.node("long").params(params).start();
+            RhizomeNode shortBranch = network.node("short").params(params).tweak(MANUAL_SYNC).start();
+            RhizomeNode longBranch = network.node("long").params(params).tweak(MANUAL_SYNC).start();
             shortBranch.service().addPeer(TestNetwork.urlOf(longBranch));
             TestNetwork.await(() -> shortBranch.knownPeers().contains(TestNetwork.urlOf(longBranch)),
                 () -> "the short branch never admitted its heavier peer");
@@ -206,11 +215,14 @@ class E2ECurveReorgTest {
             for (int round = 0; round < rounds; round++) {
                 long beforeSupply = longBranch.engine().headerAt(longBranch.engine().height()).supply();
 
+                // Never itself reorged: longBranch's honest, two-block extension of the shared tip --
+                // this is the "recomputed from zero" reference the whole proof hinges on. It mints first
+                // because shortBranch pushes each block it mints to longBranch (its peer), so a push from
+                // this round could land on longBranch's tip between its build and its submit. Pushes from
+                // earlier rounds sit below that tip and can never extend it.
+                E2EFixtures.mintEmpty(longBranch, PublicAddress.random(), 2);
                 // Discarded every round: shortBranch's own single-block extension of the shared tip.
                 E2EFixtures.mintEmpty(shortBranch, PublicAddress.random(), 1);
-                // Never itself reorged: longBranch's honest, two-block extension of the SAME shared
-                // tip -- this is the "recomputed from zero" reference the whole proof hinges on.
-                E2EFixtures.mintEmpty(longBranch, PublicAddress.random(), 2);
 
                 long afterSupply = longBranch.engine().headerAt(longBranch.engine().height()).supply();
                 if (beforeSupply < params.supplyTarget() && afterSupply >= params.supplyTarget()) {

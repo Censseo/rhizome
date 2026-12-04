@@ -97,10 +97,12 @@ class RhizomeNodeTest {
             awaitHeight(node, 4, 25_000);
             assertTrue(node.engine().height() >= 4, "node should mine blocks");
 
-            // Served over HTTP.
+            // Served over HTTP. The node keeps mining every 50 ms, so the tip moves between two reads:
+            // compare the block at one captured height, which never changes on a chain that only grows.
             var peer = new HttpPeerSource("http://localhost:" + port);
-            assertTrue(peer.height() >= 4);
-            assertEquals(node.engine().tipHash(), peer.blockHash(peer.height()));
+            long height = peer.height();
+            assertTrue(height >= 4);
+            assertEquals(node.engine().blockAt(height).hash(), peer.blockHash(height));
         }
     }
 
@@ -217,22 +219,29 @@ class RhizomeNodeTest {
 
             int portB = freePort();
             NodeConfig configB = NodeConfig.defaults(shallowFinality, tempDir.resolve("deepfork-b").toString(), portB)
-                .withMiner(PublicAddress.random()).withBlockIntervalMs(30)
-                .withPeers(java.util.List.of("http://localhost:" + portA));
-            try (RhizomeNode nodeB = new RhizomeNode(configB)) {
-                nodeB.start();
+                .withMiner(PublicAddress.random()).withBlockIntervalMs(30);
+            // B first mines its branch on its own: a node with no configured peer has nothing to wait for,
+            // whereas one WITH a peer holds its first-sync gate and would not mine at all. Then the operator
+            // restarts it with A configured, on the data it already wrote.
+            long heightB;
+            rhizome.crypto.SHA256Hash ownSecondBlock;
+            try (RhizomeNode soloB = new RhizomeNode(configB)) {
+                soloB.start();
                 // B mines its OWN branch from genesis (different miner than A, and A never
                 // learns of B to gossip into it): when B syncs, the two chains share only
                 // genesis, and B's fork depth is past maxReorgDepth by construction.
-                awaitHeight(nodeB, 12, 30_000);
-                long heightB = nodeB.engine().height();
+                awaitHeight(soloB, 12, 30_000);
+                heightB = soloB.engine().height();
                 assertTrue(heightB - 1 > shallowFinality.maxReorgDepth(), "the fork must be past finality");
                 // Identify B's OWN branch by its second block: the two chains share only genesis,
                 // so adopting A's would replace this one. Height cannot be the witness here —
                 // B mines its own branch at blockIntervalMs=30 throughout, so it can legitimately
                 // gain a block between this line and the assertion below, and the test then failed
                 // for the one reason it was not testing.
-                var ownSecondBlock = nodeB.engine().blockAt(2).hash();
+                ownSecondBlock = soloB.engine().blockAt(2).hash();
+            }
+            try (RhizomeNode nodeB = new RhizomeNode(configB.withPeers(java.util.List.of("http://localhost:" + portA)))) {
+                nodeB.start();
 
                 nodeB.syncRound();
 

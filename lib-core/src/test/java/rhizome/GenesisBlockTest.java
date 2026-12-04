@@ -38,7 +38,7 @@ class GenesisBlockTest {
     }
 
     private static LedgerSnapshot snapshot(int chainId) {
-        LedgerSnapshot s = new LedgerSnapshot("pandanite", 536000, chainId);
+        LedgerSnapshot s = new LedgerSnapshot("legacy", 536000, chainId);
         s.put(addr(1), new TransactionAmount(500_000L));
         s.put(addr(2), new TransactionAmount(42L));
         return s;
@@ -83,7 +83,7 @@ class GenesisBlockTest {
         NetworkParameters params = NetworkParameters.testnet();
 
         // Same balances inserted in reverse order -> same commitment.
-        LedgerSnapshot reversed = new LedgerSnapshot("pandanite", 536000, params.chainId());
+        LedgerSnapshot reversed = new LedgerSnapshot("legacy", 536000, params.chainId());
         reversed.put(addr(2), new TransactionAmount(42L));
         reversed.put(addr(1), new TransactionAmount(500_000L));
         assertEquals(snapshot(params.chainId()).commitmentHash(), reversed.commitmentHash());
@@ -161,7 +161,7 @@ class GenesisBlockTest {
         NetworkParameters params = NetworkParameters.testnet();
 
         // The empty snapshot commits supply 0 -- a legal value, not the SUPPLY_ABSENT sentinel.
-        LedgerSnapshot empty = new LedgerSnapshot("pandanite", 536000, params.chainId());
+        LedgerSnapshot empty = new LedgerSnapshot("legacy", 536000, params.chainId());
         assertEquals(0L, empty.totalSupply());
         Block emptyGenesis = GenesisBlock.build(params, empty);
         assertEquals(0L, emptyGenesis.supply());
@@ -174,7 +174,7 @@ class GenesisBlockTest {
 
         // A snapshot whose UNSIGNED sum exceeds Long.MAX_VALUE must fail loud at chain init
         // rather than silently wrapping into a bogus S0 (research.md Decision 6, FR-005/FR-013).
-        LedgerSnapshot overflow = new LedgerSnapshot("pandanite", 536000, params.chainId());
+        LedgerSnapshot overflow = new LedgerSnapshot("legacy", 536000, params.chainId());
         overflow.put(addr(1), new TransactionAmount(Long.MAX_VALUE));
         overflow.put(addr(2), new TransactionAmount(2L));
         assertThrows(ArithmeticException.class, overflow::totalSupply, "the sum is exact: overflow throws");

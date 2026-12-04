@@ -130,9 +130,6 @@ public final class DefaultBoxProcessor implements BoxProcessor {
      */
     private long accruedRent(Box box, long height) {
         long period = params.storagePeriodBlocks();
-        if (period <= 0) {
-            return 0;
-        }
         long elapsed = height - box.rentPaidHeight();
         if (elapsed <= 0) {
             return 0;
@@ -140,6 +137,39 @@ public final class DefaultBoxProcessor implements BoxProcessor {
         try {
             return Math.multiplyExact(Math.multiplyExact(elapsed / period, voteable.storageFeeFactor()),
                 box.serializedSize());
+        } catch (ArithmeticException e) {
+            return Long.MAX_VALUE;
+        }
+    }
+
+    /**
+     * The rent clock after {@link #accruedRent} is settled at {@code height}: advanced by the whole
+     * periods just paid, so the fractional remainder stays owed-in-progress. Resetting it to
+     * {@code height} instead would forgive that remainder, and an update one block short of every
+     * period would then charge nothing, forever, while keeping the box uncollectable.
+     */
+    private long paidThroughHeight(Box box, long height) {
+        long period = params.storagePeriodBlocks();
+        long elapsed = height - box.rentPaidHeight();
+        if (elapsed <= 0) {
+            return box.rentPaidHeight();
+        }
+        return box.rentPaidHeight() + elapsed / period * period;
+    }
+
+    /**
+     * The dust floor of {@code box}: {@code serializedSize × minValuePerByte}, saturating to
+     * {@code Long.MAX_VALUE} on overflow like {@link #accruedRent}. A saturated floor is the
+     * correct answer, not a stand-in: no value can cover it, so a create or update is refused
+     * and a collect takes the whole box. The alternative, refusing the collect, would leave
+     * such a box uncollectable forever; a wrapped product would read as a tiny or negative floor
+     * and let it survive below the floor it can never meet. Unreachable on any pinned profile
+     * ({@code maxBoxSizeBytes × minValuePerByteMax} is far below 2^63), so no reachable value
+     * changes outcome.
+     */
+    private long dustFloor(Box box) {
+        try {
+            return Math.multiplyExact((long) box.serializedSize(), voteable.minValuePerByte());
         } catch (ArithmeticException e) {
             return Long.MAX_VALUE;
         }
@@ -175,15 +205,15 @@ public final class DefaultBoxProcessor implements BoxProcessor {
         } catch (ArithmeticException e) {
             return BoxResult.fail(INVALID_TRANSACTION_AMOUNT);
         }
-        // Re-arming the rent clock costs the rent accrued since rentPaidHeight (audit M7): the
-        // charge comes out of the box's locked value and goes to the block miner — it is NOT
-        // returned to the owner, so cycling zero-amount updates can no longer keep a box alive
-        // for free. The box must stay above the dust floor after the charge; an owner whose box
-        // cannot cover the accrued rent can still SPEND it (paying what it holds) or abandon it
-        // to collectors.
+        // An update settles the rent accrued since rentPaidHeight (audit M7): the charge comes out
+        // of the box's locked value and goes to the block miner — it is NOT returned to the owner,
+        // so cycling zero-amount updates can no longer keep a box alive for free. The clock only
+        // advances by the whole periods paid (paidThroughHeight), never to the current height. The
+        // box must stay above the dust floor after the charge; an owner whose box cannot cover the
+        // accrued rent can still SPEND it (paying what it holds) or abandon it to collectors.
         long rent = accruedRent(box, height);
         long chargedValue = newValue - rent; // cannot underflow: checked against the floor below
-        Box updated = box.updated(chargedValue, payload.registers(), height);
+        Box updated = box.updated(chargedValue, payload.registers(), paidThroughHeight(box, height));
         BoxResult sizeCheck = checkSizeAndValue(updated, chargedValue);
         if (sizeCheck != null) {
             return sizeCheck;
@@ -220,22 +250,27 @@ public final class DefaultBoxProcessor implements BoxProcessor {
         if (height - box.rentPaidHeight() < params.storagePeriodBlocks()) {
             return BoxResult.fail(BOX_NOT_EXPIRED);
         }
-        long size = box.serializedSize();
         // Charge EVERY elapsed period's rent, not just one (audit M7 residual): charging a single
         // period per collect let a deeply overdue box shed its debt one period at a time.
         long rent = accruedRent(box, height);
-        long floor = size * voteable.minValuePerByte();
+        long floor = dustFloor(box);
+        // The rent is the miner's on every path (BURN-08, 009 FR-004): paid to the coinbase address
+        // and pooled for the burn, never credited to the recipient the collect names — a miner
+        // could name another of its own addresses and take the whole rent outside the pool. Only
+        // value that is not rent is released to that recipient.
         if (box.value() - rent < floor) {
-            // Cannot pay the rent and stay above the dust floor: collect the whole box.
-            long collected = box.value();
+            // Cannot pay the rent and stay above the dust floor: collect the whole box. The miner
+            // takes the rent (capped at what the box holds, like a SPEND); the sub-floor remainder
+            // is the box's own coin and goes to the collector.
+            long paid = Math.min(rent, box.value());
             sessionDelete(box.id());
             event(box.owner(), "box.collected", box.id());
-            return new BoxResult(SUCCESS, 0, collected, 0, box.id());
+            return new BoxResult(SUCCESS, 0, box.value() - paid, paid, box.id());
         }
-        Box charged = box.afterRent(box.value() - rent, height);
+        Box charged = box.afterRent(box.value() - rent, paidThroughHeight(box, height));
         sessionPut(charged);
         event(box.owner(), "box.collected", box.id());
-        return new BoxResult(SUCCESS, 0, rent, 0, box.id());
+        return new BoxResult(SUCCESS, 0, 0, rent, box.id());
     }
 
     /** Enforces the box-size cap and the min-value (anti-dust) floor. Null when valid. */
@@ -243,7 +278,7 @@ public final class DefaultBoxProcessor implements BoxProcessor {
         if (box.serializedSize() > params.maxBoxSizeBytes()) {
             return BoxResult.fail(BOX_PAYLOAD_INVALID);
         }
-        if (value < (long) box.serializedSize() * voteable.minValuePerByte()) {
+        if (value < dustFloor(box)) {
             return BoxResult.fail(BOX_VALUE_TOO_LOW);
         }
         return null;
@@ -417,20 +452,30 @@ public final class DefaultBoxProcessor implements BoxProcessor {
     /**
      * Amortized cadence of the durable interval prune ({@code pruneJournals} range tombstones) —
      * see {@link rhizome.core.state.PruneCadence}: per-height receipt deletes still run on every
-     * appended block; the interval deleteRange is only the backstop for rows committed before a
-     * restart (the RAM maps are empty then), so it is paid every PRUNE_INTERVAL blocks instead of
-     * ~2 synced tombstone fsyncs per block (audit perf). It only ever lags the exact per-height
-     * schedule — the reorg window stays covered.
+     * appended block that is not an interval one; the interval deleteRange covers the rows
+     * committed before a restart (the RAM maps are empty then) and, on its own block, the
+     * per-height deletes too, so it is paid every PRUNE_INTERVAL blocks instead of ~2 synced
+     * tombstone fsyncs per block (audit perf). It only ever lags the exact per-height schedule —
+     * the reorg window stays covered.
      */
     private final PruneCadence journalPrune = new PruneCadence();
 
     @Override
     public void pruneToChainTip(long chainTip) {
-        receiptsByHeight.pruneThrough(chainTip, store::deleteReceipts); // receipts prune on the journal schedule (audit F7)
+        long cutoff = chainTip - retainDepth;
+        // The interval range delete below drops the durable receipts of every height under the
+        // cutoff, so when it is due the per-height deletes would only repeat it. They are not free:
+        // one synced delete per retained height, under the engine lock — and the first block applied
+        // after a reorg window that was adopted prunes up to MAX_HEADER_WINDOW heights at once.
+        // The range ends just below the cutoff, so the receipt row AT it waits for the next interval
+        // prune: one extra durable row for at most PruneCadence.INTERVAL blocks, outside the window.
+        boolean rangeDelete = journalPrune.due(cutoff);
+        receiptsByHeight.pruneThrough(chainTip,
+            rangeDelete ? null : store::deleteReceipts); // receipts prune on the journal schedule (audit F7)
         eventsByHeight.pruneThrough(chainTip, null);
         changesByHeight.pruneThrough(chainTip, null);
-        if (journalPrune.due(chainTip - retainDepth)) {
-            store.pruneJournals(chainTip - retainDepth);
+        if (rangeDelete) {
+            store.pruneJournals(cutoff);
         }
     }
 

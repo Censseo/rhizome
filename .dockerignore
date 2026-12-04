@@ -23,6 +23,9 @@ app-node/data/
 /data/
 .env
 .testnet/
+.testnet-deep-reorg/
+.testnet-tunnels/
+.staging-rehearsal/
 scripts/local-testnet/keys/
 
 # Agent/spec working directories — not read by any Gradle task.

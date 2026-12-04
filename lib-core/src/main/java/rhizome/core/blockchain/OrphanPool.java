@@ -40,14 +40,6 @@ public final class OrphanPool {
         return pool.get(hash);
     }
 
-    public synchronized boolean contains(SHA256Hash hash) {
-        return pool.containsKey(hash);
-    }
-
-    public synchronized int size() {
-        return pool.size();
-    }
-
     /** A snapshot of the pooled orphans, most-recently-used last. */
     public synchronized List<Block> snapshot() {
         return new ArrayList<>(pool.values());

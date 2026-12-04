@@ -54,7 +54,7 @@ if [[ "$NATIVE" == "1" ]]; then NODE_BIN="$NATIVE_BIN"; else NODE_BIN="$JVM_BIN"
 WALLET_BIN="$ROOT/app-wallet/build/install/app-wallet/bin/app-wallet"
 
 # Taille du réseau. 30 par défaut (campagne 3) : pair, donc partitionnable en deux moitiés
-# égales — la forme qui fabrique l'égalité stricte de travail que le départage par tip hash
+# égales — la forme qui fabrique l'égalité stricte de travail que le départage par condensat de PoW
 # doit trancher (S7/S15) — et assez grand pour que le PEX mette du temps à saturer.
 NODES="${RHIZOME_TESTNET_NODES:-30}"
 

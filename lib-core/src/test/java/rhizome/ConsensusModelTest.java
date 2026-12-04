@@ -22,7 +22,7 @@ import rhizome.core.transaction.TransactionImpl;
 /**
  * Locks the clean-chain consensus model: the block-hash preimage commits to
  * every header field, and the transaction preimage carries chain-id and account
- * nonce for replay protection. These are the fixes for Pandanite C++ flaws
+ * nonce for replay protection. These close known flaws
  * (incomplete block preimage; replay across networks; timestamp-only tx identity).
  */
 class ConsensusModelTest {
@@ -85,8 +85,8 @@ class ConsensusModelTest {
 
     @Test
     void identicalSendsWithDifferentNoncesAreDistinctTransactions() {
-        // Pandanite: same to/from/amount/fee/timestamp == same transaction (issue: no
-        // account nonce). Clean chain: the nonce disambiguates them.
+        // Without an account nonce, same to/from/amount/fee/timestamp == same transaction.
+        // Here the nonce disambiguates them.
         var to = PublicAddress.random();
         var from = PublicAddress.random();
         Transaction first = tx(from, to, 1, 0);

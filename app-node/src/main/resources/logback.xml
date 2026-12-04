@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Packaged node logging (JVM launcher and GraalVM binary alike). Without this file logback falls
+  back to DEBUG on the console, so every DEBUG event (rejected requests, dropped peers) reaches the
+  operator's journal. The root stays at INFO, and the async appender keeps a slow console from
+  stalling the event loop: when the queue is full the event is dropped, never waited for. The
+  shutdown hook stops the logging context when the JVM exits, which drains the async queue: without
+  it the worker is a daemon thread and the last lines before an exit (the reason for a fatal one)
+  would be lost.
+-->
+<configuration>
+  <shutdownHook class="ch.qos.logback.core.hook.DefaultShutdownHook"/>
+
+  <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+    <encoder>
+      <!-- The fields of logback's default layout (TTLLLayout), so the journal reads as before. -->
+      <pattern>%d{HH:mm:ss.SSS} [%thread] %level %logger{36} -- %msg%n</pattern>
+    </encoder>
+  </appender>
+
+  <appender name="ASYNC" class="ch.qos.logback.classic.AsyncAppender">
+    <queueSize>8192</queueSize>
+    <!-- 0: never discard by level; with neverBlock a full queue drops, it does not block. -->
+    <discardingThreshold>0</discardingThreshold>
+    <neverBlock>true</neverBlock>
+    <appender-ref ref="CONSOLE"/>
+  </appender>
+
+  <root level="INFO">
+    <appender-ref ref="ASYNC"/>
+  </root>
+</configuration>

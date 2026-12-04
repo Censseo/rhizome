@@ -16,7 +16,7 @@ dependencies {
     // Address derivation (PublicAddress) uses BouncyCastle digests directly.
     implementation "org.bouncycastle:bcprov-jdk18on:${bouncycastleVersion}"
 
-    // JSONObject appears in the domain toJson()/fromJson() signatures (Block, Transaction, User).
+    // JSONObject appears in the domain toJson()/fromJson() signatures (Block, Transaction).
     api "org.json:json:${jsonVersion}"
 
     // API only (no backend): the synchronizers log a failed post-reorg restore at ERROR; the
@@ -41,7 +41,7 @@ dependencies {
 // files declared.
 //
 // Why not simply declare them on `test`: the cited proofs live in every module, so `test` would
-// re-run lib-core's 550 tests whenever any test anywhere is touched. Isolated, the gate is six
+// re-run lib-core's 550 tests whenever any test anywhere is touched. Isolated, the gate is seven
 // tests and re-runs in about a second, which is affordable at that trigger rate.
 def adversarialProtocolCheck = tasks.register('adversarialProtocolCheck', Test) {
     group = 'verification'

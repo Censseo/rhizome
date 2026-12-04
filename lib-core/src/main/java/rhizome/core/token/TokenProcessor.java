@@ -9,7 +9,7 @@ import rhizome.core.transaction.TransactionKind;
 /**
  * Runs native-token transactions (MINT/TRANSFER/BURN) for the
  * {@link rhizome.core.blockchain.Executor}. Token balances live in the token store, not
- * the native ledger, so a token op moves no PDN — only the transaction fee does, which
+ * the native ledger, so a token op moves no RHZ — only the transaction fee does, which
  * the executor applies. Token state is staged in a per-block session that commits
  * atomically with the block, exactly like boxes and contracts; the session lifecycle is
  * declared once, on {@link rhizome.core.blockchain.BlockStateProcessor}.

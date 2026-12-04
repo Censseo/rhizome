@@ -17,12 +17,12 @@ import rhizome.crypto.SHA256Hash;
 /**
  * A selfish-mining (Eyal &amp; Sirer 2014, SM1) simulation over two real {@link ChainEngine}s —
  * one holding the network's public view, one the attacker's private view — driven entirely
- * through the production consensus code: {@link BlockForge#seal()} for real proof of work,
+ * through the production consensus code: {@link BlockForge#sealReproducibly()} for real proof of work,
  * {@link ChainSynchronizer#syncFrom} for every adoption decision.
  *
  * <p>Exists to answer REORG-11 (see {@code docs/adversarial/spec.md}): does withholding blocks
  * and releasing them selectively earn a miner more than its hash-rate share, on THIS chain's
- * rules specifically — base-only fork-choice ranking, a deterministic tip-hash tie-break instead
+ * rules specifically — base-only fork-choice ranking, a deterministic proof-of-work-digest tie-break instead
  * of network-timing luck, and GHOST uncle rewards that refund half of an orphaned block back to
  * its own miner. Those rules are not the ones the 2014 paper's numbers were computed for, so this
  * class measures them directly rather than assuming the paper's formula transfers.
@@ -37,10 +37,13 @@ import rhizome.crypto.SHA256Hash;
  * not the finer-grained ones a hash-rate-split race would need. In the 2014 paper &gamma; is the
  * fraction of honest hash power that ends up mining atop the attacker's block during a race,
  * decided by network propagation timing; on this chain there is no such race to split, because
- * every node resolves a tie identically and immediately from a deterministic tip-hash comparison —
- * &gamma; here is a single fair coin, not a topology-dependent fraction an attacker could improve
- * by better connectivity (see {@code grindingTheTieBreakRequiresAFullProofOfWorkSolvePerAttemptAgainstAFairCoin}
- * in {@link SelfishMiningAttackTest} for the one lever that remains: grinding it, at a cost).
+ * every node resolves a tie identically and immediately from a deterministic comparison of the
+ * tips' proof-of-work digests — &gamma; here is a single fair coin, not a topology-dependent
+ * fraction an attacker could improve by better connectivity (see
+ * {@code theTieBreakKeyIsAFairCoinAcrossIndependentTimestampCandidates} in
+ * {@link SelfishMiningAttackTest} for the one lever that remains, grinding it, which costs a full
+ * proof of work per look at the key because a candidate's digest cannot be read before its nonce
+ * is solved — REORG-12).
  *
  * <ul>
  *   <li><b>Attacker finds a block.</b> Mined privately, extending the attacker's own view. Never
@@ -49,7 +52,7 @@ import rhizome.crypto.SHA256Hash;
  *       attacker's view was already in sync, so it just adopts the new public block.</li>
  *   <li><b>Honest finds a block, attacker had a private lead.</b> The attacker publishes its whole
  *       private branch. If its lead was 1, this creates an EXACT tie at the new height — resolved,
- *       for real, by {@link ChainSynchronizer}'s own deterministic tip-hash comparison. If its lead
+ *       for real, by {@link ChainSynchronizer}'s own deterministic proof-of-work-digest comparison. If its lead
  *       was 2 or more, the published branch is now strictly heavier than the public chain's new
  *       tip, so the sync always adopts it outright; no tie-break is reached.</li>
  * </ul>
@@ -63,13 +66,15 @@ import rhizome.crypto.SHA256Hash;
  *
  * <h2>Determinism</h2>
  *
- * <p>The nonce is not in a block's hash preimage ({@code ChainEngine} — "the hash preimage does
- * not commit the nonce"), so mined hashes are already deterministic given deterministic header
- * content; what is NOT deterministic by default is {@link AdversarialChain.Builder#build()}'s
- * random miner address and random genesis, both of which land in the coinbase / genesis
- * commitment. This class fixes both: an unfunded, shared genesis via {@link AdversarialChain#on},
- * and a fixed miner address per side via {@link AdversarialChain.Builder#miner}. The whole
- * simulation is then a pure function of {@code (seed, config)} — see the reproducibility proof.
+ * <p>The tie-break key is the proof-of-work digest {@code H(hash || nonce)}, so a block's rank
+ * depends on its nonce as well as its header content. Two things are NOT deterministic by default:
+ * {@link BlockForge#seal()} starts every solve from a random nonce, and
+ * {@link AdversarialChain.Builder#build()} picks a random miner address and random genesis, both of
+ * which land in the coinbase / genesis commitment. This class fixes all three:
+ * {@link BlockForge#sealReproducibly()} counts the nonce up from zero, and an unfunded, shared
+ * genesis via {@link AdversarialChain#on} and a fixed miner address per side via
+ * {@link AdversarialChain.Builder#miner} remove the rest. The whole simulation is then a pure
+ * function of {@code (seed, config)} — see the reproducibility proof.
  */
 final class SelfishMiningModel {
 
@@ -216,7 +221,7 @@ final class SelfishMiningModel {
                 forge.uncles(uncles);
             }
         }
-        Block block = forge.seal();
+        Block block = forge.sealReproducibly();
         ExecutionStatus status = chain.engine().addBlock(block);
         if (status != ExecutionStatus.SUCCESS) {
             throw new IllegalStateException("simulation minted an invalid block: " + status);

@@ -438,6 +438,25 @@ class NetworkParametersTest {
     }
 
     @Test
+    void rejectsANonPositiveStoragePeriod() {
+        // Every rent computation divides by the period and `collect` treats a box as expired once
+        // height - rentPaidHeight >= period: with 0 every box would be collectable the block after
+        // it is created (the rent guards degrade to "charge nothing" on period <= 0), with a
+        // negative one even a box created at the current height — a misconfiguration must fail at
+        // build time, like the other non-positive consensus constants, not mid-chain.
+        assertThrows(IllegalArgumentException.class,
+            () -> NetworkParameters.testnet().toBuilder().storagePeriodBlocks(0).build());
+        assertThrows(IllegalArgumentException.class,
+            () -> NetworkParameters.testnet().toBuilder().storagePeriodBlocks(-1).build());
+        // The smallest period is accepted, and every shipped profile builds (they inherit 6 307 200).
+        assertDoesNotThrow(
+            () -> NetworkParameters.testnet().toBuilder().storagePeriodBlocks(1).build());
+        assertTrue(NetworkParameters.cleanMainnet().storagePeriodBlocks() > 0);
+        assertTrue(NetworkParameters.testnet().storagePeriodBlocks() > 0);
+        assertTrue(NetworkParameters.devnet().storagePeriodBlocks() > 0);
+    }
+
+    @Test
     void activationPredicatesCarryTheBoundary() {
         // The predicates are the single expression of where each domain activates: the executor
         // judges the block's own height, the mempool the next block. Both sides must land on the
@@ -675,7 +694,7 @@ class NetworkParametersTest {
         // The record's burn flow: for supply to track the target down, the chain must destroy
         // (target fall) + (floor's own tail issuance) per year -- the TARGET's fall alone would
         // leave the net trajectory drifting upward under the floor. Both terms re-derive from
-        // the shipped constants; their sum is the published ~2 003 538 PDN/year.
+        // the shipped constants; their sum is the published ~2 003 538 RHZ/year.
         double secondsPerYear365 = 365.0 * 86_400.0;
         long blocksPerYear = Math.round(secondsPerYear365 / p.desiredBlockTimeSec());
         long epochsPerYear = blocksPerYear / schedule.epochBlocks();
@@ -683,13 +702,13 @@ class NetworkParametersTest {
             * (schedule.den() - schedule.num()) / schedule.den()
             * epochsPerYear) / 10_000L;
         assertEquals(1_498_962L, targetFallPerYear,
-            "the target's initial fall rate must match the published 1 498 962 PDN/year");
+            "the target's initial fall rate must match the published 1 498 962 RHZ/year");
         long floorMintingPerYear = p.minerRevenueFloor() * blocksPerYear / 10_000L;
         assertEquals(504_576L, floorMintingPerYear,
-            "the floor's own tail issuance must match the published 504 576 PDN/year");
+            "the floor's own tail issuance must match the published 504 576 RHZ/year");
         assertEquals(2_003_538L, targetFallPerYear + floorMintingPerYear,
             "the burn required for supply to track the target must equal the record's "
-                + "~2 003 538 PDN/year -- target fall PLUS floor minting, the net trajectory");
+                + "~2 003 538 RHZ/year -- target fall PLUS floor minting, the net trajectory");
     }
 
     @Test

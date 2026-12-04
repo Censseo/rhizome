@@ -100,14 +100,14 @@ public final class Box {
         return rentPaidHeight + storagePeriodBlocks;
     }
 
-    /** A copy with a new value and register set, {@code rentPaidHeight} reset to {@code height} (an update). */
-    public Box updated(long newValue, List<BoxRegister> newRegisters, long height) {
-        return new Box(id, owner, newValue, createdHeight, height, newRegisters);
+    /** A copy with a new value and register set, its rent clock moved to {@code paidThroughHeight} (an update). */
+    public Box updated(long newValue, List<BoxRegister> newRegisters, long paidThroughHeight) {
+        return new Box(id, owner, newValue, createdHeight, paidThroughHeight, newRegisters);
     }
 
-    /** A copy with reduced value and the rent clock reset to {@code height} (a rent charge). */
-    public Box afterRent(long newValue, long height) {
-        return new Box(id, owner, newValue, createdHeight, height, registers);
+    /** A copy with reduced value and its rent clock moved to {@code paidThroughHeight} (a rent charge). */
+    public Box afterRent(long newValue, long paidThroughHeight) {
+        return new Box(id, owner, newValue, createdHeight, paidThroughHeight, registers);
     }
 
     public int serializedSize() {

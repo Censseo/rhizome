@@ -7,10 +7,9 @@ import org.bouncycastle.crypto.macs.HMac;
 import org.bouncycastle.crypto.params.KeyParameter;
 
 /**
- * Pure-Java port of Pufferfish2 ($PF2$), the memory-hard KDF that Pandanite uses
- * as its proof-of-work hash. Ported from the reference C implementation
- * (Jeremi M. Gosney, 2015) bundled with Pandanite at
- * {@code src/external/pufferfish/pufferfish.h}, and validated bit-for-bit
+ * Pure-Java port of Pufferfish2 ($PF2$), the memory-hard KDF used as the chain's
+ * proof-of-work hash. Ported from the reference C implementation
+ * (Jeremi M. Gosney, 2015) and validated bit-for-bit
  * against golden vectors generated from that C.
  *
  * <p>Every 64-bit word is serialised little-endian, matching the reference,

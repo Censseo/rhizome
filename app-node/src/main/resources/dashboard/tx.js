@@ -94,8 +94,12 @@ const RzTx = (() => {
     const scheme = pqCommitment ? SCHEME.ED25519_PQC : SCHEME.ED25519;
     const preimage = pqCommitment ? C.concat(pub, pqCommitment) : pub;
     const versionAndBody = C.concat(new Uint8Array([scheme]), C.ripemd160(C.sha256(preimage)));
-    const checksum = C.sha256(C.sha256(versionAndBody)).slice(0, 4);
-    return C.concat(versionAndBody, checksum);
+    return C.concat(versionAndBody, addressChecksum(versionAndBody));
+  }
+
+  /** SHA256(SHA256(version || body))[0..4], the trailing checksum of PublicAddress. */
+  function addressChecksum(versionAndBody) {
+    return C.sha256(C.sha256(versionAndBody)).slice(0, 4);
   }
 
   /** Normalises an optional post-quantum commitment to 32 bytes, or null when absent. */
@@ -115,8 +119,7 @@ const RzTx = (() => {
   function isValidAddressChecksum(hex) {
     const b = hexToBytes(hex);
     if (b.length !== 25) return false;
-    const sum = C.sha256(C.sha256(b.slice(0, 21))).slice(0, 4);
-    return sum.every((x, i) => x === b[21 + i]);
+    return addressChecksum(b.slice(0, 21)).every((x, i) => x === b[21 + i]);
   }
 
   function addressBytes(hex) {

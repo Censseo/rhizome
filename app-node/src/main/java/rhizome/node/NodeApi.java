@@ -4,13 +4,20 @@ import rhizome.net.RateLimiter;
 
 import java.nio.charset.StandardCharsets;
 
+import io.activej.async.exception.AsyncTimeoutException;
+import io.activej.bytebuf.ByteBuf;
+import io.activej.bytebuf.ByteBufs;
+import io.activej.csp.supplier.ChannelSupplier;
+import io.activej.csp.supplier.ChannelSuppliers;
 import io.activej.http.AsyncServlet;
 import io.activej.http.HttpHeader;
 import io.activej.http.HttpHeaders;
 import io.activej.http.HttpRequest;
 import io.activej.http.HttpResponse;
+import io.activej.http.MalformedHttpException;
 import io.activej.http.RoutingServlet;
 import io.activej.promise.Promise;
+import io.activej.promise.Promises;
 import io.activej.promise.SettablePromise;
 import io.activej.reactor.Reactor;
 import org.slf4j.Logger;
@@ -29,6 +36,7 @@ import static io.activej.http.HttpMethod.POST;
 import static rhizome.node.ApiResponses.badRequest;
 import static rhizome.node.ApiResponses.errorJson;
 import static rhizome.node.ApiResponses.guarded;
+import static rhizome.node.ApiResponses.guardedAsync;
 import static rhizome.node.ApiResponses.guardedResponse;
 import static rhizome.node.ApiResponses.json;
 import static rhizome.node.ApiResponses.notFound;
@@ -45,7 +53,7 @@ import static rhizome.node.ApiResponses.text;
  * {@link ExplorerApi}, {@link SyncApi}, {@link BoxApi}, {@link TokenApi},
  * {@link StateApi} and {@link ContractApi}.
  *
- * <p>Robustness rules learned from Pandanite (§4.10 of the analysis): every
+ * <p>Robustness rules (each a failure mode common in earlier node designs): every
  * handler always produces a response (bad input → 400, never a crash or a hung
  * connection), range endpoints are hard-bounded before any work, and binary
  * payloads use the fixed-layout codec.
@@ -63,6 +71,24 @@ public final class NodeApi {
     // transactions whose binary equivalent passes (audit: JSON/binary tx cap asymmetry).
     private static final int JSON_TX_BODY =
         TransactionDto.MAX_FIXED_SIZE + 2 * TransactionDto.MAX_DATA + 2048;
+    // Total time a body may take to arrive, from the start of its read. The server's read/write
+    // timeout is an inactivity timer, so a body trickled one byte at a time never trips it; these
+    // bound the whole exchange (audit L27). 10 s is ~13 KB/s for a maximal binary transaction body;
+    // the JSON form is twice that size, so it gets 20 s (~13 KB/s too); a 4 MiB block gets 30 s,
+    // ~140 KB/s. A client below those rates is refused 408 by design.
+    private static final java.time.Duration BODY_DEADLINE = java.time.Duration.ofSeconds(10);
+    private static final java.time.Duration JSON_TX_BODY_DEADLINE = java.time.Duration.ofSeconds(20);
+    private static final java.time.Duration BLOCK_BODY_DEADLINE = java.time.Duration.ofSeconds(30);
+    // Time a refused or timed-out body keeps its connection so the answer can be written first.
+    private static final java.time.Duration BODY_DROP_GRACE = java.time.Duration.ofSeconds(1);
+    // Request-body bytes reserved at once across this node's API (per servlet): 64 MiB. Each body
+    // reserves its route's full cap, not its declared length: fifteen /submit bodies at the 4 MiB
+    // block cap, or ~8 000 small bodies. A body past it is 429 "server busy", the shed answer that
+    // gossip senders already treat as pacing. There is no per-client share: sixteen connections that
+    // announce bodies and send none hold the whole budget for up to one deadline each, and can
+    // repeat that, refusing honest /submit gossip for as long as they do (availability trade-off,
+    // A-7 in docs/node-api/spec.md).
+    static final int IN_FLIGHT_BODY_BYTES = 64 * 1024 * 1024;
 
     // Well-known ActiveJ header tokens: the HTTP parser interns incoming Origin/Host under these, and
     // a custom HttpHeaders.of("Origin"/"Host") token no longer matches them (it did in 6.0-beta2, but
@@ -95,7 +121,8 @@ public final class NodeApi {
      * Rate-limit cost of an /add_transaction(JSON). Every admission runs one Ed25519 verification
      * inline on the event-loop thread (~100 µs), and invalid signatures are never cached, so a
      * replayed corrupt-signature tx re-pays the crypto each time — far dearer than a flat read
-     * (audit M1). Paired with the aggregate {@code tryMempoolSigBudget} gate below.
+     * (audit M1). Paired with the aggregate {@code tryMempoolSigBudget} gate, which
+     * {@link #admitTransaction} debits.
      */
     static final int TX_SUBMIT_COST = 4;
 
@@ -235,8 +262,9 @@ public final class NodeApi {
      * fsync runs on the single HTTP loop: one valid-but-heavy block, or one max-gas dry-run,
      * freezes every route (including SSE and peer heartbeats) for its whole duration (audit:
      * eventloop blocked by consensus work). Pass {@code null} to run inline (tests). The
-     * streaming sync endpoints stay on the loop: they are bounded to one block/header in
-     * flight and already aggregate-gated, so offloading them cannot pin the loop for long.
+     * sync endpoints run on the {@code sync} pool of the wider overload, and their streamed bodies
+     * pull each block or header through it: every one of those reads takes the consensus lock, so
+     * on the loop a long lock holder would park every route.
      */
     public static AsyncServlet servlet(Reactor reactor, NodeService node, RateLimiter limiter, SseLogHub sse,
                                        java.util.Set<String> allowedHosts, String apiToken,
@@ -269,7 +297,7 @@ public final class NodeApi {
                                        java.util.Set<String> allowedHosts, String apiToken,
                                        java.util.concurrent.Executor blocking,
                                        boolean protectReads, boolean trustXff) {
-        return servlet(reactor, node, limiter, sse, allowedHosts, apiToken, blocking, blocking,
+        return servlet(reactor, node, limiter, sse, allowedHosts, apiToken, blocking, blocking, blocking,
             protectReads, trustXff);
     }
 
@@ -279,13 +307,19 @@ public final class NodeApi {
      * Ed25519 verify, all serialised on the engine lock anyway) occupy every worker and shed the
      * explorer reads, peer sync and the scalar routes behind them with 429. A small dedicated
      * pool bounds ingest concurrency to what the lock can use and leaves the general pool free.
+     *
+     * <p>{@code sync} serves the lock-taking {@code /sync} and {@code /headers}. It is its own pool for
+     * the same reason as {@code ingest}: explorer load on {@code blocking} must not shed the routes
+     * that answered 200 before the move off the loop.
      */
     public static AsyncServlet servlet(Reactor reactor, NodeService node, RateLimiter limiter, SseLogHub sse,
                                        java.util.Set<String> allowedHosts, String apiToken,
                                        java.util.concurrent.Executor blocking,
                                        java.util.concurrent.Executor ingest,
+                                       java.util.concurrent.Executor sync,
                                        boolean protectReads, boolean trustXff) {
         int maxBlockBody = node.params().maxBlockSizeBytes() + 1024;
+        RequestBodyBudget bodies = new RequestBodyBudget(IN_FLIGHT_BODY_BYTES);
         DashboardAssets dashboard = DashboardAssets.load();
         DocsAssets docs = DocsAssets.load();
 
@@ -313,7 +347,9 @@ public final class NodeApi {
             // it needs the same reorg-window guard (avoids a torn height/parent-header read) and
             // the same worker-pool offload (the window recompute decodes STATS_WINDOW blocks).
             .with(GET, "/metrics", req -> offload(blocking, () -> whenNotReorging(node, () -> DashboardApi.metrics(node))))
-            .with(GET, "/features", req -> guarded(() -> DashboardApi.features(node, sse)))
+            // One O(1) engine-lock read (the state root), like /difficulty: no read budget. It is kept off
+            // the sync pool, where a flood of it at cost 1 would fill the queue /sync and /headers need.
+            .with(GET, "/features", req -> offload(blocking, () -> DashboardApi.features(node, sse)))
             // Chain-state-free constants + curve samples: no consensus lock, no store read, so
             // it is plain `ok` like /difficulty — but it MUST be classified in RoutePolicy all
             // the same (RoutePolicyCompletenessTest fails until it is). 008 T032: the payload
@@ -340,23 +376,23 @@ public final class NodeApi {
             .with(GET, "/info", req -> offload(blocking, () -> infoResponse(node)))
             // ---- peer registry ----
             .with(GET, "/peers", req -> ok(peersResponse(node)))
-            .with(POST, "/add_peer", req -> req.loadBody(SMALL_BODY).map(body -> guardedResponse(() -> {
+            .with(POST, "/add_peer", req -> withBody(req, SMALL_BODY, BODY_DEADLINE, bodies, body -> Promise.of(guardedResponse(() -> {
                 String url = parseJson(body.getString(StandardCharsets.UTF_8)).getString("url");
                 node.addPeer(url);
                 return statusOkResponse();
-            })))
+            }))))
             // ---- boxes / scans ----
             .with(GET, "/box", req -> offload(blocking, () -> BoxApi.box(node, req)))
             .with(GET, "/boxes", req -> offload(blocking, () -> BoxApi.boxes(node, req)))
-            .with(POST, "/scan/register", req -> req.loadBody(SMALL_BODY).map(body -> guardedResponse(() -> {
+            .with(POST, "/scan/register", req -> withBody(req, SMALL_BODY, BODY_DEADLINE, bodies, body -> Promise.of(guardedResponse(() -> {
                 int id = node.registerScan(scanOwner(req, trustXff), rhizome.core.box.ScanPredicate.fromJson(
                     parseJson(body.getString(StandardCharsets.UTF_8))));
                 return scanIdResponse(id);
-            })))
-            .with(POST, "/scan/deregister", req -> req.loadBody(SMALL_BODY).map(body -> guardedResponse(() -> {
+            }))))
+            .with(POST, "/scan/deregister", req -> withBody(req, SMALL_BODY, BODY_DEADLINE, bodies, body -> Promise.of(guardedResponse(() -> {
                 int id = parseJson(body.getString(StandardCharsets.UTF_8)).getInt("scanId");
                 return removedResponse(node.deregisterScan(scanOwner(req, trustXff), id));
-            })))
+            }))))
             .with(GET, "/scan/list", req -> offload(blocking, () -> BoxApi.scanList(node, scanOwner(req, trustXff))))
             .with(GET, "/scan/boxes", req -> offload(blocking, () -> BoxApi.scanBoxes(node, scanOwner(req, trustXff), req)))
             // ---- tokens ----
@@ -372,26 +408,42 @@ public final class NodeApi {
             // ---- contract logs / dry run ----
             .with(GET, "/logs", req -> offload(blocking, () -> ContractApi.logs(node, req)))
             .with(GET, "/logs/stream", req -> guarded(() -> ContractApi.logStream(sse, clientKey(req, trustXff), clientSubnetKey(req, trustXff))))
-            .with(POST, "/call_readonly", req -> req.loadBody(TX_BODY).then(body -> offload(blocking, () ->
+            .with(POST, "/call_readonly", req -> withBody(req, TX_BODY, BODY_DEADLINE, bodies, body -> offload(blocking, () ->
                 ContractApi.callReadonly(node, parseJson(body.getString(StandardCharsets.UTF_8))))))
             // ---- peer sync / gossip ingest ----
-            .with(GET, "/sync", req -> guarded(() -> SyncApi.sync(node, req)))
-            .with(GET, "/headers", req -> guarded(() -> SyncApi.headers(node, req)))
+            .with(GET, "/sync", req -> guardedAsync(() -> SyncApi.sync(node, req, sync)))
+            .with(GET, "/headers", req -> guardedAsync(() -> SyncApi.headers(node, req, sync)))
             .with(GET, "/orphan", req -> offload(blocking, () -> SyncApi.orphan(node, req)))
-            .with(POST, "/add_transaction_json", req -> req.loadBody(JSON_TX_BODY).then(body -> offload(ingest, () -> {
-                Transaction t = decodeOrStrike(node, clientKey(req, trustXff),
-                    () -> Transaction.of(parseJson(body.getString(StandardCharsets.UTF_8))));
-                return statusResponse(node.submitTransaction(t, clientKey(req, trustXff)));
-            })))
-            .with(POST, "/add_transaction", req -> req.loadBody(TX_BODY).then(body -> offload(ingest, () -> {
-                Transaction t = decodeOrStrike(node, clientKey(req, trustXff),
-                    () -> Transaction.of(TransactionDto.fromBuffer(body.getArray())));
-                return statusResponse(node.submitTransaction(t, clientKey(req, trustXff)));
-            })))
-            .with(POST, "/submit", req -> req.loadBody(maxBlockBody).then(body -> offload(ingest, () -> {
-                Block block = decodeOrStrike(node, clientKey(req, trustXff), () -> BlockCodec.decode(body.getArray()));
-                return statusResponse(node.submitBlock(block, clientKey(req, trustXff)));
-            })))
+            // The client key and the replay flag are read here, on the reactor, not on the ingest pool.
+            .with(POST, "/add_transaction_json", req -> {
+                String client = clientKey(req, trustXff);
+                boolean tracked = replayTracked(req, trustXff);
+                return withBody(req, JSON_TX_BODY, JSON_TX_BODY_DEADLINE, bodies, body -> offload(ingest, () -> {
+                    Transaction t = decodeOrStrike(node, client,
+                        () -> Transaction.of(parseJson(body.getString(StandardCharsets.UTF_8))));
+                    return admitTransaction(node, t, client, tracked);
+                }));
+            })
+            .with(POST, "/add_transaction", req -> {
+                String client = clientKey(req, trustXff);
+                boolean tracked = replayTracked(req, trustXff);
+                return withBody(req, TX_BODY, BODY_DEADLINE, bodies, body -> offload(ingest, () -> {
+                    Transaction t = decodeOrStrike(node, client,
+                        () -> Transaction.of(TransactionDto.fromBuffer(body.getArray())));
+                    return admitTransaction(node, t, client, tracked);
+                }));
+            })
+            .with(POST, "/submit", req -> {
+                String client = clientKey(req, trustXff);
+                boolean tracked = replayTracked(req, trustXff);
+                return withBody(req, maxBlockBody, BLOCK_BODY_DEADLINE, bodies, body -> offload(ingest, () -> {
+                    Block block = decodeOrStrike(node, client, () -> BlockCodec.decode(body.getArray()));
+                    if (tracked && node.isReplayedPush(client, block.hash())) {
+                        return replayRefused();
+                    }
+                    return statusResponse(node.submitBlock(block, client, tracked));
+                }));
+            })
             .build();
 
         return request -> {
@@ -406,14 +458,20 @@ public final class NodeApi {
             int cost = requestCost(node, request, path, route);
             String client = clientKey(request, trustXff);
             if (!limiter.allow(client, cost)) {
-                return errorJson(429, "rate limited").toPromise();
+                return refused(request, errorJson(429, "rate limited"));
+            }
+            // A content-coded body is refused before anything takes it: takeBodyStream inflates a gzip body
+            // on the event loop, each buffered input buffer whole, before any route cap or budget applies
+            // (16 KiB of zeros became 16 MiB). No client of this API compresses its body.
+            if (encodedBody(request)) {
+                return refused(request, errorJson(415, "content encoding not supported"));
             }
             // Early shed of push-abusers (audit: gossip push ban-score): a client that kept
             // feeding invalid blocks / corrupt-signature transactions is refused BEFORE the
             // token check and the body decode, for the strike window. A per-client-key shed
             // like the limiter above — never an aggregate gate, so honest peers are unaffected.
             if (RoutePolicy.guarded(route, RoutePolicy.Guard.PUSH_SHED) && node.isPushShed(client)) {
-                return errorJson(429, "push temporarily refused").toPromise();
+                return refused(request, errorJson(429, "push temporarily refused"));
             }
             // Optional bearer-token gate (RHIZOME_API_TOKEN) on the state-changing/operator
             // routes, checked BEFORE the aggregate gates below are consumed: an unauthenticated
@@ -424,35 +482,9 @@ public final class NodeApi {
             // private-node/private-explorer switch (audit: no read protection) — except the
             // static SPA/docs shell, which a plain browser navigation cannot bear a token for.
             if (apiToken != null && isTokenProtectedRoute(route, protectReads) && !bearerMatches(request, apiToken)) {
-                return errorJson(401, "unauthorized").toPromise();
+                return refused(request, errorJson(401, "unauthorized"));
             }
-            // Aggregate (all-IP) budget for the explorer reads that decode blocks under the consensus
-            // lock: the per-IP limiter above cannot stop a distributed flood from summing past it, so a
-            // process-wide bucket bounds the total lock-guarded decode work on the event-loop thread
-            // (audit 5th-pass, net Finding 2). Shed over-budget reads before they touch the store.
             String share = clientShareKey(request, trustXff);
-            if (RoutePolicy.guarded(route, RoutePolicy.Guard.READ_BUDGET) && !node.tryReadBudget(share, cost)) {
-                return errorJson(429, "read budget exceeded").toPromise();
-            }
-            if (RoutePolicy.guarded(route, RoutePolicy.Guard.SYNC_BUDGET) && !node.trySyncBudget(share, cost)) {
-                return errorJson(429, "sync budget exceeded").toPromise();
-            }
-            // Aggregate submit gate, consumed BEFORE the /submit handler decodes the block body. The
-            // decode (up to maxBlockSizeBytes, ~25 000 tx allocations) and the memory-hard PoW hash it
-            // triggers both run on the event-loop thread; the per-IP limiter cannot stop a distributed
-            // flood from summing past it. Shedding here — rather than inside submitBlock, after the
-            // decode already ran — closes the decode-before-gate asymmetry (audit S6).
-            if (RoutePolicy.guarded(route, RoutePolicy.Guard.SUBMIT_BUDGET) && !node.trySubmitBudget(share)) {
-                return errorJson(429, "submit throttled").toPromise();
-            }
-            // Aggregate mempool-admission gate, consumed BEFORE the tx body is decoded — symmetric
-            // to the /submit gate above. /add_transaction runs one Ed25519 verify per admission on
-            // the event-loop thread and never caches invalid signatures, so without an aggregate cap
-            // a distributed corrupt-signature flood sums past the per-IP limiter and pins the loop
-            // (audit M1).
-            if (RoutePolicy.guarded(route, RoutePolicy.Guard.MEMPOOL_BUDGET) && !node.tryMempoolSigBudget(share)) {
-                return errorJson(429, "transaction throttled").toPromise();
-            }
             // DNS-rebinding Host check for ALL browser-reachable requests when an allowlist is
             // configured — not just POSTs: a rebound page can otherwise READ every data endpoint
             // (/stats, /wallet, /logs, …) through the attacker's hostname (audit F6). The P2P
@@ -462,7 +494,7 @@ public final class NodeApi {
                 String host = request.getHeader(H_HOST);
                 if (host != null && !host.isEmpty()
                     && !allowedHosts.contains(host.toLowerCase(java.util.Locale.ROOT))) {
-                    return errorJson(403, "host not allowed").toPromise();
+                    return refused(request, errorJson(403, "host not allowed"));
                 }
             }
             // CSRF / DNS-rebinding guard on state-changing requests. A browser attaches an Origin
@@ -474,7 +506,37 @@ public final class NodeApi {
             // response), so the browser blocks the request. Peer and CLI clients send no Origin and
             // are unaffected, so P2P submit/gossip keeps working.
             if (request.getMethod() == POST && isForbiddenBrowserPost(request, allowedHosts)) {
-                return errorJson(403, "cross-origin request refused").toPromise();
+                return refused(request, errorJson(403, "cross-origin request refused"));
+            }
+            // Aggregate (all-IP) budget for the explorer reads that decode blocks under the consensus
+            // lock: the per-IP limiter above cannot stop a distributed flood from summing past it, so a
+            // process-wide bucket bounds the total lock-guarded decode work on the event-loop thread
+            // (audit 5th-pass, net Finding 2). Shed over-budget reads before they touch the store. Charged
+            // after the cheap Host and CSRF refusals, which cost nothing and must not shed honest readers
+            // (API-14).
+            if (RoutePolicy.guarded(route, RoutePolicy.Guard.READ_BUDGET) && !node.tryReadBudget(share, cost)) {
+                return refused(request, errorJson(429, "read budget exceeded"));
+            }
+            if (RoutePolicy.guarded(route, RoutePolicy.Guard.SYNC_BUDGET) && !node.trySyncBudget(share, cost)) {
+                return refused(request, errorJson(429, "sync budget exceeded"));
+            }
+            // Aggregate submit gate, consumed after the cheap Host and CSRF refusals and BEFORE the
+            // /submit handler decodes the block body (audit S6, API-14). The decode (up to
+            // maxBlockSizeBytes, ~25 000 tx allocations) and the memory-hard PoW hash it triggers both
+            // run on the event-loop thread; the per-IP limiter cannot stop a distributed flood from
+            // summing past it. An undecodable body spends this unit too, which the strike table punishes.
+            if (RoutePolicy.guarded(route, RoutePolicy.Guard.SUBMIT_BUDGET) && !node.trySubmitBudget(share)) {
+                return refused(request, errorJson(429, "submit throttled"));
+            }
+            // The client's share of the mempool-signature budget, charged here so a push past it is never
+            // queued for decode on the ingest pool /submit shares. The aggregate needs the decoded
+            // transaction, since a pooled one takes none of it, so the handler debits it (admitTransaction).
+            if (RoutePolicy.guarded(route, RoutePolicy.Guard.MEMPOOL_BUDGET) && !node.tryMempoolShareBudget(share)) {
+                return refused(request, errorJson(429, "transaction throttled"));
+            }
+            // A path no route claims reads no body: drop an announced one with the connection.
+            if (route == null) {
+                dropAnnouncedBody(request);
             }
             // Convert any handler failure (incl. body-size overflow) into a clean, generic
             // response; the detail is logged server-side only, never reflected to the client
@@ -605,6 +667,136 @@ public final class NodeApi {
     }
 
     /**
+     * Reads a request body of at most {@code cap} bytes within {@code deadline} of the read's start,
+     * then hands it to {@code handler}. The {@code budget} is reserved for {@code cap}, the most the
+     * body can buffer. The reservation ends when the handler's answer settles, not when the read does:
+     * the finished body stays referenced by the handler, and by the ingest pool's queue while it waits
+     * for a worker, so releasing it at the end of the read would let the queue hold bodies outside the
+     * budget. When the read itself fails, the reservation ends when its stream is closed: a timed-out
+     * collection is not cancelled, so until the close it keeps buffering and must still count. Past the
+     * budget the request is answered 429 before anything is read.
+     *
+     * <p>The body is taken off the connection and collected here rather than through
+     * {@code loadBody}, because only the stream's own close can end an exchange whose body is still
+     * arriving: the server's read/write timeout is an inactivity timer, so a body trickled one byte
+     * at a time kept its connection and buffer for as long as it trickled. At the deadline the
+     * request is answered 408 and its stream is closed (see {@link #dropAfterResponse}), which
+     * drops the connection. A content-coded body never reaches this method: the middleware answers it
+     * 415 before any route runs, because {@code takeBodyStream} inflates a gzip body, each buffered
+     * input buffer whole, before this cap sees any of it.
+     */
+    private static Promise<HttpResponse> withBody(HttpRequest req, int cap, java.time.Duration deadline,
+                                                  RequestBodyBudget budget,
+                                                  io.activej.async.function.AsyncFunctionEx<ByteBuf, HttpResponse> handler) {
+        // A body that is refused or fails is closed, not left unread: an unread body keeps buffering
+        // in the connection up to the server's own body ceiling, outside this budget.
+        ChannelSupplier<ByteBuf> stream = req.takeBodyStream();
+        if (!budget.tryAcquire(cap)) {
+            dropAfterResponse(stream, new MalformedHttpException("server busy"));
+            return errorJson(429, "server busy").toPromise();
+        }
+        Promise<ByteBuf> body = ChannelSupplier.collect(stream, new ByteBufs(), (bufs, buf) -> {
+            if (bufs.remainingBytes() + buf.readRemaining() > cap) {
+                bufs.recycle();
+                buf.recycle();
+                throw new MalformedHttpException("request body exceeds " + cap + " bytes");
+            }
+            bufs.add(buf);
+        }, ByteBufs::takeRemaining);
+        Promise<ByteBuf> read = Promises.timeout(deadline, body);
+        read.whenException(e -> dropAfterResponse(stream, e, () -> budget.release(cap)));
+        return read.then(buf -> {
+            Promise<HttpResponse> answer;
+            try {
+                answer = handler.apply(buf);
+            } catch (Exception e) {
+                budget.release(cap);
+                throw e;
+            }
+            return answer.whenComplete(() -> budget.release(cap));
+        }, e -> e instanceof AsyncTimeoutException
+            ? errorJson(408, "request body timeout").toPromise()
+            : Promise.ofException(e));
+    }
+
+    /**
+     * Answers a request the guards refuse before its route takes the body. The body is dropped with
+     * the connection (see {@link #dropAnnouncedBody}): left unread, a trickled body would hold its
+     * connection past every body deadline.
+     */
+    private static Promise<HttpResponse> refused(HttpRequest req, HttpResponse answer) {
+        if (encodedBody(req)) {
+            return answerThenDrop(answer).toPromise();
+        }
+        dropAnnouncedBody(req);
+        return answer.toPromise();
+    }
+
+    /** Drops the body of a request that announces one and that no route will read. */
+    private static void dropAnnouncedBody(HttpRequest req) {
+        if (announcesBody(req)) {
+            dropAfterResponse(req.takeBodyStream(), new MalformedHttpException("request not read"));
+        }
+    }
+
+    private static boolean announcesBody(HttpRequest req) {
+        String length = req.getHeader(HttpHeaders.CONTENT_LENGTH);
+        return req.getHeader(HttpHeaders.TRANSFER_ENCODING) != null || (length != null && !length.equals("0"));
+    }
+
+    /**
+     * Whether a request announces a body under a content coding other than identity. Every
+     * Content-Encoding header counts, because ActiveJ inflates the body when any of them is gzip.
+     */
+    private static boolean encodedBody(HttpRequest req) {
+        boolean[] coded = {false};
+        req.forEachHeader(HttpHeaders.CONTENT_ENCODING, value -> {
+            coded[0] = !value.toString().trim().equalsIgnoreCase("identity");
+            return !coded[0];
+        });
+        return coded[0] && announcesBody(req);
+    }
+
+    /**
+     * {@code answer}, for a request whose body must not be taken: takeBodyStream would inflate it. The
+     * body stays with ActiveJ, which discards it as it arrives, and the answer's own body fails one
+     * {@code BODY_DROP_GRACE} after it is written, which drops the connection as {@link #dropAfterResponse}
+     * does. Its Content-Length lets the client read the whole answer before that failure.
+     */
+    private static HttpResponse answerThenDrop(HttpResponse answer) {
+        var response = HttpResponse.ofCode(answer.getCode());
+        answer.forEachHeader((header, value) -> {
+            response.withHeader(header, value);
+            return true;
+        });
+        ByteBuf body = answer.takeBody();
+        return response
+            .withHeader(HttpHeaders.CONTENT_LENGTH, String.valueOf(body.readRemaining()))
+            .withBodyStream(ChannelSuppliers.concat(ChannelSuppliers.ofValue(body),
+                ChannelSuppliers.ofPromise(Promises.delay(BODY_DROP_GRACE,
+                    ChannelSuppliers.<ByteBuf>ofException(new MalformedHttpException("request not read"))))))
+            .build();
+    }
+
+    /**
+     * Closes a body stream that will not be read further, once the response answering it has had
+     * {@code BODY_DROP_GRACE} to leave: closing the stream drops the connection, and a response
+     * written to a dropped connection never reaches the client. A response that misses the grace
+     * is only lost as a reset, never a safety problem.
+     */
+    private static void dropAfterResponse(ChannelSupplier<ByteBuf> stream, Exception reason) {
+        dropAfterResponse(stream, reason, () -> { });
+    }
+
+    /** As above, then runs {@code released} once the stream is closed: the close ends the read's budget. */
+    private static void dropAfterResponse(ChannelSupplier<ByteBuf> stream, Exception reason, Runnable released) {
+        Promises.delay(BODY_DROP_GRACE, reason).whenResult(e -> {
+            stream.closeEx(e);
+            released.run();
+        });
+    }
+
+    /**
      * Runs a consensus-heavy handler on the bounded worker pool (when wired) instead of the
      * event-loop thread, mapping failures to the same generic 400 as {@code guarded}. A full
      * worker queue sheds the request with 429 rather than queueing unbounded latency.
@@ -614,21 +806,59 @@ public final class NodeApi {
         if (blocking == null) {
             return guarded(job);
         }
-        // Submit explicitly rather than via Promise.ofBlocking: ofBlocking catches
-        // RejectedExecutionException itself and completes the promise exceptionally (→ 500),
-        // so a try/catch around it would be dead code and a saturated pool could never yield
-        // the intended 429 (audit review). The completion below mirrors ofBlocking's protocol
-        // exactly: the promise is completed ON the reactor (never from the worker thread) and
-        // the external-task counter keeps the eventloop alive while the job runs.
-        // (v7.0.0 keeps ofBlocking's signature and semantics; verified via NodeApiTest 429 path.)
-        SettablePromise<HttpResponse> result = new SettablePromise<>();
+        return pooledThen(blocking, job, response -> Promise.of(response));
+    }
+
+    /**
+     * Runs {@code read} on {@code pool} and then {@code respond} on the reactor with its result, so
+     * work that takes the consensus lock stays off the event loop while the response (a streamed
+     * body, say) is still built where it is written. A saturated pool answers 429 and a failed read
+     * the generic 400. {@code null} runs both inline (tests).
+     */
+    static <T> Promise<HttpResponse> pooledThen(java.util.concurrent.Executor pool,
+                                                java.util.concurrent.Callable<T> read,
+                                                java.util.function.Function<T, Promise<HttpResponse>> respond) {
+        if (pool == null) {
+            return guardedAsync(() -> respond.apply(read.call()));
+        }
+        final Promise<java.util.Optional<T>> value;
+        try {
+            // A failed read becomes an empty result, so only an Exception is the 400; an Error is not
+            // caught here, and submit wraps it in a RuntimeException that fails the promise.
+            value = submit(pool, () -> {
+                try {
+                    return java.util.Optional.of(read.call());
+                } catch (Exception e) {
+                    log.debug("request rejected: {}", ApiResponses.sanitizeForLog(e.toString()));
+                    return java.util.Optional.<T>empty();
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            return errorJson(429, "server busy").toPromise();
+        }
+        return value.then(v -> v.isEmpty()
+            ? badRequest("bad request").toPromise()
+            : guardedAsync(() -> respond.apply(v.get())));
+    }
+
+    /**
+     * Runs {@code read} on {@code pool} and completes the returned promise on the reactor with its
+     * result, or with its failure. Submits explicitly rather than via Promise.ofBlocking: ofBlocking
+     * catches RejectedExecutionException itself and completes the promise exceptionally (→ 500), so
+     * a saturated pool could never be told apart from a failed read. A refused task throws
+     * RejectedExecutionException here, on the reactor, and the caller decides what that means: a 429
+     * before the response, an aborted body once streaming has started. The external-task counter
+     * keeps the eventloop alive while the job runs, as ofBlocking does.
+     */
+    static <T> Promise<T> submit(java.util.concurrent.Executor pool, java.util.concurrent.Callable<T> read) {
+        SettablePromise<T> result = new SettablePromise<>();
         Reactor reactor = Reactor.getCurrentReactor();
         reactor.startExternalTask();
         try {
-            blocking.execute(() -> {
+            pool.execute(() -> {
                 try {
-                    HttpResponse response = guardedResponse(job);
-                    reactor.execute(() -> result.set(response));
+                    T value = read.call();
+                    reactor.execute(() -> result.set(value));
                 } catch (Throwable t) {
                     reactor.execute(() ->
                         result.setException(t instanceof Exception e ? e : new RuntimeException(t)));
@@ -638,7 +868,7 @@ public final class NodeApi {
             });
         } catch (java.util.concurrent.RejectedExecutionException e) {
             reactor.completeExternalTask();
-            return errorJson(429, "server busy").toPromise();
+            throw e;
         }
         return result;
     }
@@ -653,16 +883,24 @@ public final class NodeApi {
      * attacker's own hostname as Host, so it is rejected even though Origin==Host makes it look
      * same-origin (the marker/CORS-preflight reasoning alone does NOT stop rebinding, since a
      * same-origin page sets custom headers freely — audit S-2). The Origin+marker check remains the
-     * cross-site layer. Requests with no {@code Origin} (peers, CLI — not browsers, so not a CSRF
-     * vector) are always allowed. Fails open only when a present {@code Origin}/{@code Host} is
-     * unparseable and no allowlist is configured.
+     * cross-site layer. Requests with no {@code Origin} header (peers, CLI — not browsers, so not a
+     * CSRF vector) are always allowed, as are requests with a readable {@code Origin} and no
+     * {@code Host}. A PRESENT {@code Origin} that is empty or does not parse is refused like any
+     * cross-origin request (fail closed), with or without a {@code Host} and with or without an
+     * allowlist.
      */
     private static boolean isForbiddenBrowserPost(HttpRequest request, java.util.Set<String> allowedHosts) {
         try {
             String origin = request.getHeader(H_ORIGIN);
-            if (origin == null || origin.isEmpty()) {
+            if (origin == null) {
                 return false; // not a browser request
             }
+            // A present Origin must be readable before anything else: an unreadable one is refused even
+            // when no Host is sent (empty parses as a relative URI, so it is refused explicitly).
+            if (origin.isEmpty()) {
+                return true;
+            }
+            java.net.URI originUri = java.net.URI.create(origin);
             String host = request.getHeader(H_HOST);
             if (host == null || host.isEmpty()) {
                 return false;
@@ -673,7 +911,6 @@ public final class NodeApi {
                 && !allowedHosts.contains(host.toLowerCase(java.util.Locale.ROOT))) {
                 return true;
             }
-            java.net.URI originUri = java.net.URI.create(origin);
             if (!originMatchesHost(originUri, host)) {
                 return true; // cross-site
             }
@@ -681,7 +918,7 @@ public final class NodeApi {
             String marker = request.getHeader(H_RZ_REQUEST);
             return marker == null || marker.isEmpty();
         } catch (RuntimeException e) {
-            return false;
+            return true; // an Origin that cannot be read is refused, never waved through
         }
     }
 
@@ -1032,16 +1269,11 @@ public final class NodeApi {
     }
 
     /**
-     * The identity a scan request acts under: the client key, plus the optional
-     * {@code X-Scan-Owner} secret that makes ownership independent of the source address
-     * (audit B-5). A header rather than a query parameter: the value is a capability, and query
-     * strings end up in access logs, proxies and browser history.
+     * The identity a scan request acts under: the client key, honouring the trusted-proxy XFF hop,
+     * plus the optional {@code X-Scan-Owner} secret that makes ownership independent of the source
+     * address (audit B-5). A header rather than a query parameter: the value is a capability, and
+     * query strings end up in access logs, proxies and browser history.
      */
-    private static ScanRegistry.Owner scanOwner(HttpRequest request) {
-        return scanOwner(request, false);
-    }
-
-    /** As {@link #scanOwner(HttpRequest)}, honouring the trusted-proxy XFF hop. */
     private static ScanRegistry.Owner scanOwner(HttpRequest request, boolean trustXff) {
         String secret;
         try {
@@ -1070,19 +1302,71 @@ public final class NodeApi {
     }
 
     /**
-     * Key for the per-client share of each aggregate bucket: the IPv6 /48 (a site allocation of
-     * 2^16 /64s, so rotating /64s buys no extra share) or the IPv4 address.
+     * Charges the aggregate mempool-signature budget for a decoded transaction, then submits it. The
+     * client's share was charged by the middleware before the decode. A replay is refused first (see
+     * {@link #replayRefused}). A transaction the pool already holds is answered {@code ALREADY_IN_QUEUE}
+     * without a fresh verification bound, so it takes no aggregate unit (API-14); every other one is
+     * charged before the pool verifies its signature.
      */
-    static String clientShareKey(HttpRequest request, boolean trustXff) {
+    private static HttpResponse admitTransaction(NodeService node, Transaction t, String client, boolean tracked) {
+        if (tracked && node.isReplayedPush(client, t.hash())) {
+            return replayRefused();
+        }
+        if (!node.isPooled(t) && !node.tryMempoolSigBudget()) {
+            return errorJson(429, "transaction throttled");
+        }
+        return statusResponse(node.submitTransaction(t, client, tracked));
+    }
+
+    /**
+     * The answer to a push its client already made past the free allowance ({@link PushStrikeTable#isReplay}),
+     * given before the engine or the pool runs and without a strike. A 400, which a gossip sender takes as
+     * a refusal of the one item, not a 429 it would count toward pacing.
+     */
+    private static HttpResponse replayRefused() {
+        return errorJson(400, "push replayed");
+    }
+
+    /**
+     * Whether this request is a direct loopback client: this host itself, with no trusted proxy in
+     * front of it. A forwarded hop is never this host, so it is never exempt. This is the ONE predicate
+     * behind both the per-client share exemption ({@link #clientShareKey}) and the replay exemption
+     * ({@link #replayTracked}), so the two cannot disagree. Co-located nodes share this address and
+     * relay one another's blocks, which is why they are exempt. Safe only while loopback means this
+     * host: assemble() refuses a loopback bind that names a non-loopback host (RHIZOME_ADVERTISE /
+     * RHIZOME_ALLOWED_HOSTS) without TRUST_XFF, token or no token, and with TRUST_XFF the key is the
+     * forwarded hop, never loopback. That refusal is a textual heuristic, not a guarantee — a proxy
+     * fronting a node that names no public host (Host allowlist off) is not detected, and all its
+     * clients would arrive here as this exempt loopback host.
+     */
+    static boolean directLoopback(HttpRequest request, boolean trustXff) {
         try {
             java.net.InetAddress addr = clientAddress(request, trustXff);
-            // A direct loopback client is this host (co-located peers, local testnets, operator
-            // tooling): exempt from the per-client share, still under the aggregate buckets. Safe
-            // because a token-less loopback bind behind a public proxy refuses to start without
-            // TRUST_XFF, and with TRUST_XFF the key is the forwarded hop, never loopback.
-            if (!trustXff && addr != null && addr.isLoopbackAddress()) {
-                return null;
-            }
+            return !trustXff && addr != null && addr.isLoopbackAddress();
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Whether a push's repeats count as replays: every client except a direct loopback one (see
+     * {@link #directLoopback}), whose co-located peers relay one another's blocks under one address.
+     */
+    static boolean replayTracked(HttpRequest request, boolean trustXff) {
+        return !directLoopback(request, trustXff);
+    }
+
+    /**
+     * Key for the per-client share of each aggregate bucket: the IPv6 /48 (a site allocation of
+     * 2^16 /64s, so rotating /64s buys no extra share) or the IPv4 address. {@code null} for a direct
+     * loopback client, which is exempt from the share (see {@link #directLoopback}).
+     */
+    static String clientShareKey(HttpRequest request, boolean trustXff) {
+        if (directLoopback(request, trustXff)) {
+            return null;
+        }
+        try {
+            java.net.InetAddress addr = clientAddress(request, trustXff);
             if (addr != null && addr.getAddress().length == 16) {
                 return clientSubnetKey(request, trustXff);
             }
@@ -1092,12 +1376,8 @@ public final class NodeApi {
         return clientKey(request, trustXff);
     }
 
-    private static String clientKey(HttpRequest request) {
-        return clientKey(request, false);
-    }
-
     /**
-     * As {@link #clientKey(HttpRequest)}, but when {@code trustXff} the RIGHT-most
+     * The client key. When {@code trustXff}, the RIGHT-most
      * {@code X-Forwarded-For} hop replaces the socket address — for nodes only reachable
      * through a trusted reverse proxy (audit: no reverse-proxy support). The header value is
      * parsed as an IP LITERAL ONLY (never via a DNS lookup, which a spoofed hostname would
@@ -1139,11 +1419,6 @@ public final class NodeApi {
      * at 4 streams each against a 256-slot hub, and a /48 trivially so. This second tier bounds
      * the site in aggregate on both families (audit F5; v4 gap closed in the SSE-cap pass).
      */
-    private static String clientSubnetKey(HttpRequest request) {
-        return clientSubnetKey(request, false);
-    }
-
-    /** As {@link #clientSubnetKey(HttpRequest)}, honouring the trusted-proxy XFF hop. */
     private static String clientSubnetKey(HttpRequest request, boolean trustXff) {
         try {
             java.net.InetAddress addr = clientAddress(request, trustXff);
@@ -1194,9 +1469,12 @@ public final class NodeApi {
      * a dotted quad with an overflowing octet ({@code 300.1.1.1}) is NOT an IPv4 literal, and
      * handing it to {@code getByName} would fall back to a BLOCKING resolver lookup of it as a
      * hostname — seconds of event-loop stall per spoofed request, a worse DoS than the
-     * rate-limit evasion this flag exists to prevent (audit 17th pass). Values containing
-     * {@code ':'} go through {@code getByName}: the JDK only accepts those as IPv6 literals and
-     * throws immediately on anything else, never consulting DNS.
+     * rate-limit evasion this flag exists to prevent (audit 17th pass). A value containing
+     * {@code ':'} reaches {@code getByName} only when its shape is an IPv6 literal (optionally
+     * bracketed, see {@link #isIpv6LiteralShape}); any other value containing {@code ':'} keeps the
+     * socket address, because {@code getByName} hands a value whose first character is not a hex
+     * digit or {@code ':'} (such as the port-suffixed {@code proxy.example.com:443}) to the platform
+     * resolver.
      */
     static java.net.InetAddress resolveXffHop(java.net.InetAddress socket, String xff) {
         if (xff == null) {
@@ -1208,8 +1486,10 @@ public final class NodeApi {
             int comma = xff.lastIndexOf(',');
             String first = (comma < 0 ? xff : xff.substring(comma + 1)).trim();
             if (first.indexOf(':') >= 0) {
-                // IPv6 literal only: invalid forms throw fast, with no resolver round-trip.
-                return java.net.InetAddress.getByName(first);
+                // IPv6 literal only. getByName hands a value whose first character is not a hex digit
+                // or ':' to the name service (a port-suffixed name such as "proxy:443"), so only the
+                // literal shape reaches it.
+                return isIpv6LiteralShape(first) ? java.net.InetAddress.getByName(first) : socket;
             }
             byte[] v4 = parseIpv4Literal(first);
             if (v4 == null) {
@@ -1219,6 +1499,21 @@ public final class NodeApi {
         } catch (RuntimeException | java.net.UnknownHostException e) {
             return socket;
         }
+    }
+
+    /** Whether an XFF hop containing ':' is shaped like an IPv6 literal, optionally bracketed. */
+    static boolean isIpv6LiteralShape(String hop) {
+        String v = hop.startsWith("[") && hop.endsWith("]") ? hop.substring(1, hop.length() - 1) : hop;
+        if (v.isEmpty() || (Character.digit(v.charAt(0), 16) < 0 && v.charAt(0) != ':')) {
+            return false;
+        }
+        for (int i = 0; i < v.length(); i++) {
+            char c = v.charAt(i);
+            if (Character.digit(c, 16) < 0 && c != ':' && c != '.') {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

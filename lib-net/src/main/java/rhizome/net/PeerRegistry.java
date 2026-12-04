@@ -1,5 +1,6 @@
 package rhizome.net;
 
+import java.net.InetAddress;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -54,10 +55,10 @@ public final class PeerRegistry {
      * flip cannot corrupt the accounting — audit F5) and, on mainnet, the routability verdict
      * served by {@link #publicSnapshot()} (audit F3).
      */
-    private record Entry(String subnetBucket, boolean publiclyRoutable, String dialledIp) {}
+    private record Entry(String subnetBucket, boolean publiclyRoutable) {}
 
     /** Placeholder entry for seed peers (never subnet-counted, never publicly advertised). */
-    private static final Entry SEED_ENTRY = new Entry("", true, null);
+    private static final Entry SEED_ENTRY = new Entry("", true);
 
     private final Map<PeerId, Entry> peers = new ConcurrentHashMap<>();
     /** Config/seed peers: exempt from SSRF + subnet caps and never evicted by capacity. */
@@ -135,7 +136,7 @@ public final class PeerRegistry {
             if (!id.isValid() || id.equals(self)) {
                 continue;
             }
-            if (banList != null && banList.isBanned(id)) {
+            if (banList != null && banList.isBanned(id, dialledIpOf(id.host()))) {
                 continue;
             }
             synchronized (lock) {
@@ -155,9 +156,6 @@ public final class PeerRegistry {
     public boolean add(String url) {
         PeerId id = PeerId.of(url);
         if (!id.isValid() || id.equals(self)) {
-            return false;
-        }
-        if (banList != null && banList.isBanned(id)) {
             return false;
         }
         String host = id.host();
@@ -181,15 +179,18 @@ public final class PeerRegistry {
             return false;
         }
         // The routability verdict is computed ONCE here, at admission; publicSnapshot serves this
-        // stored verdict and never resolves DNS on the request path (audit F3).
-        boolean routable = !blockPrivateHosts || isPubliclyRoutable(host);
+        // stored verdict and never resolves DNS on the request path (audit F3). It, the subnet bucket
+        // and the ban check all judge one resolution, so a split DNS answer cannot pass one and fail another.
+        InetAddress[] addrs = PeerHosts.resolvedOrNull(host);
+        boolean routable = !blockPrivateHosts || PeerHosts.allRoutable(addrs);
         if (blockPrivateHosts && !routable) {
             return false; // SSRF: refuse internal / metadata / private targets
         }
-        String bucket = subnetKey(host);
-        // The address this peer will be DIALLED at, fixed once here: bans and ban checks key on it
-        // and never resolve again (a DNS flip after admission must not move the ban key).
-        String dialled = dialledIpOf(host);
+        String dialled = PeerHosts.literalOf(addrs);
+        if (banList != null && banList.isBanned(id, dialled)) {
+            return false;
+        }
+        String bucket = PeerHosts.subnetKey(host, addrs);
         synchronized (lock) {
             if (peers.containsKey(id)) {
                 return false;
@@ -209,7 +210,7 @@ public final class PeerRegistry {
             if (subnetCounts.getOrDefault(bucket, 0) >= MAX_PER_SUBNET) {
                 return false; // eclipse: one subnet cannot monopolise the table
             }
-            if (peers.putIfAbsent(id, new Entry(bucket, routable, dialled)) == null) {
+            if (peers.putIfAbsent(id, new Entry(bucket, routable)) == null) {
                 subnetCounts.merge(bucket, 1, Integer::sum);
                 return true;
             }
@@ -243,13 +244,16 @@ public final class PeerRegistry {
 
     /** Records misbehaviour; if it tips the peer over the ban threshold, evicts it. Seed peers
      *  are trusted anchors and are never auto-banned or evicted (audit M4 collateral bans).
-     *  Callers must not penalize a peer that {@link #isConfirmed} rejects — see there. */
-    public boolean penalize(String url, int points) {
+     *  Callers must not penalize a peer that {@link #isConfirmed} rejects — see there.
+     *  {@code pinnedIp} is the address the offending connection was made to, as
+     *  {@link HttpPeerSource#pin} reported it (lot L23): the ban keys on that address, never on
+     *  whatever a later connect or a fresh resolution of the name says. */
+    public boolean penalize(String url, int points, String pinnedIp) {
         PeerId id = PeerId.of(url);
         if (banList == null || !id.isValid() || seeds.contains(id)) {
             return false;
         }
-        boolean banned = banList.misbehave(id, points, dialledIp(id));
+        boolean banned = banList.misbehave(id, points, pinnedIp);
         if (banned) {
             remove(url);
         }
@@ -292,26 +296,18 @@ public final class PeerRegistry {
         }
     }
 
-    public boolean isBanned(String url) {
+    /** True if the peer is banned at {@code pinnedIp}, the address a connection to it would be made to
+     *  (lot L23). Callers check before they connect, with the address the connect will pin. */
+    public boolean isBanned(String url, String pinnedIp) {
         if (banList == null) {
             return false;
         }
-        PeerId id = PeerId.of(url);
-        return banList.isBanned(id, dialledIp(id));
+        return banList.isBanned(PeerId.of(url), pinnedIp);
     }
 
-    /** Admission-time dialled IP of a registered peer, or null (unknown peer, seed, unresolved). */
-    private String dialledIp(PeerId id) {
-        Entry e = peers.get(id);
-        return e == null ? null : e.dialledIp();
-    }
-
+    /** The address a name's first resolved record is, or null when it does not resolve. */
     private static String dialledIpOf(String host) {
-        try {
-            return PeerHosts.resolveFirst(host).getHostAddress();
-        } catch (java.net.UnknownHostException unresolved) {
-            return null;
-        }
+        return PeerHosts.literalOf(PeerHosts.resolvedOrNull(host));
     }
 
     /** True if {@code url} names a configured seed peer (trusted anchor, never PEX-evicted). */
@@ -424,19 +420,10 @@ public final class PeerRegistry {
         return peers.size();
     }
 
-    public String self() {
-        return self.canonical();
-    }
-
     // ---- host classification ----
 
     /** Delegates to {@link PeerHosts#isPubliclyRoutable} (kept here as the admission-time entry point). */
     static boolean isPubliclyRoutable(String host) {
         return PeerHosts.isPubliclyRoutable(host);
-    }
-
-    /** Delegates to {@link PeerHosts#subnetKey}. */
-    static String subnetKey(String host) {
-        return PeerHosts.subnetKey(host);
     }
 }

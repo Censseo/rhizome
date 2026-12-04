@@ -15,6 +15,7 @@ import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
+import rhizome.net.HttpPeerSource;
 import rhizome.net.PeerBanList;
 import rhizome.net.PeerDiscovery;
 import rhizome.net.PeerRegistry;
@@ -79,7 +80,12 @@ class BanDiscoveryPartitionAttackTest {
             registry.remove(peerUrl);
             return false;
         }
-        return registry.penalize(peerUrl, points);
+        return registry.penalize(peerUrl, points, dialledOf(peerUrl));
+    }
+
+    /** The address a connection to {@code peerUrl} is made to: the loopback literals these tests use. */
+    private static String dialledOf(String peerUrl) {
+        return new HttpPeerSource(peerUrl, false).pin();
     }
 
     /** A loopback peer whose {@code /peers} health is toggled by the caller between rounds. */
@@ -154,7 +160,8 @@ class BanDiscoveryPartitionAttackTest {
                 "round " + round + ": the seed vanished from the peer table");
             assertFalse(syncPenalize(registry, seed, BAN_THRESHOLD),
                 "round " + round + ": a seed must never accumulate ban score");
-            assertFalse(registry.isBanned(seed), "round " + round + ": a seed must never read as banned");
+            assertFalse(registry.isBanned(seed, dialledOf(seed)),
+                "round " + round + ": a seed must never read as banned");
         }
 
         // A five-round outage on top: the seed is never re-confirmed here, and it is still never
@@ -243,13 +250,14 @@ class BanDiscoveryPartitionAttackTest {
         assertFalse(syncPenalize(registry, peer, PENALTY_INVALID));
         assertTrue(syncPenalize(registry, peer, PENALTY_INVALID),
             "the third strike must cross the threshold and ban");
-        assertTrue(registry.isBanned(peer));
+        assertTrue(registry.isBanned(peer, dialledOf(peer)));
 
         clock.addAndGet(BAN_MILLIS - 1);
-        assertTrue(registry.isBanned(peer), "one millisecond short of the window the ban must still hold");
+        assertTrue(registry.isBanned(peer, dialledOf(peer)),
+            "one millisecond short of the window the ban must still hold");
 
         clock.addAndGet(1);
-        assertFalse(registry.isBanned(peer), "exactly at the window the ban must have lifted");
+        assertFalse(registry.isBanned(peer, dialledOf(peer)), "exactly at the window the ban must have lifted");
 
         // penalize() removes the peer (and arms the removal cooldown) the moment it bans it; by
         // BAN_MILLIS later the 5-minute cooldown is long past, so re-admission here tests only the
@@ -258,6 +266,6 @@ class BanDiscoveryPartitionAttackTest {
         registry.markConfirmed(peer);
         assertFalse(syncPenalize(registry, peer, PENALTY_INVALID),
             "a single post-expiry strike must not re-ban — the score reset to zero when the ban fired");
-        assertFalse(registry.isBanned(peer));
+        assertFalse(registry.isBanned(peer, dialledOf(peer)));
     }
 }
