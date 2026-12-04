@@ -2,11 +2,10 @@
 # Dockerfile for the equivalent container build — this unit assumes the SAME binary, installed
 # on bare metal or a VM instead of run in a container).
 #
-# NOT VALIDATED AGAINST A LIVE systemd: this file was authored on a box with no active service
-# manager (`command -v systemctl` / `systemd-analyze` both failed) — see this task's report for
-# what that means for the review below. It was checked by hand, directive by directive, against
-# systemd.service(5)/systemd.exec(5)/systemd.kill(5) syntax; it was NOT run through
-# `systemd-analyze verify`, and no unit here has been enabled or started.
+# Checked with `systemd-analyze verify` (systemd 252, Debian 12). Its one warning, "Command
+# /usr/local/bin/rhizome-node is not executable", is expected until the binary is installed:
+# with ExecStart pointed at an existing executable the unit verifies clean. It has NOT been
+# enabled or started on a live host; docs/operations/runbooks.md RB-08 runs the checks on the target.
 #
 # Install:
 #   install -o root -g root -m 0644 rhizome-node.service /etc/systemd/system/rhizome-node.service

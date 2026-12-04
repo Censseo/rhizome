@@ -143,7 +143,7 @@ class StateSnapshotTest {
         var tx = TransactionImpl.builder().from(sender).to(sender).signingKey(key)
             .amount(new TransactionAmount(0)).fee(new TransactionAmount(0))
             .chainId(params.chainId()).nonce(nonce).timestamp(clock.get())
-            .kind(TransactionKind.TOKEN_MINT).data(TokenPayload.encodeMint(amount, 2, "PNDA", "Panda"))
+            .kind(TransactionKind.TOKEN_MINT).data(TokenPayload.encodeMint(amount, 2, "TKNA", "Token"))
             .gasLimit(0).gasPrice(0).build();
         tx.sign(priv);
         return tx;

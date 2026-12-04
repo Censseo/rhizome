@@ -7,9 +7,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
-import java.util.function.Supplier;
-
-import org.json.JSONObject;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -37,19 +34,6 @@ class E2EGenesisBanScoreTest {
     private static final int PENALTY_INCOMPATIBLE = 10;
     /** {@code SyncDriver}'s per-strike cost for a structurally invalid/malformed response. */
     private static final int PENALTY_INVALID = 34;
-
-    /**
-     * A well-formed {@code /total_work} body: {@code HostilePeer}'s own default (and any bare
-     * numeric string passed to {@code claimsWork}) is NOT what {@code HttpPeerSource.totalWork()}
-     * expects on the wire ({@code {"totalWork": "..."}}, mirroring the real {@code NodeApi} route)
-     * -- passing a bare string there makes the very first probe of every round fail as malformed
-     * before the sync pass ever reaches the fork check this file's scenarios are about (see
-     * {@code E2ESupplyCommitmentTest}'s identical workaround). Both scenarios below need the real
-     * classification under test, not an accidental one from an earlier, unrelated parse failure.
-     */
-    private static Supplier<String> wellFormedTotalWork(String work) {
-        return () -> new JSONObject().put("totalWork", work).toString();
-    }
 
     /** Adds one peer and waits for its admission to complete. */
     private static void admit(RhizomeNode node, String peerUrl) throws InterruptedException {
@@ -81,7 +65,7 @@ class E2EGenesisBanScoreTest {
             RhizomeNode victim = network.node("victim").start();
 
             try (HostilePeer stranger = HostilePeer.builder()
-                    .claimsWork(wellFormedTotalWork(BigInteger.TWO.pow(200).toString()))
+                    .claimsWork(() -> HostilePeer.totalWorkBody(BigInteger.TWO.pow(200).toString()))
                     .start()) {
                 admit(victim, stranger.url());
 
@@ -101,6 +85,7 @@ class E2EGenesisBanScoreTest {
                 assertFalse(victim.knownPeers().contains(stranger.url()),
                     "a banned peer must be evicted from the registry, not merely marked");
 
+                stranger.assertReached("/block");
                 int requestsAtBan = stranger.requestCount();
                 assertTrue(requestsAtBan > 0, "the peer must have actually been contacted to earn its bans");
 
@@ -134,12 +119,13 @@ class E2EGenesisBanScoreTest {
             byte[] garbage = "this is not json at all -- just garbage bytes".getBytes(StandardCharsets.UTF_8);
             try (HostilePeer liar = HostilePeer.builder()
                     .claimsHeight(500)
-                    .claimsWork(wellFormedTotalWork(BigInteger.TWO.pow(200).toString()))
+                    .claimsWork(() -> HostilePeer.totalWorkBody(BigInteger.TWO.pow(200).toString()))
                     .servesBlock(() -> garbage)
                     .start()) {
                 admit(victim, liar.url());
 
                 victim.syncRound(); // 1st strike: 34 points
+                liar.assertReached("/block");
                 assertTrue(victim.knownPeers().contains(liar.url()),
                     "one PEER_INVALID strike (34 points) must not reach the 100-point threshold "
                         + "-- banning on the first offense would evict an honest peer transiently "

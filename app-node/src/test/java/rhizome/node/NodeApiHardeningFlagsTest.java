@@ -2,8 +2,10 @@ package rhizome.node;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -129,7 +131,31 @@ class NodeApiHardeningFlagsTest {
         assertSame(socket, NodeApi.resolveXffHop(socket, "300.1.1.1"));
         assertSame(socket, NodeApi.resolveXffHop(socket, "999.999.999.999"));
         assertSame(socket, NodeApi.resolveXffHop(socket, "attacker.example.com"));
+        // A hop containing ':' is never a name either: an IPv4 with a port, or a host with a port,
+        // is not an IP literal, so it must not be trusted as the client.
+        assertSame(socket, NodeApi.resolveXffHop(socket, "1.2.3.4:8080"));
+        assertSame(socket, NodeApi.resolveXffHop(socket, "attacker.example.com:443"));
+        // A name whose first character is not a hex digit used to reach the platform name service
+        // (getByName skips the literal branch for it): only the literal shape may reach getByName.
+        assertSame(socket, NodeApi.resolveXffHop(socket, "proxy.example.com:443"));
+        assertSame(socket, NodeApi.resolveXffHop(socket, "9.9.9.9, proxy:443"));
+        assertSame(socket, NodeApi.resolveXffHop(socket, "fe80::1%eth0.example"));
+        // A zone-scoped IPv6 hop is not a client identity a proxy appends: it keeps the socket address.
+        assertSame(socket, NodeApi.resolveXffHop(socket, "fe80::1%eth0"));
         assertSame(socket, NodeApi.resolveXffHop(socket, null));
+    }
+
+    @Test
+    void onlyIpv6LiteralShapedColonHopsReachTheResolver() throws Exception {
+        var socket = java.net.InetAddress.getByAddress(new byte[] {10, 0, 0, 1});
+        // The bracketed form is the one branch that strips characters before the literal check.
+        assertEquals("0:0:0:0:0:0:0:1", NodeApi.resolveXffHop(socket, "[::1]").getHostAddress());
+        assertTrue(NodeApi.isIpv6LiteralShape("::1"));
+        assertTrue(NodeApi.isIpv6LiteralShape("[::1]"));
+        assertTrue(NodeApi.isIpv6LiteralShape("fe80::1"));
+        assertFalse(NodeApi.isIpv6LiteralShape("proxy.example.com:443"));
+        assertFalse(NodeApi.isIpv6LiteralShape("zprox:443"));
+        assertFalse(NodeApi.isIpv6LiteralShape("[proxy]:443"));
     }
 
     // ---- protectReads SPA-shell exemption ----

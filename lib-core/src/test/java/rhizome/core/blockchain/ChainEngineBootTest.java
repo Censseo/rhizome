@@ -107,7 +107,7 @@ class ChainEngineBootTest {
         assertFalse(bare.boxesEnabled());
 
         assertEquals(ExecutionStatus.TOKEN_UNAVAILABLE,
-            mine(bare, tx(TransactionKind.TOKEN_MINT, TokenPayload.encodeMint(1_000, 2, "PNDA", "Panda"))));
+            mine(bare, tx(TransactionKind.TOKEN_MINT, TokenPayload.encodeMint(1_000, 2, "TKNA", "Token"))));
         assertEquals(ExecutionStatus.CONTRACT_EXECUTION_UNAVAILABLE,
             mine(bare, tx(TransactionKind.CALL, new byte[] {1, 2, 3})));
         assertEquals(1, bare.height(), "a rejected domain must leave the chain untouched");
@@ -122,7 +122,7 @@ class ChainEngineBootTest {
         assertTrue(withTokens.tokensEnabled());
         assertEquals(ExecutionStatus.SUCCESS,
             mine(withTokens, tx(TransactionKind.TOKEN_MINT,
-                TokenPayload.encodeMint(1_000, 2, "PNDA", "Panda"))));
+                TokenPayload.encodeMint(1_000, 2, "TKNA", "Token"))));
         assertEquals(2, withTokens.height());
     }
 

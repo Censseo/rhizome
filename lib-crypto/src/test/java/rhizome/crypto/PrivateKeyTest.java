@@ -34,7 +34,7 @@ class PrivateKeyTest {
     void twoKeysFromTheSameSeedAreEqualAndHashAlike() {
         // The record this replaced inherited BouncyCastle's identity equals, so this was FALSE:
         // two keys over the same seed compared unequal while callers compared their bytes, which
-        // broke the equals/hashCode contract downstream (UserImpl kept duplicates in a HashSet).
+        // broke the equals/hashCode contract downstream (a HashSet kept duplicates).
         byte[] seed = Crypto.randomBytes(PrivateKey.SIZE);
         PrivateKey a = PrivateKey.of(seed);
         PrivateKey b = PrivateKey.of(seed.clone());

@@ -105,12 +105,12 @@ class ChainSynchronizerPipelineTest {
     @Test
     void localBackpressureMidRangeIsNotAPeerFault() {
         // Same unwrapping requirement for the other typed transport signal: LocalSaturation is
-        // OUR bound, so syncFrom maps it to NO_CHANGE, never a ban.
+        // OUR bound, so syncFrom maps it to DEFERRED, never a ban.
         ChainEngine peer = minedChain();
         var saturated = new FailingWindowPeer(peer, 2, new LocalSaturationException("local cap", null));
         ChainEngine local = newEngine();
 
-        assertEquals(Result.NO_CHANGE, new ChainSynchronizer(local).syncFrom(saturated));
+        assertEquals(Result.DEFERRED, new ChainSynchronizer(local).syncFrom(saturated));
     }
 
     @Test

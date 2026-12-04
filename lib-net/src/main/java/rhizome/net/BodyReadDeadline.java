@@ -2,6 +2,8 @@ package rhizome.net;
 
 import java.io.IOException;
 import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -87,32 +89,62 @@ public final class BodyReadDeadline {
     }
 
     /**
-     * As {@link #call}, but the bound is an IDLE deadline: the exchange fails only when no
-     * progress has been observed for {@code idleTimeout} — the exchange signals progress by
-     * stamping {@code lastActivityNanos} on every byte it reads. For legitimately huge bodies
-     * (the /sync block window) whose total duration scales with the window: a fixed
-     * whole-exchange deadline never converges on a slow link, while an idle bound still kills
-     * a stalled drip.
+     * Floor on the average rate of an idle-bounded body, in bytes per second, measured over a
+     * sliding window of {@code idleTimeout}. 8 KiB/s is far below any link worth syncing over, so
+     * a slow but alive peer still converges, while a trickle that tops up the idle bound with a
+     * byte every few seconds does not (review finding H3).
+     */
+    public static final long MIN_BYTES_PER_SECOND = 8 * 1024;
+
+    /**
+     * As {@link #call}, but the bound is an IDLE deadline plus a minimum-throughput rule: the
+     * exchange fails when no byte has arrived for {@code idleTimeout}, or when the bytes received
+     * over the last {@code idleTimeout} average under {@link #MIN_BYTES_PER_SECOND}. The exchange
+     * reports progress by adding every byte it reads to {@code bytesRead}. For legitimately huge
+     * bodies (the /sync block window) whose total duration scales with the window: a fixed
+     * whole-exchange deadline never converges on a slow link, while an idle bound alone is re-armed
+     * forever by a peer sending one byte just inside it. The rate is judged only once a full window
+     * has elapsed, which is the grace period for a slow start.
      *
-     * @throws IOException on any I/O failure or on idle-deadline expiry
+     * @throws IOException on any I/O failure, on idle-deadline expiry or below the minimum rate
      * @throws BodyReadSaturatedException if the LOCAL worker pool is saturated (not a peer fault)
      * @throws InterruptedException if the CALLING thread is interrupted while waiting
      */
     public static <T> T callIdle(Duration idleTimeout, AtomicReference<AutoCloseable> openBody,
-                          AtomicLong lastActivityNanos, Callable<T> exchange)
+                          AtomicLong bytesRead, Callable<T> exchange)
             throws IOException, InterruptedException {
         Future<T> future = submit(exchange);
-        long idleNanos = idleTimeout.toNanos();
+        long windowNanos = idleTimeout.toNanos(); // the idle bound doubles as the rate window
         long pollMillis = Math.max(10, Math.min(250, idleTimeout.toMillis() / 8));
+        long lastBytes = bytesRead.get();
+        long lastProgress = System.nanoTime();
+        // {time, bytes} samples: `edge` is the newest at or before the window's start, `later` the rest.
+        long[] edge = {lastProgress, lastBytes};
+        Deque<long[]> later = new ArrayDeque<>();
         while (true) {
             try {
                 return future.get(pollMillis, TimeUnit.MILLISECONDS);
             } catch (TimeoutException e) {
-                if (System.nanoTime() - lastActivityNanos.get() < idleNanos) {
-                    continue; // progress within the window: slow but alive, not stalled
+                long now = System.nanoTime();
+                long bytes = bytesRead.get();
+                if (bytes != lastBytes) {
+                    lastBytes = bytes;
+                    lastProgress = now;
                 }
-                abort(future, openBody);
-                throw new IOException("peer response body idle for over " + idleTimeout.toMillis() + " ms");
+                if (now - lastProgress >= windowNanos) {
+                    abort(future, openBody);
+                    throw new IOException("peer response body idle for over " + idleTimeout.toMillis() + " ms");
+                }
+                later.add(new long[] {now, bytes});
+                while (!later.isEmpty() && later.getFirst()[0] <= now - windowNanos) {
+                    edge = later.removeFirst();
+                }
+                long span = now - edge[0];
+                if (span >= windowNanos && bytes - edge[1] < MIN_BYTES_PER_SECOND * (span / 1e9)) {
+                    abort(future, openBody);
+                    throw new IOException("peer response body below the minimum rate of "
+                        + MIN_BYTES_PER_SECOND + " B/s over " + idleTimeout.toMillis() + " ms");
+                }
             } catch (InterruptedException e) {
                 future.cancel(true);
                 throw e;

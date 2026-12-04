@@ -286,31 +286,62 @@ class BoxApiTest {
 
     @Test
     void tokenEndpointsReturnMetaBalanceAndList() throws Exception {
-        mine(List.of(tokenMint(1_000_000, 8, "PNDA", "Panda Coin", 0)));
+        mine(List.of(tokenMint(1_000_000, 8, "TKNA", "Token Coin", 0)));
         String id = TokenMeta.deriveId(sender, 0).toHexString();
 
         HttpResponse meta = call(HttpRequest.get("http://x/token?id=" + id).build());
         assertEquals(200, meta.getCode());
         JSONObject m = json(meta);
-        assertEquals("PNDA", m.getString("symbol"));
-        assertEquals("Panda Coin", m.getString("name"));
+        assertEquals("TKNA", m.getString("symbol"));
+        assertEquals("Token Coin", m.getString("name"));
         assertEquals(8, m.getInt("decimals"));
-        assertEquals(1_000_000, m.getLong("totalSupply"));
+        assertEquals("1000000", m.getString("totalSupply"), "token quantities are decimal strings (L15)");
 
         HttpResponse bal = call(HttpRequest.get(
             "http://x/token_balance?id=" + id + "&address=" + sender.toHexString()).build());
-        assertEquals(1_000_000, json(bal).getLong("balance"));
+        assertEquals("1000000", json(bal).getString("balance"));
 
         HttpResponse held = call(HttpRequest.get("http://x/tokens?holder=" + sender.toHexString()).build());
         assertEquals(1, json(held).getJSONArray("tokens").length());
+        JSONObject listed = json(held).getJSONArray("tokens").getJSONObject(0);
+        assertEquals("1000000", listed.getString("balance"));
+        assertEquals("1000000", listed.getString("totalSupply"));
 
         assertEquals(404, call(HttpRequest.get(
             "http://x/token?id=" + Utils.bytesToHex(new byte[32])).build()).getCode());
     }
 
+    /**
+     * L15: a supply is attacker-chosen up to 2^63-1, so one minted through consensus at 2^62 must
+     * come back from every token route as the exact decimal string — a bare JSON number would be
+     * rounded by the dashboard's {@code JSON.parse}. A partial burn keeps the two figures distinct.
+     */
+    @Test
+    void tokenSupplyOfTwoPow62RoundTripsExactlyThroughTheApi() throws Exception {
+        long supply = 1L << 62;
+        mine(List.of(tokenMint(supply, 0, "BIG", "Big supply", 0)));
+        String id = TokenMeta.deriveId(sender, 0).toHexString();
+        String exact = "4611686018427387904";
+        assertEquals(exact, Long.toString(supply));
+
+        HttpResponse meta = call(HttpRequest.get("http://x/token?id=" + id).build());
+        assertEquals(exact, json(meta).getString("totalSupply"));
+        assertTrue(meta.getBody().getString(StandardCharsets.UTF_8)
+            .contains("\"totalSupply\":\"" + exact + "\""), "the wire text quotes the quantity");
+
+        HttpResponse bal = call(HttpRequest.get(
+            "http://x/token_balance?id=" + id + "&address=" + sender.toHexString()).build());
+        assertEquals(exact, json(bal).getString("balance"));
+
+        JSONObject listed = json(call(HttpRequest.get(
+            "http://x/tokens?holder=" + sender.toHexString()).build())).getJSONArray("tokens").getJSONObject(0);
+        assertEquals(exact, listed.getString("balance"));
+        assertEquals(exact, listed.getString("totalSupply"));
+    }
+
     @Test
     void stateEndpointsExposeRootAndProof() throws Exception {
-        mine(List.of(tokenMint(1_000_000, 8, "PNDA", "Panda Coin", 0)));
+        mine(List.of(tokenMint(1_000_000, 8, "TKNA", "Token Coin", 0)));
 
         HttpResponse st = call(HttpRequest.get("http://x/state").build());
         assertEquals(200, st.getCode());

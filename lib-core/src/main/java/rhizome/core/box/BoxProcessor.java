@@ -91,8 +91,12 @@ public interface BoxProcessor extends rhizome.core.blockchain.BlockStateProcesso
     /**
      * Outcome of one box op. {@code debitFrom} is withdrawn from the sender (into the
      * box) on top of the fee; {@code creditFrom} is deposited to the sender (out of the
-     * box); {@code rentToMiner} is the accrued storage rent deducted from the box's locked
-     * value and paid to the block miner (audit M7). {@code boxId} identifies the affected box.
+     * box) — to the collector the transaction names, for a {@code BOX_COLLECT};
+     * {@code rentToMiner} is the accrued storage rent deducted from the box's locked
+     * value and paid to the block miner (audit M7) on every op that settles rent, a
+     * {@code BOX_COLLECT} included, so it is pooled for the burn (009 FR-004) whoever the
+     * collect names: {@code creditFrom} never carries rent. {@code boxId} identifies the
+     * affected box.
      */
     record BoxResult(ExecutionStatus status, long debitFrom, long creditFrom, long rentToMiner,
                      byte[] boxId) {

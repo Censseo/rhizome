@@ -5,6 +5,16 @@
 # par l'appelant — jamais codées en dur ici, pour que ce script vérifie N'IMPORTE LEQUEL des
 # réseaux épinglés du dépôt (mainnet/testnet/devnet/staging), pas seulement staging.
 #
+# CONTRÔLE DE CONFIGURATION, PAS UNE PREUVE D'INTÉGRITÉ : les valeurs attendues sont auto-déclarées
+# (fournies par l'appelant) et la réponse vient du nœud contrôlé, qui peut renvoyer n'importe quelle
+# valeur. Le script établit seulement que le nœud annonce les valeurs que l'opérateur a notées ; la
+# garantie réelle exige de les comparer à une source indépendante (hash de bloc publié par une
+# autre voie que le nœud lui-même).
+#
+# Le jeton (RHIZOME_VERIFY_TOKEN / --token) n'est envoyé qu'à une URL en https, ou à une adresse
+# loopback (127.x.x.x, localhost, ::1) ; ailleurs le script refuse AVANT tout appel réseau (code 1).
+# La sortie du nœud est réduite à une liste blanche de caractères (A-Za-z0-9._+-) avant affichage.
+#
 # Dépendances volontairement minimales (bash + curl, PAS de jq ni de python3) : ce script vit
 # à côté de rhizome-node.service / nginx-rhizome.conf.example dans deploy/, destiné à tourner
 # sur une machine de déploiement qui n'a pas forcément la boîte à outils Python de
@@ -33,7 +43,11 @@
 #
 # Au moins UNE des trois valeurs attendues doit être fournie, sinon il n'y a rien à vérifier
 # (erreur d'usage, pas un succès silencieux). Code de sortie : 0 si toutes les valeurs fournies
-# correspondent, 1 erreur d'usage, 2 le nœud n'a pas répondu, 3 au moins un désaccord constaté.
+# correspondent, 1 erreur d'usage ou jeton refusé (aucune requête émise), 2 le nœud n'a pas
+# répondu, 3 au moins un désaccord constaté.
+#
+# Tests hors ligne (refus du jeton, filtrage de la sortie) : python3 -I -m unittest discover
+# -s scripts/local-testnet/deploy -p 'test_*.py' (test_verify_genesis.py, nœud factice en loopback).
 #
 # Exemple (réseau staging, valeurs à substituer par celles réellement publiées) :
 #   verify-genesis.sh https://node.example.org \
@@ -57,14 +71,17 @@ usage: verify-genesis.sh <node_url> [options]
   --chain-id <N>          expected chainId from /info      (env RHIZOME_VERIFY_CHAIN_ID)
   --network <name>        expected network from /info       (env RHIZOME_VERIFY_NETWORK)
   --genesis-hash <hex>    expected block-1 hash from /block  (env RHIZOME_VERIFY_GENESIS_HASH)
-  --token <token>         bearer token, if the node gates reads (env RHIZOME_VERIFY_TOKEN)
+  --token <token>         bearer token, if the node gates reads (env RHIZOME_VERIFY_TOKEN); sent
+                          only over https or to a loopback address, refused otherwise
   -k, --insecure          pass -k to curl (skip TLS verification) — off by default, see the
                           header comment in this script for why that matters here
   -h, --help              this message
 
 At least one of --chain-id / --network / --genesis-hash (or its env var) must be given.
-Exit status: 0 all provided checks matched, 1 usage error, 2 the node did not respond,
-3 at least one mismatch.
+This is a configuration check, not an integrity proof: the expected values are self-declared
+and the answer comes from the node being checked.
+Exit status: 0 all provided checks matched, 1 usage error or token refused (no request sent),
+2 the node did not respond, 3 at least one mismatch.
 EOF
 }
 
@@ -77,6 +94,16 @@ while [[ $# -gt 0 ]]; do
       if [[ $# -lt 2 ]]; then
         echo "$1 attend une valeur" >&2; usage >&2; exit 1
       fi
+      # Une valeur attendue passée VIDE (ex. --chain-id "$VAR_NON_DEFINIE") désactiverait ce
+      # contrôle en silence et le run finirait « N OK, 0 FAIL » : erreur, pas un succès creux.
+      # Omettre l'option reste le moyen de ne pas vérifier ce champ.
+      case "$1" in
+        --chain-id|--network|--genesis-hash)
+          if [[ -z "$2" ]]; then
+            echo "$1 attend une valeur non vide (omettre l'option pour ne pas vérifier ce champ)" >&2
+            exit 1
+          fi ;;
+      esac
       case "$1" in
         --chain-id) EXPECT_CHAIN_ID=$2 ;;
         --network) EXPECT_NETWORK=$2 ;;
@@ -107,9 +134,43 @@ if [[ -z "$EXPECT_CHAIN_ID" && -z "$EXPECT_NETWORK" && -z "$EXPECT_HASH" ]]; the
   exit 1
 fi
 
+# Schéma de l'URL en minuscules, vide si aucun « :// » (curl lit alors http).
+url_scheme() {
+  local s=${1%%://*}
+  [[ "$s" == "$1" ]] && s=""
+  printf '%s' "${s,,}"
+}
+
+# Hôte seul : sans schéma, sans identifiant « user@ » (qui pourrait imiter une adresse loopback),
+# sans port, sans chemin ; crochets IPv6 retirés.
+url_host() {
+  local rest=${1#*://}
+  rest=${rest%%[/?#]*}
+  rest=${rest##*@}
+  if [[ "$rest" == \[* ]]; then
+    rest=${rest#\[}
+    rest=${rest%%\]*}
+  else
+    rest=${rest%%:*}
+  fi
+  printf '%s' "$rest"
+}
+
+is_loopback() {
+  [[ "$1" == localhost || "$1" == "::1" || "$1" =~ ^127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]
+}
+
+# Le jeton ne part que vers https, ou vers loopback où aucun intermédiaire ne peut le lire.
+if [[ -n "$TOKEN" ]]; then
+  if [[ "$(url_scheme "$NODE_URL")" != https ]] && ! is_loopback "$(url_host "$NODE_URL")"; then
+    echo "refus : le jeton n'est envoyé qu'en https ou vers une adresse loopback" \
+      "(127.x.x.x, localhost, ::1) ; $NODE_URL n'en fait pas partie" >&2
+    exit 1
+  fi
+fi
+
 CURL_OPTS=(-sS --max-time 10)
 (( INSECURE )) && CURL_OPTS+=(-k)
-[[ -n "$TOKEN" ]] && CURL_OPTS+=(-H "Authorization: Bearer $TOKEN")
 # Options TLS additionnelles (ex. --cacert pour une AC interne), mot-scindées volontairement —
 # même convention que CURL_TLS_OPTS dans suite-common.sh, mais en variable simple ici plutôt
 # qu'un tableau bash : ce script n'est pas sourcé par un harnais qui la déclarerait pour nous.
@@ -119,7 +180,13 @@ if [[ -n "${RHIZOME_VERIFY_CURL_OPTS:-}" ]]; then
 fi
 
 fetch() {
-  curl "${CURL_OPTS[@]}" "$NODE_URL$1" 2>/dev/null
+  if [[ -n "$TOKEN" ]]; then
+    # En-tête lu sur stdin (-H @-) : le jeton ne figure dans l'argv d'aucun processus, donc ni
+    # dans ps ni dans /proc/<pid>/cmdline pendant les 10 s du délai de curl.
+    curl "${CURL_OPTS[@]}" -H @- "$NODE_URL$1" 2>/dev/null <<<"Authorization: Bearer $TOKEN"
+  else
+    curl "${CURL_OPTS[@]}" "$NODE_URL$1" 2>/dev/null
+  fi
 }
 
 # Extrait la valeur d'un champ JSON scalaire de premier niveau par expression régulière, sans
@@ -130,10 +197,15 @@ fetch() {
 # texte est garantie être celle de l'en-tête, jamais celle d'une transaction.
 json_field() {
   local json=$1 key=$2
+  # Sortie du nœud non fiable : tout octet hors liste blanche (ce que peuvent contenir un chainId,
+  # un nom de réseau ou un hash) devient « ? » avant affichage. Une liste noire de [:cntrl:] laissait
+  # passer les contrôles C1 (octets UTF-8 C2 80..9F, dont U+009B = CSI) ; ici ni ESC ni C1 ne
+  # survivent, et la valeur forgée reste visible et ne peut jamais redevenir égale à l'attendue.
   printf '%s' "$json" \
-    | grep -oE "\"$key\"[[:space:]]*:[[:space:]]*(\"[^\"]*\"|-?[0-9]+)" \
+    | LC_ALL=C grep -aoE "\"$key\"[[:space:]]*:[[:space:]]*(\"[^\"]*\"|-?[0-9]+)" \
     | head -n1 \
-    | sed -E "s/\"$key\"[[:space:]]*:[[:space:]]*//; s/^\"//; s/\"\$//"
+    | sed -E "s/\"$key\"[[:space:]]*:[[:space:]]*//; s/^\"//; s/\"\$//" \
+    | LC_ALL=C tr -c 'A-Za-z0-9._+\n-' '?'
 }
 
 PASS=0

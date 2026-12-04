@@ -24,7 +24,7 @@ import static rhizome.core.mempool.ExecutionStatus.*;
 /**
  * Validates and applies a block's transactions to the ledger.
  *
- * <p>Clean-chain rules (Pandanite parity where sound, fixed where it was not):
+ * <p>Execution rules:
  * <ol>
  *   <li>Exactly one coinbase transaction; its amount must equal the expected
  *       mining reward for the block height ({@code NetworkParameters.miningReward},
@@ -35,9 +35,8 @@ import static rhizome.core.mempool.ExecutionStatus.*;
  *       identified by the signature-free content hash, immune to Ed25519
  *       malleability).</li>
  *   <li>Balance checks and mutations go through the {@link Ledger}, whose
- *       checked arithmetic rejects underflow — the C++ ledger's unchecked
- *       {@code uint64} subtraction is what inflated balances in the
- *       invalid.json incident.</li>
+ *       checked arithmetic rejects underflow — unchecked {@code uint64}
+ *       subtraction is what inflates balances in a naive ledger.</li>
  *   <li>Application is transactional: on any failure every applied operation is
  *       rolled back in reverse order and the failing status returned.</li>
  * </ol>
@@ -316,8 +315,8 @@ public final class Executor {
                 if (!tokenProcessor.available() || !params.tokenActiveAt(height)) {
                     return BlockOutcome.of(TOKEN_UNAVAILABLE);
                 }
-                // Token ops run no VM, cost no gas, and move no PDN — the token amount lives
-                // in the payload, so the gas fields and the PDN amount field must be zero.
+                // Token ops run no VM, cost no gas, and move no RHZ — the token amount lives
+                // in the payload, so the gas fields and the RHZ amount field must be zero.
                 if (tx.gasLimit() != 0 || tx.gasPrice() != 0 || tx.amount().amount() != 0) {
                     return BlockOutcome.of(TOKEN_PAYLOAD_INVALID);
                 }
@@ -528,7 +527,9 @@ public final class Executor {
             // this catch the contract/box/token sessions stay open with staged mutations and the
             // ledger keeps its partially applied ops — silent state corruption instead of the
             // intended fail-stop. Clean up exactly like a soft abort, then rethrow so the caller
-            // still fails the block loudly.
+            // still fails the block loudly. abort() can only drop what is still open: a domain whose
+            // commit() already succeeded stands at this height with its journal, so the caller owns
+            // that unwind (ChainEngine.unwindFailedExecution).
             try {
                 abort(domains, ledger, applied, BALANCE_OVERFLOW);
             } catch (RuntimeException | Error cleanupFailure) {
@@ -641,8 +642,8 @@ public final class Executor {
     /**
      * Runs one box transaction. The box processor validates and stages the box-state
      * change (no ledger access); this method then moves value: the fee to the miner,
-     * the locked value out of the sender (CREATE/UPDATE) or the released value back to
-     * the sender (SPEND/COLLECT).
+     * the locked value out of the sender (CREATE/UPDATE), the released value back to
+     * the sender (SPEND) or to the named collector (COLLECT), and any accrued rent to the miner.
      *
      * <p>Like a contract revert (and {@link #applyToken}), a box-op <em>precondition</em> failure
      * — wrong owner, missing/expired box, dust floor, malformed payload — is a soft revert that
@@ -700,13 +701,15 @@ public final class Executor {
         }
         // Accrued storage rent charged out of the box's locked value (audit M7): it leaves the
         // box state in the processor and is paid to the block miner — never back to the owner,
-        // so re-arming the rent clock always has a real cost.
+        // so touching a box always pays what has accrued.
         if (result.rentToMiner() > 0) {
             deposit(ledger, applied, miner, new TransactionAmount(result.rentToMiner()));
             credited = Math.addExact(credited, result.rentToMiner()); // pool site: the storage rent
         }
         // Released value goes to the box owner on a SPEND (the signer, tx.from), or to the
-        // collector named in a permissionless BOX_COLLECT (tx.to, whose from is empty).
+        // collector named in a permissionless BOX_COLLECT (tx.to, whose from is empty) — for a
+        // collect that is only what an abandoned box holds beyond its rent, the rent itself being
+        // rentToMiner above (BURN-08).
         // Deliberately NOT pooled: released value is not fresh credit to the miner (it belongs
         // to the box), and crediting it would make destruction reach into other people's coin.
         if (result.creditFrom() > 0) {

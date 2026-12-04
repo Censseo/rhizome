@@ -5,10 +5,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What this is
 
 Rhizome is a Java proof-of-work blockchain with WebAssembly smart contracts (pure-Java
-[Chicory](https://github.com/dylibso/chicory) runtime), descended from Pandanite but restarted as
-a clean chain with corrected consensus rules and Pufferfish2 PoW. `WHITEPAPER.md` is the design
+[Chicory](https://github.com/dylibso/chicory) runtime), with corrected consensus rules and
+Pufferfish2 PoW. `WHITEPAPER.md` is the design
 document — consult it before changing anything consensus-related; it explains *why* each rule
-exists (usually a specific Pandanite bug being fixed).
+exists (usually a known failure mode of earlier designs that the rule closes).
 
 ## Commands
 
@@ -20,8 +20,16 @@ Requires JDK 25 (Gradle toolchain enforces it).
 ./gradlew :lib-core:test        # one module's tests
 ./gradlew :lib-core:test --tests "rhizome.ChainEngineTest"                    # one class
 ./gradlew :lib-core:test --tests "rhizome.ChainEngineTest.someTestMethod"     # one method
-./gradlew adversarial           # protocol gate + the dedicated attack suites (incl. E2E, ~1 min)
+./gradlew adversarial           # protocol gate + the dedicated attack suites (incl. E2E, ~3 min)
+./gradlew :app-node:releaseSmoke  # black-box user journey over the PACKAGED node + wallet (~1.5 min)
+./gradlew releaseCheck          # release gate: build + periodicAdversarial + releaseSmoke
+./gradlew releaseBundle         # dist archives + SHA256SUMS into build/release
 ```
+
+Releases: the version lives in `gradle.properties`; a `v<version>` tag drives
+`.github/workflows/release.yml` (procedure: `docs/operations/runbooks.md` RB-07).
+`rhizome.release.ReleaseSmokeTest` is excluded from `test` — it needs `installDist`; pass
+`-PreleaseNodeBinary=<path>` to run it against the GraalVM binary instead of the JVM launcher.
 
 `docs/adversarial/spec.md` is the adversarial test protocol: a catalogue of exploit scenarios, each
 naming the test that runs it. It is machine-checked in both directions by `AdversarialProtocolTest` —
@@ -52,7 +60,7 @@ JDK suffices: use a GraalVM as the current SDK (e.g. `sdk use java 25.0.2-graal`
 `app-node/src/main/resources/META-INF/native-image/`.
 
 Benchmarks: JVM properties starting with `bench` are forwarded to the test JVM
-(e.g. `./gradlew :lib-core:test -Dbench=true --tests "rhizome.ValidationBenchmark"`).
+(e.g. `./gradlew :lib-core:test -Dbench=on --tests "rhizome.ValidationBenchmark"`).
 
 ## Architecture
 
@@ -91,7 +99,7 @@ The decoupling is interface-driven, defined in `lib-core` and implemented outwar
 - `addBlock` validation is ordered cheapest-first, PoW last, uncle PoW after the block's own PoW —
   this ordering is DoS armor, not style (WHITEPAPER §3.5).
 - All public `ChainEngine` methods serialize on a single lock; keep it that way (torn reads and
-  lock-order deadlocks were Pandanite bugs).
+  lock-order deadlocks are classic failure modes of naive chain implementations).
 - Difficulty is always recomputed from timestamp history, never cached across `popBlock`.
 - The Merkle tree preserves transaction insertion order — never sort transactions.
 - Contract/box/token state must move atomically with its block and reverse exactly on reorg
@@ -112,7 +120,8 @@ template, the corresponding checked-in `.wasm` must be rebuilt to match.
 
 ## Dependency pins (deliberate — see comments in build.gradle)
 
-- ActiveJ `v7.0.0` (Java 25-baseline fork; do not "downgrade to stable" 5.x or upstream 6.x).
+- ActiveJ `v7.0.0` (Java 25-baseline fork), pinned by commit `7d4e94884e8c5f946673a197d11e1e1a98cf87fc`
+  rather than the mutable tag (the build refuses a tag). Do not "downgrade to stable" 5.x or upstream 6.x.
 - BouncyCastle 1.85.2 (CVE-2024-30172), logback ≥ 1.5.13 (CVE-2024-12798/12801).
 - ASM: no force — neither ActiveJ graph resolves an `org.ow2.asm` artifact (verified
   empirically); re-add with ≥ 9.8 if a resolution ever proves otherwise.

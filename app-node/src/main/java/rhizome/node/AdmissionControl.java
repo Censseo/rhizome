@@ -43,9 +43,11 @@ final class AdmissionControl {
      * ~100 µs signature verify inline (MemPool.addTransaction), INVALID signatures are never
      * cached (only valid ones are remembered), so re-playing the same corrupt-signature tx re-pays
      * the crypto every time — and the per-IP limiter has no aggregate bound (audit M1). This
-     * single global bucket caps total admissions/s well below loop capacity; an over-budget tx is
-     * shed at the HTTP boundary (429) before the body is decoded. Sized generously for honest
-     * gossip (a few tx/s network-wide) while making a distributed signature-flood uneconomic.
+     * single global bucket caps total admissions/s well below loop capacity. Sized generously for
+     * honest gossip (a few tx/s network-wide) while making a distributed signature-flood uneconomic.
+     * An over-budget tx is shed (429) after its body decodes, before any signature verification; a
+     * transaction the pool already holds takes none of this bucket (API-14). Its per-client share is
+     * charged before the decode, so every push spends it.
      */
     static final int MEMPOOL_SIG_MAX_PER_SEC = 100;
 
@@ -150,9 +152,18 @@ final class AdmissionControl {
         return (shareKey == null || submitShare.allow(shareKey)) && submitPow.allow("submit");
     }
 
-    /** Reserves one mempool admission (one inline Ed25519 verification). */
-    boolean tryMempoolSig(String shareKey) {
-        return (shareKey == null || mempoolShare.allow(shareKey)) && mempoolSig.allow("tx");
+    /**
+     * Reserves one mempool admission (one inline Ed25519 verification) from the aggregate bucket only.
+     * Its per-client share is {@link #tryMempoolShare}, debited earlier, before the transaction is
+     * queued for decode, so one client cannot fill the ingest queue (API-14).
+     */
+    boolean tryMempoolSig() {
+        return mempoolSig.allow("tx");
+    }
+
+    /** Reserves one client's share of a mempool admission. A null {@code shareKey} skips it. */
+    boolean tryMempoolShare(String shareKey) {
+        return shareKey == null || mempoolShare.allow(shareKey);
     }
 
     /** Reserves {@code cost} units of the lock-guarded block-decode budget. */

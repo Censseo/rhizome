@@ -7,7 +7,7 @@
  *
  *     qjs run.js
  *     # or, from this directory with an explicit app path:
- *     qjs run.js ../../main/resources/dashboard/app.js
+ *     qjs run.js ../../../main/resources/dashboard/app.js
  *
  * and Node (any LTS):
  *
@@ -33,13 +33,27 @@ function readHarnessFile(name) {
   return require('fs').readFileSync(require('path').join(__dirname, name), 'utf8');
 }
 
+function readSource(path) {
+  if (typeof std !== 'undefined' && std.loadFile) return std.loadFile(path);
+  return require('fs').readFileSync(path, 'utf8');
+}
+
+/** The dashboard is four classic scripts that share one global lexical scope (index.html loads
+ *  crypto.js, tx.js, md.js, then app.js). An indirect eval gets a scope of its own, so the four
+ *  sources are concatenated, in that order, into the single eval that stands for the page. The
+ *  epilogue exports two top-level functions the wallet and explorer routes build, which the shim
+ *  cannot reach through the UI (no crypto.subtle, so no unlocked wallet). */
+function pageSource() {
+  const dir = APP_PATH.replace(/[^\/]*$/, '');
+  return ['crypto.js', 'tx.js', 'md.js'].map(f => readSource(dir + f)).join('\n')
+    + '\n' + readSource(APP_PATH)
+    + '\n;globalThis.__dashboard = { tokensCard, renderTxDetail, signingTerms, registerValue, RzTx };';
+}
+
 (async function main() {
   const SHIM = readHarnessFile('dom-shim.js');
   const STUBS_SRC = readHarnessFile('stubs.js');
-  const APP = (function () {
-    if (typeof std !== 'undefined' && std.loadFile) return std.loadFile(APP_PATH);
-    return require('fs').readFileSync(APP_PATH, 'utf8');
-  })();
+  const APP = pageSource();
   // Prime the stub table so the route literals below can reference RZ_STUBS; each render
   // re-evaluates shim + stubs fresh, republishing the same globalThis.RZ_STUBS.
   (0, eval)(SHIM);
@@ -97,7 +111,7 @@ function readHarnessFile(name) {
     }
     await __harness.drain();
     try {
-      assert(name);
+      await assert(name);
     } catch (e) {
       ok(false, name, 'assertions threw: ' + (e && (e.stack || e.message)));
     }
@@ -109,6 +123,15 @@ function readHarnessFile(name) {
     [GET('/dashboard/templates/manifest.json'), 200, RZ_STUBS.manifest],
     [GET('/blocks?'), 200, RZ_STUBS.blocks],
   ];
+
+  /* ---- Address checksum vectors (L39): tx.js on its own agrees with the vector set that the Java
+   *  test (BrowserWalletVectorTest) and the faucet tests (test_faucet.py) also check. ---- */
+  const TX_DIR = APP_PATH.replace(/[^\/]*$/, '');
+  (0, eval)(['crypto.js', 'tx.js'].map(f => readSource(TX_DIR + f)).join('\n')
+    + '\n;globalThis.__rzTx = RzTx;');
+  for (const v of JSON.parse(readHarnessFile('address-checksum-vectors.json')).vectors) {
+    ok(globalThis.__rzTx.isValidAddressChecksum(v.address) === v.valid, 'checksum-vectors', v.note);
+  }
 
   /* ---- Render 1: curve governing — figures populated, chart drawn, marker at the supply ---- */
 
@@ -206,8 +229,97 @@ function readHarnessFile(name) {
     ok(find(byTag('svg')) === null, r, 'no half-drawn chart');
   });
 
+  /* ---- Render 5: quantities above 2^53 (L15) — token holdings and a gas price keep every digit ---- */
+
+  await render('quantities-above-2^53', base.concat([
+    [GET('/tokens?holder='), 200, JSON.parse(RZ_STUBS.tokensHeldText)],
+    [GET('/transaction?txid='), 200, JSON.parse(RZ_STUBS.txGasPriceText)],
+  ]), async r => {
+    // The premise: a bare JSON number that large is rounded by the engine's own JSON.parse, which
+    // is exactly what the node no longer sends.
+    ok(String(JSON.parse('{"b":4611686018427387903}').b) !== '4611686018427387903', r,
+      'premise: a bare number above 2^53 does not survive JSON.parse');
+
+    const view = document.getElementById('view');
+    view.append(__dashboard.tokensCard('AB'.repeat(25)));
+    __dashboard.renderTxDetail('CD'.repeat(32));
+    await __harness.drain();
+
+    const cells = __harness.allElements()
+      .filter(e => e.tagName === 'TD' && e.className === 'num').map(e => e.textContent);
+    ok(cells.includes('4611686018427387903'), r, 'the token balance reads 2^62 - 1 exactly: ' + cells);
+    ok(cells.includes('4611686018427387904'), r, 'the token supply reads 2^62 exactly: ' + cells);
+    const gasPrice = find(e => e.tagName === 'DT' && e.textContent === 'Gas price');
+    ok(gasPrice !== null, r, 'the transaction detail lists a gas price');
+    const dds = __harness.allElements().filter(e => e.tagName === 'DD').map(e => e.textContent);
+    ok(dds.includes('4611686018427387905'), r, 'the gas price reads 2^62 + 1 exactly: ' + dds);
+    ok(find(byTag('div', 'result-box')) === null, r, 'nothing failed while rendering');
+  });
+
+  /* ---- Render 6: fee, gas and nonce of a signature; the I64 register (L33) ---- */
+
+  await render('fee-gas-nonce-i64', base, r => {
+    const D = __dashboard;
+    const K = D.RzTx.KIND;
+    const acct = { nextNonce: 7 };
+    const terms = (kind, fields, floor) => {
+      try { return D.signingTerms(kind, fields, acct, floor); } catch (e) { return e; }
+    };
+    const refused = t => t instanceof Error;
+
+    // Fee: a non-contract kind pays the fee field, which defaults to the node's minFee (staging: 10).
+    const plain = terms(K.TRANSFER, {}, 10n);
+    ok(!refused(plain) && plain.fee === 10n, r, 'a transfer with no fee signs the node minFee: ' + plain.fee);
+    ok(!refused(terms(K.TRANSFER, { fee: 12n }, 10n)), r, 'a transfer paying above minFee is accepted');
+    ok(refused(terms(K.TRANSFER, { fee: 3n }, 10n)), r,
+      'a transfer paying under minFee is refused before submission (a refused push is a fault)');
+    ok(!refused(terms(K.TRANSFER, {}, 0n)) && terms(K.TRANSFER, {}, 0n).fee === 0n, r,
+      'with no fee floor (minFee 0) a transfer keeps the zero default');
+    const box = terms(K.BOX_UPDATE, {}, 10n);
+    ok(!refused(box) && box.fee === 10n && box.gasLimit === 0n && box.gasPrice === 0n, r,
+      'a box op pays minFee through the fee field and carries no gas');
+    ok(!refused(terms(K.TOKEN_MINT, {}, 10n)) && terms(K.TOKEN_MINT, {}, 10n).fee === 10n, r,
+      'a token op pays minFee through the fee field');
+
+    // Gas: a contract call pays gasLimit x gasPrice, its fee field is reserved at 0.
+    const deploy = terms(K.DEPLOY, { gasLimit: 5000000n }, 10n);
+    ok(!refused(deploy) && deploy.gasPrice === 1n && deploy.fee === 0n, r,
+      'a deploy with no gas price defaults to the least price reaching minFee (1), fee 0: '
+      + (refused(deploy) ? deploy.message : deploy.gasPrice));
+    const small = terms(K.CALL, { gasLimit: 3n }, 10n);
+    ok(!refused(small) && small.gasPrice === 4n, r,
+      'a 3-gas call needs gasPrice 4 to reach minFee 10 (ceiling division): '
+      + (refused(small) ? small.message : small.gasPrice));
+    ok(refused(terms(K.CALL, { gasLimit: 5000000n, gasPrice: 0n }, 10n)), r,
+      'a call at gasPrice 0 under a fee floor is refused: the staging failure, every attempt a push fault');
+    ok(!refused(terms(K.CALL, { gasLimit: 5000000n }, 0n)) && terms(K.CALL, { gasLimit: 5000000n }, 0n).gasPrice === 0n, r,
+      'with no fee floor a call keeps gasPrice 0');
+    ok(!refused(terms(K.DEPLOY, { fee: 5n, gasLimit: 5000000n }, 10n))
+      && terms(K.DEPLOY, { fee: 5n, gasLimit: 5000000n }, 10n).fee === 0n, r,
+      'a contract tx never carries a fee: the fee field is reserved there');
+
+    // Nonce: an explicit nonce wins over the confirmed read taken later (the deploy already mined).
+    ok(terms(K.TRANSFER, {}, 0n).nonce === 7n, r, 'the nonce defaults to the confirmed nextNonce');
+    ok(terms(K.CALL, { nonce: 6n, gasLimit: 5000000n }, 0n).nonce === 6n, r,
+      'an explicit nonce is signed as given, not shifted by a confirmed read that moved on');
+
+    // I64 registers: the node serves the 8 signed big-endian bytes; the value shown is signed.
+    ok(D.registerValue({ type: 'I64', hex: 'fffffffffffffffe' }) === '-2', r,
+      'an I64 register of 0xff..fe reads -2, not 18446744073709551614: '
+      + D.registerValue({ type: 'I64', hex: 'fffffffffffffffe' }));
+    ok(D.registerValue({ type: 'I64', hex: 'ffffffffffffffff' }) === '-1', r, 'an I64 of 0xff..ff reads -1');
+    ok(D.registerValue({ type: 'I64', hex: '0000000000000007' }) === '7', r, 'a positive I64 reads 7');
+    // Vector from the Java encoder (BoxPayloadI64VectorTest): BOX_UPDATE of I64(-2) on box 0x00 * 32.
+    const vector = '00'.repeat(32) + '01' + '01' + '0008' + 'fffffffffffffffe';
+    ok(D.RzTx.bytesToHex(D.RzTx.encodeBoxUpdate('00'.repeat(32), [{ type: 'I64', value: '-2' }])) === vector, r,
+      'the dashboard encodes I64(-2) as the Java encoder does (BoxPayloadI64VectorTest)');
+    const shown = D.registerValue({ type: 'I64', hex: 'fffffffffffffffe' });
+    ok(D.RzTx.bytesToHex(D.RzTx.encodeBoxCreate([{ type: 'I64', value: shown }])) === '01' + '01' + '0008' + 'fffffffffffffffe', r,
+      'an I64 read back for editing re-encodes to the same bytes (no unsigned value rejected)');
+  });
+
   console.log((failures === 0 ? 'PASS' : 'FAIL') + ': ' + (checks - failures) + '/' + checks
-    + ' checks across 5 renders (4 quickstart states, render 4 in both its shapes)');
+    + ' checks across 7 renders (4 quickstart states, render 4 in both its shapes, quantities above 2^53, fee/gas/nonce and I64)');
   if (typeof std !== 'undefined' && std.exit) std.exit(failures === 0 ? 0 : 1);
   if (typeof process !== 'undefined') process.exitCode = failures === 0 ? 0 : 1;
 })();

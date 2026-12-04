@@ -1,5 +1,12 @@
 package rhizome.node;
 
+import java.math.BigInteger;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -45,7 +52,9 @@ final class SyncDriver {
     /** Wall-clock budget for one sync round: past this, remaining peers are left for the next round so
      *  one slow (but not-yet-timed-out) peer, or a long tail of them, cannot starve later peers or delay
      *  the schedule (audit net #2). A single in-progress sync is never cut — the check is between peers,
-     *  so a legitimate long catch-up from a good peer still completes. */
+     *  so a legitimate long catch-up from a good peer still completes. The ranking pass of the rounds
+     *  that precede the node's first opening (see {@link #rankSeedsByProvenWork}) gets the same budget
+     *  again, spent before this one starts. */
     private static final long SYNC_ROUND_BUDGET_MS = 60_000L;
 
     /**
@@ -66,6 +75,7 @@ final class SyncDriver {
     private final PeerExchange exchange;
     private final PeerTokenPolicy peerTokenPolicy;
     private final long syncPeriodMs;
+    private final long roundBudgetMs;
 
     /** Rotates the per-round starting peer (single sync thread, so no synchronization needed). */
     private long syncRoundCursor;
@@ -83,8 +93,20 @@ final class SyncDriver {
     SyncDriver(ChainEngine engine, PeerRegistry registry, NodeService service,
                boolean blockPrivatePeers, PeerExchange exchange, PeerTokenPolicy peerTokenPolicy,
                long syncPeriodMs) {
+        this(engine, registry, service, blockPrivatePeers, exchange, peerTokenPolicy, syncPeriodMs,
+            SYNC_ROUND_BUDGET_MS, new HeaderSynchronizer(engine));
+    }
+
+    /**
+     * As above with the round budget and the synchronizer given, for tests that must exhaust the
+     * budget without waiting a minute or outgrow the header window without mining 20 000 blocks.
+     */
+    SyncDriver(ChainEngine engine, PeerRegistry registry, NodeService service,
+               boolean blockPrivatePeers, PeerExchange exchange, PeerTokenPolicy peerTokenPolicy,
+               long syncPeriodMs, long roundBudgetMs, HeaderSynchronizer synchronizer) {
+        this.roundBudgetMs = roundBudgetMs;
         this.engine = engine;
-        this.synchronizer = new HeaderSynchronizer(engine);
+        this.synchronizer = synchronizer;
         this.registry = registry;
         this.service = service;
         this.blockPrivatePeers = blockPrivatePeers;
@@ -95,7 +117,16 @@ final class SyncDriver {
 
     /** One sync round across all known peers; peer failures are isolated. */
     void syncRound() {
-        java.util.List<String> peers = registry.snapshot();
+        // A degraded engine refuses every block with NODE_DEGRADED whoever serves it, and only an
+        // operator restart lifts the barrier: a round would fetch from every peer to be refused by
+        // the node itself, and the verdicts would land on the peers — answered, so confirmed and
+        // credited a success, or struck (REORG-10). Nothing is asked and nothing is recorded; the
+        // operator signal is the degraded field of /stats, not a round counter.
+        if (engine.isDegraded()) {
+            log.debug("Sync round skipped: node is degraded ({})", engine.degradedState());
+            return;
+        }
+        List<String> peers = registry.snapshot();
         int n = peers.size();
         if (n == 0) {
             // NOT a quiet round to skip: an empty registry is the DEEPEST eclipse there is, and it
@@ -106,6 +137,7 @@ final class SyncDriver {
             // froze /stats on the previous round's counters and emitted no WARN in exactly the
             // state the metric exists to surface (review follow-up to the S5 fix).
             publishRoundOutcome(engine.height(), 0, 0, 0, false);
+            service.noteSyncRoundFinished(false, true, false);
             return;
         }
         // The round's progress baseline: on a healthy gossip-fed network, sync rounds
@@ -123,8 +155,8 @@ final class SyncDriver {
         // discovered peers must never eat the budget before an anchor is tried. The discovered
         // peers rotate behind them, and the cursor RESUMES where a budget-cut round stopped (a
         // flat +1 let the same slow peers be first again and starve the tail forever).
-        java.util.List<String> ordered = new java.util.ArrayList<>(n);
-        java.util.List<String> others = new java.util.ArrayList<>(n);
+        List<String> ordered = new ArrayList<>(n);
+        List<String> others = new ArrayList<>(n);
         for (String p : peers) {
             (registry.isSeed(p) ? ordered : others).add(p);
         }
@@ -134,26 +166,56 @@ final class SyncDriver {
         for (int i = 0; i < m; i++) {
             ordered.add(others.get((start + i) % m));
         }
-        long deadline = System.currentTimeMillis() + SYNC_ROUND_BUDGET_MS;
+        boolean holding = seedCount > 0 && !service.initialSyncComplete();
+        if (holding && seedCount > 1) {
+            rankSeedsByProvenWork(ordered.subList(0, seedCount));
+        }
+        // Until the node has synced once, only the operator's seeds are sources: a peer that merely
+        // announced itself (/add_peer, PEX) and answers promptly while the seeds are silent would
+        // otherwise decide the node's first chain (review finding H2).
+        int limit = holding ? seedCount : n;
+        // Taken AFTER the ranking, which has a budget of its own: charged to this one, a slow
+        // ranking left every seed untried and the round reading as "nobody answered".
+        long deadline = System.currentTimeMillis() + roundBudgetMs;
+        boolean reachedSeed = false;
+        boolean everySeedTried = true;
+        // A seed whose sync filled the round's header window has proven more chain than one round
+        // adopts: the round is progress, not the exit from the hold.
+        boolean catchingUp = false;
         syncRoundCursor++; // a completed round rotates by one; a cut round overrides below
-        for (int i = 0; i < n; i++) {
+        for (int i = 0; i < limit; i++) {
             if (System.currentTimeMillis() >= deadline) {
-                log.debug("Sync round budget reached; deferring {} of {} peers to the next round", n - i, n);
+                log.debug("Sync round budget reached; deferring {} of {} peers to the next round", limit - i, limit);
                 syncRoundCursor = syncRoundCursor - 1 + Math.max(0, i - seedCount);
+                everySeedTried = i >= seedCount;
                 break;
             }
             String peerUrl = ordered.get(i);
-            // Seeds are trusted anchors: they can never be penalized directly (PeerRegistry.penalize
-            // exempts them), so a seed seen as banned can only be a COLLATERAL ban of its address —
-            // which must not blind the node to its operator-configured anchor (testnet campaign S5).
-            if (!registry.isSeed(peerUrl) && registry.isBanned(peerUrl)) {
-                peersSkippedBanned++;
-                continue;
-            }
-            peersTried++;
+            HttpPeerSource source = source(peerUrl);
+            String dialled = null;
             try {
-                ChainSynchronizer.Result result = synchronizer.syncFrom(
-                    new HttpPeerSource(peerUrl, blockPrivatePeers, exchange, peerTokenPolicy));
+                // The exchange pins its address first: the ban check and every penalty of this exchange
+                // judge the pinned address, never a later resolution of the name (lot L23). An https name
+                // re-resolves on the dial, so it pins nothing and its penalties book on the name (NET-19).
+                dialled = source.pin();
+                // Seeds are trusted anchors: they can never be penalized directly (PeerRegistry.penalize
+                // exempts them), so a seed seen as banned can only be a COLLATERAL ban of its address —
+                // which must not blind the node to its operator-configured anchor (testnet campaign S5).
+                if (!registry.isSeed(peerUrl) && registry.isBanned(peerUrl, dialled)) {
+                    peersSkippedBanned++;
+                    continue;
+                }
+                peersTried++;
+                long heightBefore = engine.height();
+                ChainSynchronizer.Result result = synchronizer.syncFrom(source);
+                if (result == ChainSynchronizer.Result.DEFERRED) {
+                    // Our own exchange cap stopped it before the peer was reached: no information
+                    // about the peer, so neither a confirmation, a success nor a reached seed, and a
+                    // seed left untried makes the round a cut one for the first-sync hold.
+                    log.debug("Sync from {} deferred: local exchange saturated", peerUrl);
+                    everySeedTried &= !registry.isSeed(peerUrl);
+                    continue;
+                }
                 // Any Result at all means the peer answered well-formed protocol data, so it is
                 // a real Rhizome node and from here on it can earn ban score — including for the
                 // PEER_INVALID case just below (a node that speaks the protocol and lies IS
@@ -161,13 +223,30 @@ final class SyncDriver {
                 // see penalize (audit B-3).
                 registry.markConfirmed(peerUrl);
                 registry.recordSuccess(peerUrl);
+                // Only a configured seed that did not serve a wrong network, an invalid chain or
+                // bodies it has pruned is a reference to have synced against: it alone lets the node
+                // leave its first-sync hold, so a peer that merely announced itself cannot buy an
+                // early opening.
+                reachedSeed |= registry.isSeed(peerUrl)
+                    && result != ChainSynchronizer.Result.PEER_INVALID
+                    && result != ChainSynchronizer.Result.INCOMPATIBLE
+                    && result != ChainSynchronizer.Result.PEER_PRUNED;
                 switch (result) {
                     case EXTENDED, REORGED -> {
                         progressed = true;
                         service.onChainSynced();
                         log.info("Synced from {}: {} -> height {}", peerUrl, result, engine.height());
+                        // A round adopts at most one header window: a seed taller than that leaves the
+                        // node on an honest block with the rest of the chain still to come, exactly
+                        // where maxReorgDepth + 1 pushed blocks would lock it out of it (review H2). Only a
+                        // filled window says so: that many blocks the node verified, where a claimed height
+                        // costs the seed nothing. A reorg's window starts at its fork, at most maxReorgDepth
+                        // below where this sync started.
+                        long fullWindow = synchronizer.maxHeaderWindow()
+                            - (result == ChainSynchronizer.Result.REORGED ? engine.params().maxReorgDepth() : 0);
+                        catchingUp |= holding && engine.height() - heightBefore >= fullWindow;
                     }
-                    case PEER_INVALID -> penalize(peerUrl, PENALTY_INVALID, "served an invalid chain");
+                    case PEER_INVALID -> penalize(peerUrl, dialled, PENALTY_INVALID, "served an invalid chain");
                     case REORG_TOO_DEEP ->
                         // Deliberately NO ban score: a branch past the reorg horizon is not
                         // misbehaviour (the peer cannot help how deep its fork is), and scoring
@@ -175,10 +254,10 @@ final class SyncDriver {
                         // permanent split the replay measured (see the constant comment).
                         log.debug("Peer {} is past the reorg horizon (finality); nothing to adopt",
                             peerUrl);
-                    case INCOMPATIBLE -> penalize(peerUrl, PENALTY_INCOMPATIBLE, "wrong network / genesis");
+                    case INCOMPATIBLE -> penalize(peerUrl, dialled, PENALTY_INCOMPATIBLE, "wrong network / genesis");
                     case PEER_PRUNED ->
                         log.debug("Peer {} pruned the bodies we need; trying another source", peerUrl);
-                    case NO_CHANGE -> { /* healthy, nothing to do */ }
+                    case NO_CHANGE, DEFERRED -> { /* healthy, nothing to do (DEFERRED is handled above) */ }
                 }
             } catch (rhizome.core.blockchain.PeerUnavailableException e) {
                 // Transport failures are not misbehaviour (no ban score), but they DO feed the same
@@ -193,7 +272,7 @@ final class SyncDriver {
                 // Malformed protocol data (junk scalars, absurd snapshot chunk counts) is a
                 // protocol violation like serving an invalid chain — penalize accordingly.
                 // Caught as the PORT type: any transport adapter speaks this vocabulary.
-                penalize(peerUrl, PENALTY_INVALID, "served malformed protocol data");
+                penalize(peerUrl, dialled, PENALTY_INVALID, "served malformed protocol data");
             } catch (Throwable e) {
                 // Every Error is fatal-by-doctrine here: a HostFault is a LOCAL store/infra
                 // failure surfaced from contract execution (see HostFault), and a JVM Error
@@ -209,6 +288,40 @@ final class SyncDriver {
             }
         }
         publishRoundOutcome(heightAtRoundStart, n, peersTried, peersSkippedBanned, progressed);
+        service.noteSyncRoundFinished(reachedSeed, everySeedTried, catchingUp);
+    }
+
+    private HttpPeerSource source(String peerUrl) {
+        return new HttpPeerSource(peerUrl, blockPrivatePeers, exchange, peerTokenPolicy);
+    }
+
+    /**
+     * Orders the seeds of the node's first round by the work their VALIDATED header windows carry,
+     * heaviest first (the sort is stable, so equals keep their order). The first source followed
+     * decides whether a fresh node can still reach the honest chain: one that claims astronomical
+     * work but proves a short, cheap chain, followed first, leaves every honest chain forking past
+     * the finality window from the node's own tip (review finding H2) — so the claim, which costs
+     * the liar nothing, is never what ranks. Costs the header window of each seed
+     * ({@link HeaderSynchronizer#provenBaseWork}), on the rounds that precede the first opening only,
+     * under a time budget of its own split evenly over the seeds still to rank: a slow seed can
+     * shorten the window it proves but never starve the ones behind it. Discovered peers stay behind
+     * the seeds, unranked.
+     */
+    private void rankSeedsByProvenWork(List<String> seeds) {
+        Map<String, BigInteger> proven = new HashMap<>();
+        long deadline = System.currentTimeMillis() + roundBudgetMs;
+        for (int i = 0; i < seeds.size(); i++) {
+            String seed = seeds.get(i);
+            long now = System.currentTimeMillis();
+            // Past the ranking's own budget a seed ranks as proving nothing: still synced, last.
+            if (now >= deadline) {
+                proven.put(seed, BigInteger.ZERO);
+                continue;
+            }
+            long seedDeadline = now + (deadline - now) / (seeds.size() - i);
+            proven.put(seed, synchronizer.provenBaseWork(source(seed), () -> System.currentTimeMillis() < seedDeadline));
+        }
+        seeds.sort(Comparator.comparing(proven::get).reversed());
     }
 
     /**
@@ -263,14 +376,14 @@ final class SyncDriver {
      * (audit B-3). An unconfirmed host is treated as what it is, a wrong address: dropped from
      * the registry, which also arms the 5-minute host re-admission cooldown.
      */
-    private void penalize(String peerUrl, int points, String reason) {
+    private void penalize(String peerUrl, String dialled, int points, String reason) {
         if (!registry.isConfirmed(peerUrl)) {
             registry.remove(peerUrl);
             log.debug("Dropped unconfirmed peer {} ({}) — not a protocol-speaking node, not banned",
                 peerUrl, reason);
             return;
         }
-        if (registry.penalize(peerUrl, points)) {
+        if (registry.penalize(peerUrl, points, dialled)) {
             log.warn("Banned peer {} ({})", peerUrl, reason);
         } else {
             log.debug("Penalized peer {} +{} ({})", peerUrl, points, reason);

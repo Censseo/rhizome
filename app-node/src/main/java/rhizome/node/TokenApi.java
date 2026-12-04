@@ -20,6 +20,11 @@ import static rhizome.node.ApiResponses.notFound;
  * PublicAddress#toHexString()}'s convention) — the node's usual mixed hex case within one object.
  * {@code symbol}/{@code name} are arbitrary chain-supplied strings, routed through {@link
  * JsonSink}'s normal escaping like any other string field.
+ *
+ * <p>{@code totalSupply} and {@code balance} are decimal <em>strings</em> ({@link
+ * JsonSink#fieldLongAsString}): a mint amount is chosen by the minter anywhere up to 2^63-1, far
+ * past the 2^53 a JS {@code Number} holds exactly, so a bare JSON number would be silently rounded
+ * by the dashboard's {@code JSON.parse}. {@code decimals} and {@code createdHeight} stay numbers.
  */
 final class TokenApi {
 
@@ -69,7 +74,7 @@ final class TokenApi {
         sink.beginObject();
         sink.hexLower(K_TOKEN, id);
         sink.hexLower(K_ADDRESS, address);
-        sink.field(K_BALANCE, node.tokenBalance(
+        sink.fieldLongAsString(K_BALANCE, node.tokenBalance(
             rhizome.core.token.TokenBalanceKey.of(rhizome.core.token.TokenId.of(id),
                 PublicAddress.of(address))));
         sink.endObject();
@@ -109,7 +114,7 @@ final class TokenApi {
                 sink.beginObject();
                 writeTokenBody(sink, meta);
                 if (holder != null) {
-                    sink.field(K_BALANCE, node.tokenBalance(
+                    sink.fieldLongAsString(K_BALANCE, node.tokenBalance(
                         rhizome.core.token.TokenBalanceKey.of(id, PublicAddress.of(key))));
                 }
                 sink.endObject();
@@ -137,7 +142,7 @@ final class TokenApi {
         sink.field(K_SYMBOL, meta.symbol());
         sink.field(K_NAME, meta.name());
         sink.field(K_DECIMALS, meta.decimals());
-        sink.field(K_TOTAL_SUPPLY, meta.totalSupply());
+        sink.fieldLongAsString(K_TOTAL_SUPPLY, meta.totalSupply());
         sink.field(K_CREATED_HEIGHT, meta.createdHeight());
     }
 }

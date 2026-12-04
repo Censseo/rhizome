@@ -1,10 +1,12 @@
 package rhizome.node;
 
+import java.io.IOException;
 import java.util.List;
 import java.util.Optional;
 
 import rhizome.core.blockchain.NetworkParameters;
 import rhizome.core.ledger.PublicAddress;
+import rhizome.core.ledger.SnapshotLoader;
 
 /**
  * Runtime configuration for a {@link RhizomeNode}.
@@ -36,7 +38,8 @@ import rhizome.core.ledger.PublicAddress;
  * @param apiToken       optional bearer token (env RHIZOME_API_TOKEN): when present, the
  *                       state-changing/operator routes require
  *                       {@code Authorization: Bearer <token>} (audit F4). Empty = open API
- *                       (loopback binds only — see {@code bindAddress}).
+ *                       (loopback binds only — see {@code bindAddress}). At least
+ *                       {@link #MIN_TOKEN_LENGTH} characters when set from the environment.
  */
 @lombok.Builder(toBuilder = true)
 public record NodeConfig(
@@ -65,9 +68,12 @@ public record NodeConfig(
 
     /** RHIZOME_PRUNE: block bodies to retain, 0 = archive. Floor-checked against the params. */
     int keepBlocks,
-    /** RHIZOME_ALLOW_OPEN_API: permits a non-loopback bind with no api token (relay posture). */
+    /** RHIZOME_ALLOW_OPEN_API: permits running with no api token where the operator routes are
+     *  reachable beyond this host — a non-loopback bind, or a loopback bind named under a public
+     *  host behind a reverse proxy (relay posture). Never waives {@link #trustXff}. */
     boolean allowOpenApi,
-    /** RHIZOME_PEER_TOKEN: bearer this node presents to its configured peers. */
+    /** RHIZOME_PEER_TOKEN: bearer this node presents to its configured peers. At least
+     *  {@link #MIN_TOKEN_LENGTH} characters when set from the environment. */
     Optional<String> peerToken,
     /** RHIZOME_SYNC=snap: bootstrap from a peer snapshot instead of replaying every block. */
     boolean snapSync,
@@ -76,8 +82,10 @@ public record NodeConfig(
     boolean snapAllowHttp,
     /** RHIZOME_PROTECT_READS: gate every route behind the api token, not just the POSTs. */
     boolean protectReads,
-    /** RHIZOME_TRUST_XFF: key rate limits on the first X-Forwarded-For hop. DANGEROUS unless the
-     *  socket is reachable only from the trusted proxy. */
+    /** RHIZOME_TRUST_XFF: key rate limits on the right-most X-Forwarded-For hop (the one the
+     *  proxy appended; everything to its left is client-supplied). DANGEROUS unless the socket is
+     *  reachable only from the trusted proxy. REQUIRED, whatever the api token, by a loopback
+     *  bind that advertises or allow-lists a non-loopback host (a proxy is presumed). */
     boolean trustXff,
     /** RHIZOME_VOTE: this miner's vote on the votable params, in [-2, 2]. */
     int vote,
@@ -123,22 +131,22 @@ public record NodeConfig(
         present(env, "RHIZOME_MINER", v -> b.miner(Optional.of(PublicAddress.of(v))));
         present(env, "RHIZOME_BLOCK_INTERVAL_MS",
             v -> b.blockIntervalMs(parseBlockIntervalMs(v)));
-        present(env, "RHIZOME_PEERS", v -> b.peers(java.util.Arrays.stream(v.split(","))
-            .map(String::trim).filter(p -> !p.isEmpty()).toList()));
+        present(env, "RHIZOME_PEERS", v -> b.peers(parsePeers(v)));
         present(env, "RHIZOME_ADVERTISE", v -> b.advertisedUrl(Optional.of(parseAdvertisedUrl(v))));
         present(env, "RHIZOME_BIND_ADDRESS", v -> b.bindAddress(v.trim()));
-        present(env, "RHIZOME_API_TOKEN", v -> b.apiToken(Optional.of(v.trim())));
-        present(env, "RHIZOME_PEER_TOKEN", v -> b.peerToken(Optional.of(v.trim())));
+        present(env, "RHIZOME_API_TOKEN", v -> b.apiToken(Optional.of(parseToken("RHIZOME_API_TOKEN", v))));
+        present(env, "RHIZOME_PEER_TOKEN", v -> b.peerToken(Optional.of(parseToken("RHIZOME_PEER_TOKEN", v))));
 
         b.keepBlocks(parseKeepBlocks(env.apply("RHIZOME_PRUNE"), params));
-        b.allowOpenApi(isTrue(env.apply("RHIZOME_ALLOW_OPEN_API")));
+        b.allowOpenApi(parseBoolean("RHIZOME_ALLOW_OPEN_API", env.apply("RHIZOME_ALLOW_OPEN_API")));
         // OR-ed, not overridden: the record field is the programmatic switch (tests use it) and the
         // variable is the operator switch. Documented as a deliberate double source.
-        b.allowPrivatePeers(config.allowPrivatePeers() || isTrue(env.apply("RHIZOME_ALLOW_PRIVATE_PEERS")));
-        b.snapSync("snap".equalsIgnoreCase(trimmed(env.apply("RHIZOME_SYNC"))));
-        b.snapAllowHttp(isTrue(env.apply("RHIZOME_SNAP_ALLOW_HTTP")));
-        b.protectReads(isTrue(env.apply("RHIZOME_PROTECT_READS")));
-        b.trustXff(isTrue(env.apply("RHIZOME_TRUST_XFF")));
+        boolean privatePeersFromEnv = parseBoolean("RHIZOME_ALLOW_PRIVATE_PEERS", env.apply("RHIZOME_ALLOW_PRIVATE_PEERS"));
+        b.allowPrivatePeers(config.allowPrivatePeers() || privatePeersFromEnv);
+        b.snapSync(parseSync(env.apply("RHIZOME_SYNC")) == SyncMode.SNAP);
+        b.snapAllowHttp(parseBoolean("RHIZOME_SNAP_ALLOW_HTTP", env.apply("RHIZOME_SNAP_ALLOW_HTTP")));
+        b.protectReads(parseBoolean("RHIZOME_PROTECT_READS", env.apply("RHIZOME_PROTECT_READS")));
+        b.trustXff(parseBoolean("RHIZOME_TRUST_XFF", env.apply("RHIZOME_TRUST_XFF")));
         b.vote(parseVote(env.apply("RHIZOME_VOTE")));
         b.snapshotEveryBlocks(parseSnapshotEvery(env.apply("RHIZOME_SNAPSHOT_EVERY")));
 
@@ -150,7 +158,36 @@ public record NodeConfig(
                 .map(h -> h.trim().toLowerCase(java.util.Locale.ROOT))
                 .filter(h -> !h.isEmpty()).toList());
         }
-        return b.build();
+        NodeConfig built = b.build();
+        refuseProvisionalShippedGenesis(built.params(), built.snapshotPath());
+        return built;
+    }
+
+    /**
+     * Refuses a network whose shipped genesis allocation is still provisional, unless the operator
+     * supplies an allocation of their own. The marker is read from the artifact itself (its
+     * {@code source} field), not from a flag here: finalising the allocation changes the file and
+     * lifts the refusal with no code edit. An operator's {@code RHIZOME_SNAPSHOT} is that operator's
+     * responsibility and is not refused here.
+     */
+    static void refuseProvisionalShippedGenesis(NetworkParameters params, Optional<String> snapshotPath) {
+        if (snapshotPath.isPresent() || params.genesisSnapshotResource().isEmpty()) {
+            return;
+        }
+        String resource = params.genesisSnapshotResource().get();
+        final String source;
+        try {
+            source = SnapshotLoader.fromResource(resource).source();
+        } catch (IOException e) {
+            throw new IllegalStateException("the genesis allocation shipped with this network cannot be read: "
+                + resource, e);
+        }
+        if (source.contains("provisional")) {
+            throw new IllegalArgumentException("refusing to start: the genesis allocation shipped for this "
+                + "RHIZOME_NETWORK (" + resource + ", source '" + source + "') is provisional and is not a "
+                + "launch artifact. Set RHIZOME_SNAPSHOT to a verified genesis allocation, or use "
+                + "RHIZOME_NETWORK=staging to rehearse a launch.");
+        }
     }
 
     /** The production accessor. */
@@ -289,18 +326,21 @@ public record NodeConfig(
     }
 
     /**
-     * Resolves {@code RHIZOME_NETWORK} (absent/blank → mainnet). An unrecognised value is a hard
-     * failure, not a fall-through to mainnet: {@code RHIZOME_NETWORK=testnett} used to start the
-     * node on MAINNET without a word — wrong chain, wasted mining, mainnet peers dialled — while
-     * every other config variable already fails fast on a typo (audit B-4). Fail-unsafe defaults
-     * are the one kind of default this node does not get to have.
+     * Resolves {@code RHIZOME_NETWORK}. There is no default: an absent or blank value is a startup
+     * error, because a node that silently joins the real chain is the failure to prevent. An
+     * unrecognised value is a hard failure too ({@code RHIZOME_NETWORK=testnett} used to start the
+     * node on MAINNET without a word, audit B-4).
      *
      * <p>Delegates the actual name-to-profile resolution to {@link NetworkParameters#byName},
      * the single source of truth for that mapping, so this parser only owns the env-var-specific
-     * concerns: the absent/blank default and the {@code RHIZOME_NETWORK}-flavoured error message.
+     * concerns: the required value and the {@code RHIZOME_NETWORK}-flavoured error message.
      */
     static NetworkParameters parseNetwork(String raw) {
-        String name = raw == null || raw.isBlank() ? "mainnet" : raw.trim();
+        String name = trimmed(raw);
+        if (name == null || name.isEmpty()) {
+            throw new IllegalArgumentException(
+                "RHIZOME_NETWORK is required: set it to one of mainnet, testnet, devnet, staging");
+        }
         try {
             return NetworkParameters.byName(name);
         } catch (IllegalArgumentException e) {
@@ -309,12 +349,86 @@ public record NodeConfig(
         }
     }
 
+    /** How a node joins the chain, from {@code RHIZOME_SYNC}. */
+    enum SyncMode {
+        /** Replay every block from genesis: {@code RHIZOME_SYNC} unset, blank or {@code full}. */
+        FULL,
+        /** {@code RHIZOME_SYNC=snap}: adopt a peer's verified state snapshot on an empty data dir. */
+        SNAP
+    }
+
+    /**
+     * Parses {@code RHIZOME_SYNC}: exactly {@code snap} or {@code full} (case-insensitive, trimmed),
+     * unset or blank meaning {@link SyncMode#FULL}. Anything else is refused naming the variable:
+     * {@code RHIZOME_SYNC=snp} used to fall through to a full sync in silence.
+     */
+    static SyncMode parseSync(String raw) {
+        String value = trimmed(raw);
+        if (value == null || value.isEmpty() || "full".equalsIgnoreCase(value)) {
+            return SyncMode.FULL;
+        }
+        if ("snap".equalsIgnoreCase(value)) {
+            return SyncMode.SNAP;
+        }
+        throw new IllegalArgumentException("RHIZOME_SYNC must be snap or full, was: " + raw);
+    }
+
     private static String trimmed(String raw) {
         return raw == null ? null : raw.trim();
     }
 
-    private static boolean isTrue(String raw) {
-        return "true".equalsIgnoreCase(trimmed(raw));
+    /**
+     * A boolean switch: exactly {@code true} or {@code false}, case-insensitive, surrounding
+     * whitespace ignored; unset or blank is the default, {@code false}. Anything else is refused
+     * naming the variable. These switches used to read {@code true} only for the literal and
+     * {@code false} for everything else, so {@code RHIZOME_TRUST_XFF=yes} or
+     * {@code RHIZOME_PROTECT_READS=1} started the node in the opposite posture to the one the
+     * operator asked for, without a word (H5 recreated by a typo).
+     */
+    static boolean parseBoolean(String variable, String raw) {
+        String value = trimmed(raw);
+        if (value == null || value.isEmpty() || "false".equalsIgnoreCase(value)) {
+            return false;
+        }
+        if ("true".equalsIgnoreCase(value)) {
+            return true;
+        }
+        throw new IllegalArgumentException(variable + " must be true or false, was: " + raw);
+    }
+
+    /** Shortest accepted {@code RHIZOME_API_TOKEN} / {@code RHIZOME_PEER_TOKEN}, in characters. */
+    static final int MIN_TOKEN_LENGTH = 16;
+
+    /**
+     * A shared bearer secret, trimmed, at least {@link #MIN_TOKEN_LENGTH} characters. A short or
+     * guessable token is a closed gate in name only on an internet-facing node. The message names
+     * the variable and the minimum, and never echoes the value: it is a secret.
+     */
+    static String parseToken(String variable, String raw) {
+        String token = raw.trim();
+        if (token.length() < MIN_TOKEN_LENGTH) {
+            throw new IllegalArgumentException(variable + " must be at least " + MIN_TOKEN_LENGTH
+                + " characters (generate one with `openssl rand -hex 32`)");
+        }
+        return token;
+    }
+
+    /**
+     * {@code RHIZOME_PEERS}: comma-separated seed base URLs, trimmed, blanks skipped. An entry that
+     * is not an http(s) URL with a host is refused naming it: {@link rhizome.net.PeerRegistry#addSeeds}
+     * drops such an entry without a word, so {@code host:3000} (no scheme) used to leave an isolated
+     * node running — possibly mining its own chain — with a peer list that looked configured.
+     */
+    static List<String> parsePeers(String raw) {
+        List<String> peers = java.util.Arrays.stream(raw.split(","))
+            .map(String::trim).filter(p -> !p.isEmpty()).toList();
+        for (String peer : peers) {
+            if (!rhizome.net.PeerId.of(peer).isValid()) {
+                throw new IllegalArgumentException("RHIZOME_PEERS entry must be an http(s) URL with a host "
+                    + "(e.g. https://seed.example:3000), was: " + peer);
+            }
+        }
+        return peers;
     }
 
     private static String orDefault(java.util.function.UnaryOperator<String> env, String key, String fallback) {

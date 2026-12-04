@@ -20,11 +20,11 @@ are signed locally in JS — the node never sees a private key.**
 | File | Lines | Role |
 |---|---|---|
 | [index.html](../../app-node/src/main/resources/dashboard/index.html) | 42 | shell — nav, `#view` mount point, tip indicator, toast zone |
-| [app.css](../../app-node/src/main/resources/dashboard/app.css) | 215 | the whole design system (dark operator aesthetic) |
-| [app.js](../../app-node/src/main/resources/dashboard/app.js) | 1752 | router + all seven pages + node API calls |
+| [app.css](../../app-node/src/main/resources/dashboard/app.css) | 236 | the whole design system (dark operator aesthetic) |
+| [app.js](../../app-node/src/main/resources/dashboard/app.js) | 2210 | router + all seven pages + node API calls |
 | [crypto.js](../../app-node/src/main/resources/dashboard/crypto.js) | 343 | `RzCrypto` — in-browser Ed25519, hashing, address derivation |
-| [tx.js](../../app-node/src/main/resources/dashboard/tx.js) | 230 | `RzTx` — transaction construction and signing |
-| [md.js](../../app-node/src/main/resources/dashboard/md.js) | 233 | `RzMd` — markdown → DOM for the Docs page |
+| [tx.js](../../app-node/src/main/resources/dashboard/tx.js) | 299 | `RzTx` — transaction construction and signing |
+| [md.js](../../app-node/src/main/resources/dashboard/md.js) | 227 | `RzMd` — markdown → DOM for the Docs page |
 | [templates/](../../app-node/src/main/resources/dashboard/templates/) | — | bundled contract `.wasm` + `.rs` + `manifest.json` |
 
 Loaded as four classic `<script>` tags (`crypto.js` → `tx.js` → `md.js` → `app.js`), each defining
@@ -50,7 +50,7 @@ Nav entries are `data-page` attributes on the shell; `app.js` swaps `#view`.
 | **Wallet** | browser-local keys, send, native-token holdings (mint/transfer/burn) |
 | **Contrats** | bundled templates with Rust sources, one-click deploy, typed call builder, read-only queries |
 | **Agents IA** | agent wallets — init/exec, grant/revoke capped session keys, inspect sessions, watch grant/spend events live |
-| **Boxes** | browse, create, update, spend and rent-collect data boxes with typed registers |
+| **Boxes** | browse, create, update and spend data boxes with typed registers; rent is collected by the block producer, not from the page |
 | **Docs** | the node's own documentation — see U-8 |
 
 The Dashboard page's **reward** figure comes from `GET /stats`, which dispatches the way consensus
@@ -112,9 +112,20 @@ chart is inline SVG markup, not script).
 
 ### U-2 — Browser-custodied keys *(implemented)*
 
-Keys are generated and stored **in the browser** (localStorage) and transactions signed locally in
-JS (Ed25519 via `RzCrypto`). The node never receives a private key. `RzTx` builds the signed
-preimage — including `chainId` and the account nonce — client-side.
+Keys are generated and stored **in the browser** — in IndexedDB, sealed under a passphrase when one
+is set, with the unlocked seed held in memory only — and transactions signed locally in JS (Ed25519
+via `RzCrypto`). The node never receives a private key. `RzTx` builds the signed preimage — including
+`chainId`, the account nonce, the fee and the gas fields — client-side.
+
+**Fee, gas and nonce of a signature** (lot L33). Before a transaction is signed the dashboard reads the
+node's `minFee` from `GET /info` (never hardcoded). A transfer, box or token operation pays the fee
+field, which defaults to `minFee`. A `DEPLOY` or `CALL` pays through gas: its fee is 0, and
+`gasLimit × gasPrice` must reach `minFee`, the gas price defaulting to the least price that does (the
+confirmation shows the fee, the gas limit, the gas price and the reserved maximum). A transaction under
+the floor is refused before it is sent, because a refused push counts as a fault against the client. The
+nonce is read once by the caller and passed explicitly when the caller also predicts a contract, box or
+token id from it; an explicit nonce is never shifted by a later confirmed read. `BOX_COLLECT` is never
+submitted from the dashboard: the block producer mints it.
 
 ### U-3 — Contract template gallery *(implemented)*
 
@@ -180,17 +191,24 @@ loads them at startup and `GET /docs/*` serves them with the dashboard's securit
 - Private keys never leave the browser and are never sent to any endpoint.
 - Anything votable or configurable (`minValuePerByte`, `minFee`, reward, chain id) is **read from
   the node**, never hardcoded in JS.
+- A box register of type `I64` is signed 64-bit big-endian two's complement, as the node serves it and
+  as `BoxRegister.i64` encodes it: read it back with `BigInt.asIntN(64, …)`, never as unsigned.
+- A quantity the node serves as a decimal string (token `totalSupply` / `balance`, a transaction's
+  `gasPrice`, the emission figures — [node-api](../node-api/spec.md) A-18) is read with `BigInt`,
+  never `Number()`: a JS `Number` rounds above 2^53. The no-browser render harness
+  (`app-node/src/test/resources/dashboard-harness`) checks a token of supply 2^62 and a gas price of
+  2^62 + 1 digit for digit.
 - Optional layers gate on `GET /features` rather than failing at runtime.
 - State-changing POSTs must carry the `X-Rhizome-Request` header and be same-origin — see
   [node-api](../node-api/spec.md) A-3.
-- Dark operator aesthetic; the design system lives entirely in the 215-line `app.css`.
+- Dark operator aesthetic; the design system lives entirely in the 236-line `app.css`.
 
 ## Open items
 
 - UI copy is **mixed French and English** (`Contrats`, `Agents IA` in nav; French template
   descriptions in `manifest.json`; English elsewhere). No i18n layer exists — pick one language or
   add one.
-- `app.js` holds the router and all seven pages in a single 1752-line file. Splitting is constrained
+- `app.js` holds the router and all seven pages in a single 2210-line file. Splitting is constrained
   by the no-bundler rule (it would mean more `<script>` tags).
 - The Docs page renders markdown, so `md.js` is only exercised by the browser — the Gradle build
   checks that every advertised document is bundled and titled by its own H1

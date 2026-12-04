@@ -11,11 +11,9 @@ import rhizome.core.transaction.TransactionAmount;
  * An address-to-balance snapshot of a ledger, used to seed the genesis state of a Rhizome
  * network — an operator-supplied file (via {@code RHIZOME_SNAPSHOT}), a network's shipped
  * default allocation artifact (see {@code NetworkParameters#genesisSnapshotResource()}), or the
- * empty default. Not Pandanite-specific: mainnet's shipped genesis is an explicit, authored
- * allocation, not a dump of an existing chain.
+ * empty default. Mainnet's shipped genesis is an explicit, authored allocation.
  *
- * <p>Balances are stored as unsigned 64-bit values (a legacy {@code uint64} amount
- * representation this format is compatible with, e.g. Pandanite's); the JSON form encodes each
+ * <p>Balances are stored as unsigned 64-bit values ({@code uint64} amounts); the JSON form encodes each
  * as an unsigned decimal string so values above {@code Long.MAX_VALUE} round-trip losslessly.
  */
 public final class LedgerSnapshot {

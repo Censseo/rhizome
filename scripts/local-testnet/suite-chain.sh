@@ -87,7 +87,7 @@ sup_hdr="$(json_get "$tip_block" supply)"
   || record SUPPLY-01-header-committed FAIL "supply illisible ou décroissante (tip=$sup_em bloc $hi=$sup_hdr)"
 debt="$(emission_field burnDebt)"; burned="$(emission_field burned)"
 if [[ "$debt" == "0" && "$burned" == "0" ]]; then
-  record BURN-01-inert-on-devnet PASS "burnDebt=0 burned=0 — la dette ne peut pas naître sous S* (~300M PDN) : BURN/DECAY/FLOOR restent hors de portée de ce réseau, par construction"
+  record BURN-01-inert-on-devnet PASS "burnDebt=0 burned=0 — la dette ne peut pas naître sous S* (~300M RHZ) : BURN/DECAY/FLOOR restent hors de portée de ce réseau, par construction"
 else
   record BURN-01-inert-on-devnet FAIL "dette/burn non nuls sur devnet (debt=$debt burned=$burned) — hypothèse du plan invalidée"
 fi

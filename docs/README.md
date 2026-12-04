@@ -5,7 +5,7 @@
 > review pass.
 
 `WHITEPAPER.md` remains the *design* document — it explains **why** each consensus rule exists
-(usually a specific Pandanite bug being fixed). These domain specs are the *functional* source of
+(usually a known failure mode of earlier designs that the rule closes). These domain specs are the *functional* source of
 truth: what each area does, what it owns, and which invariants must never regress.
 
 ## Domains
@@ -22,7 +22,7 @@ truth: what each area does, what it owns, and which invariants must never regres
 | [state](state/spec.md) | Sparse-Merkle state root, light-client proofs, snapshot bootstrap | `lib-core/state` | Draft |
 | [persistence](persistence/spec.md) | RocksDB column families, atomic batches, undo journals | `lib-persistence` | Draft |
 | [node-api](node-api/spec.md) | HTTP surface, env config, token auth, CSRF/rebinding gates, aggregate budgets, published monetary state, live emission target, per-block burned & carried burn debt | `app-node` | Draft |
-| [dashboard](dashboard/spec.md) | Embedded zero-dependency web UI — 6 pages, browser key custody, live-target emission tiles, burn tiles & curve plot | `app-node/resources/dashboard` | Draft |
+| [dashboard](dashboard/spec.md) | Embedded zero-dependency web UI — 6 pages, browser key custody, live-target emission tiles, burn tiles & curve plot | `app-node/src/main/resources/dashboard` | Draft |
 | [wallet](wallet/spec.md) | CLI wallet, encrypted keystore, chain-id pin, local signing | `app-wallet` | Draft |
 | [testnet](testnet/spec.md) | The `staging` network profile — mainnet-faithful pinned genesis, difficulty floor, and the operator path from a bare host to a chain-verified, funded node | `lib-core/blockchain`, `scripts/local-testnet/deploy` | Draft |
 | [operations](operations/spec.md) | Running node(s) as a real deployment — profile selection, reverse-proxy/TLS hardening, telemetry surfaces, disk/pruning, key custody, token rotation, upgrade procedure, and incident runbooks | `app-node`, `scripts/local-testnet` | Draft |

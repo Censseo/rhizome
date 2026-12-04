@@ -19,11 +19,12 @@ gradleLint {
 // uses in its own build.gradle; nothing is injected globally anymore.
 ext {
     // Custom activej build published from the Censseo/activej fork via JitPack
-    // (group com.github.Censseo.activej). Fork v7.0.0: Java 25 baseline, HTTP
+    // (group com.github.Censseo.activej). Fork v7.0.0, pinned by commit (the v7.0.0 tag's
+    // commit): the tag is mutable, the commit is not. Java 25 baseline, HTTP
     // hardening (60 s timeout default, 100 MB body cap, strict RFC 7230), upstream
     // unmaintained since 2026-01. Do not downgrade to 5.x — that is a breaking API change.
     activejGroup = 'com.github.Censseo.activej'
-    activejVersion = 'v7.0.0'
+    activejVersion = '7d4e94884e8c5f946673a197d11e1e1a98cf87fc'
     bouncycastleVersion = '1.85.2'  // 1.76 is vulnerable to CVE-2024-30172 — do not downgrade. 1.81+ required for Java 25 runtime.
     jsonVersion = '20240303'
     slf4jVersion = '2.0.12'
@@ -34,6 +35,12 @@ ext {
     // subprojects block below pulls in for src/test — otherwise '5.9.1' would sit as a literal in
     // two more places, the exact drift this project pins versions to prevent.
     junitVersion = '5.9.1'
+}
+
+// A git tag is mutable: JitPack rebuilds it whenever the tag moves. Pin ActiveJ to a commit,
+// which cannot change under the sha256 pins in gradle/verification-metadata.xml.
+if (!(activejVersion ==~ /[0-9a-f]{40}/)) {
+    throw new GradleException("activejVersion must be a full commit hash, not a mutable tag: ${activejVersion}")
 }
 
 subprojects {
@@ -89,6 +96,15 @@ subprojects {
         }
     }
 
+    tasks.withType(Test).configureEach {
+        // Oracle GraalVM 25.0.4 sometimes fails the first class load from a jar in a test worker: the
+        // JDK reads the jar's manifest as "invalid header field", its class loader swallows that, and
+        // the test dies on NoClassDefFoundError (org/slf4j/LoggerFactory, org/json/JSONException).
+        // app-wallet failed 6 runs of 39 with the Graal JIT and 0 of 20 with it off. The first two
+        // flags make the third a no-op on a JVM that does not know it.
+        jvmArgs '-XX:+IgnoreUnrecognizedVMOptions', '-XX:+UnlockExperimentalVMOptions', '-XX:-UseJVMCICompiler'
+    }
+
     // The dedicated attack suites of the adversarial test protocol (docs/adversarial/spec.md),
     // which sit in more than one module — the forgery suites in lib-core, the sandbox one in
     // lib-vm — so they need an entry point that crosses module boundaries rather than a directory
@@ -121,4 +137,52 @@ tasks.register('adversarial') {
     // cached green.
     dependsOn ':lib-core:adversarialProtocolCheck'
     dependsOn subprojects.collect { "${it.path}:adversarialTest" }
+}
+
+// ---- release gate ----
+// One command a release must pass, and one that produces what it publishes. Both are driven by
+// .github/workflows/release.yml; docs/operations/runbooks.md RB-07 is the procedure.
+//
+// -PreleaseNodeBinary=<path> names a native build of the node (:app-node:nativeImage). The same
+// property makes :app-node:releaseSmoke run its journey against that binary and makes
+// releaseBundle ship it, so the binary that is published is the binary that was exercised.
+def releaseNodeBinary = providers.gradleProperty('releaseNodeBinary').map { file(it) }
+
+tasks.register('releaseCheck') {
+    group = 'verification'
+    description = 'The release gate: build + lint + every test, the slow adversarial bucket, and the packaged-artifact journey.'
+    dependsOn subprojects.collect { "${it.path}:build" }
+    dependsOn ':app-node:periodicAdversarial', ':app-node:releaseSmoke'
+}
+
+tasks.register('releaseBundle') {
+    group = 'distribution'
+    description = 'Collects the node and wallet archives (and the native node binary, if named) into build/release with SHA256SUMS.'
+    def archives = [':app-node', ':app-wallet'].collect { project(it).tasks.named('distTar').flatMap { it.archiveFile } }
+    def nativeBinary = releaseNodeBinary
+    def releaseVersion = version.toString()
+    def outDir = layout.buildDirectory.dir('release')
+    inputs.files(archives)
+    inputs.files(nativeBinary.map { [it] }.orElse([])).optional()
+    outputs.dir(outDir)
+    doLast {
+        def dir = outDir.get().asFile
+        dir.deleteDir()
+        dir.mkdirs()
+        archives.each { archive ->
+            def source = archive.get().asFile
+            java.nio.file.Files.copy(source.toPath(), new File(dir, source.name).toPath())
+        }
+        if (nativeBinary.isPresent()) {
+            def arch = System.getProperty('os.arch')
+            java.nio.file.Files.copy(nativeBinary.get().toPath(),
+                    new File(dir, "rhizome-node-${releaseVersion}-linux-${arch}").toPath(),
+                    java.nio.file.StandardCopyOption.COPY_ATTRIBUTES)
+        }
+        // `sha256sum -c SHA256SUMS` format.
+        new File(dir, 'SHA256SUMS').text = dir.listFiles().sort { it.name }.collect { artifact ->
+            def digest = java.security.MessageDigest.getInstance('SHA-256').digest(artifact.bytes)
+            "${digest.encodeHex()}  ${artifact.name}\n"
+        }.join()
+    }
 }

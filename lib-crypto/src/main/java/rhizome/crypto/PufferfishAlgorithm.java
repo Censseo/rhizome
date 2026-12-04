@@ -1,7 +1,7 @@
 package rhizome.crypto;
 
 /**
- * Pandanite proof-of-work uses Pufferfish2 with cost parameters {@code cost_t=0}
+ * Proof-of-work uses Pufferfish2 with cost parameters {@code cost_t=0}
  * and {@code cost_m=8} and an all-zero salt, which makes it deterministic and
  * therefore verifiable.
  *
@@ -10,9 +10,9 @@ package rhizome.crypto;
  */
 public final class PufferfishAlgorithm {
 
-    /** Pandanite's fixed Pufferfish2 time cost. */
+    /** The fixed Pufferfish2 time cost. */
     public static final int COST_T = 0;
-    /** Pandanite's fixed Pufferfish2 memory cost. */
+    /** The fixed Pufferfish2 memory cost. */
     public static final int COST_M = 8;
 
     private PufferfishAlgorithm() {}

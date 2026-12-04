@@ -14,6 +14,7 @@ import rhizome.core.ledger.PublicAddress;
 import rhizome.core.mempool.ExecutionStatus;
 import rhizome.core.mempool.MemPool;
 import rhizome.core.transaction.Transaction;
+import rhizome.crypto.SHA256Hash;
 
 /**
  * Facade the node API serves over: the chain engine plus the mempool. Keeps the
@@ -59,6 +60,9 @@ public final class NodeService {
      */
     private final AdmissionControl admission;
 
+    /** The hold on block ingest until the first sync round has run; see {@link InitialSyncGate}. */
+    private final InitialSyncGate initialSync;
+
     public NodeService(ChainEngine engine, MemPool mempool) {
         this(engine, mempool, AdmissionControl.defaults(), NodeSources.none(), NodeListeners.none());
     }
@@ -78,6 +82,10 @@ public final class NodeService {
         this.listeners = listeners;
         this.engine = engine;
         this.mempool = mempool;
+        // Configured peers are the registry's seeds (RhizomeNode adds them before building this
+        // service): a node with none has nothing to wait for.
+        PeerRegistry peers = sources.peers();
+        this.initialSync = new InitialSyncGate(peers != null && peers.snapshot().stream().anyMatch(peers::isSeed));
         this.snapshots = sources.snapshots() != null
             ? sources.snapshots() : SnapshotService.none(engine);
         // Built here, not as a field initializer: the accessors capture `engine`, which the
@@ -648,39 +656,62 @@ public final class NodeService {
 
     /**
      * As {@link #submitTransaction(Transaction)}, additionally recording a push-abuse strike
-     * against {@code clientKey} when the peer pushed provable junk (audit: gossip push
-     * ban-score). See {@link PushStrikeTable}.
+     * against {@code clientKey} when the peer pushed provable junk, and remembering the push for
+     * {@link #isReplayedPush} (audit: gossip push ban-score, API-14). See {@link PushStrikeTable#observe}.
      */
     public ExecutionStatus submitTransaction(Transaction transaction, String clientKey) {
+        return submitTransaction(transaction, clientKey, true);
+    }
+
+    /**
+     * As {@link #submitTransaction(Transaction, String)}; {@code replayTracked} false leaves the push
+     * out of the replay memory (a direct loopback client, see {@code NodeApi}), while provable junk
+     * still strikes.
+     */
+    public ExecutionStatus submitTransaction(Transaction transaction, String clientKey, boolean replayTracked) {
         ExecutionStatus status = submitTransaction(transaction);
-        if (PushStrikeTable.isFault(status)) {
-            pushStrikes.note(clientKey);
-        }
+        pushStrikes.observe(clientKey, transaction.hash(), status, replayTracked);
         return status;
     }
 
     /**
-     * The aggregate (all-IP) anti-DoS gate for {@code /submit}, consumed at the HTTP boundary
-     * <em>before</em> the block body is decoded (audit F1 + S6). {@code /submit} triggers both a full
-     * block decode (up to {@code maxBlockSizeBytes}, ~25 000 tx allocations) and, in {@link
-     * #submitBlock}, a memory-hard Pufferfish2 hash — all on the single event-loop thread for a
-     * ~0-cost attacker input, and the per-IP HTTP limiter has no aggregate cap. Gating in the servlet
-     * middleware sheds an over-budget submit with 429 before the decode runs, not after it (the
-     * decode-before-gate asymmetry the S6 finding closed); internal/direct callers of {@link
-     * #submitBlock} (block production, tests) legitimately bypass this network-boundary shed.
+     * The aggregate (all-IP) anti-DoS gate for {@code /submit}, debited by the HTTP middleware after the
+     * Host and CSRF refusals and before the block body decodes (audit F1, S6, API-14). {@code /submit}
+     * triggers a full block decode and a memory-hard Pufferfish2 hash for a plausible sibling, and the
+     * per-IP HTTP limiter has no aggregate cap, so the budget bounds that work. Internal/direct callers
+     * of {@link #submitBlock} (block production, tests) legitimately bypass this network-boundary shed.
      */
     public boolean trySubmitBudget(String shareKey) {
         return admission.trySubmit(shareKey);
     }
 
     /**
-     * The aggregate (all-IP) anti-DoS gate for {@code /add_transaction(JSON)}, consumed at the HTTP
-     * boundary <em>before</em> the body is decoded — symmetric to {@link #trySubmitBudget} for
-     * {@code /submit} (audit M1). Internal/direct callers of {@link #submitTransaction} (block
-     * production, tests) legitimately bypass this network-boundary shed.
+     * The aggregate (all-IP) anti-DoS gate for {@code /add_transaction(JSON)}, debited by the ingest
+     * handler after the body decodes and before the pool verifies the signature (audit M1, API-14).
+     * Internal/direct callers of {@link #submitTransaction} (block production, tests) legitimately
+     * bypass this network-boundary shed.
      */
-    public boolean tryMempoolSigBudget(String shareKey) {
-        return admission.tryMempoolSig(shareKey);
+    public boolean tryMempoolSigBudget() {
+        return admission.tryMempoolSig();
+    }
+
+    /**
+     * One client's share of {@link #tryMempoolSigBudget}, debited by the HTTP middleware after the
+     * Host and CSRF refusals and before the transaction is queued for decode, so one client cannot
+     * fill the ingest queue {@code /submit} shares (API-14). A null {@code shareKey} (a direct loopback
+     * client) is exempt.
+     */
+    public boolean tryMempoolShareBudget(String shareKey) {
+        return admission.tryMempoolShare(shareKey);
+    }
+
+    /**
+     * True when the pool already holds {@code transaction}, so a push of it is answered
+     * {@code ALREADY_IN_QUEUE} and takes no signature budget (API-14). Takes only the pool's lock,
+     * never the consensus lock.
+     */
+    public boolean isPooled(Transaction transaction) {
+        return mempool.contains(transaction.hashContents());
     }
 
     /**
@@ -691,8 +722,35 @@ public final class NodeService {
         mempool.revalidate();
     }
 
-    /** Accepts a mined block; on success the mempool is purged of its transactions. */
+    /**
+     * True once the node's first sync round at boot has completed (or it has no peer to sync from,
+     * or none ever answered): until then it takes no pushed block and mines nothing. See
+     * {@link InitialSyncGate}.
+     */
+    public boolean initialSyncComplete() {
+        return initialSync.isOpen();
+    }
+
+    /**
+     * The sync loop ended a round: {@code reachedSeed} is whether any configured peer answered with
+     * chain data it could be synced from, {@code everySeedTried} whether the round tried them all,
+     * {@code catchingUp} whether a seed's sync filled the round's header window, so more may follow.
+     */
+    void noteSyncRoundFinished(boolean reachedSeed, boolean everySeedTried, boolean catchingUp) {
+        initialSync.roundFinished(reachedSeed, everySeedTried, catchingUp);
+    }
+
+    /**
+     * Accepts a mined block; on success the mempool is purged of its transactions. Before the
+     * first sync round has run every pushed block is answered {@code IS_SYNCING} — the same
+     * benign retry a reorg window answers, never a push fault — and not even pooled as an orphan:
+     * a block that lands on a tip the node has not yet compared with the network's is the lever
+     * of a capture, however valid it is (see {@link InitialSyncGate}).
+     */
     public ExecutionStatus submitBlock(Block block) {
+        if (!initialSync.isOpen()) {
+            return ExecutionStatus.IS_SYNCING;
+        }
         ExecutionStatus status = engine.addBlock(block);
         if (status == ExecutionStatus.SUCCESS) {
             mempool.onBlockApplied(block);
@@ -707,13 +765,20 @@ public final class NodeService {
 
     /**
      * As {@link #submitBlock(Block)}, additionally recording a push-abuse strike against
-     * {@code clientKey} when the peer pushed provable junk (audit: gossip push ban-score).
+     * {@code clientKey} when the peer pushed provable junk, and remembering the push for
+     * {@link #isReplayedPush} (audit: gossip push ban-score, API-14). See {@link PushStrikeTable#observe}.
      */
     public ExecutionStatus submitBlock(Block block, String clientKey) {
+        return submitBlock(block, clientKey, true);
+    }
+
+    /**
+     * As {@link #submitBlock(Block, String)}; {@code replayTracked} false leaves the push out of the
+     * replay memory (a direct loopback client, see {@code NodeApi}), while provable junk still strikes.
+     */
+    public ExecutionStatus submitBlock(Block block, String clientKey, boolean replayTracked) {
         ExecutionStatus status = submitBlock(block);
-        if (PushStrikeTable.isFault(status)) {
-            pushStrikes.note(clientKey);
-        }
+        pushStrikes.observe(clientKey, block.hash(), status, replayTracked);
         return status;
     }
 
@@ -728,6 +793,15 @@ public final class NodeService {
      */
     public boolean isPushShed(String clientKey) {
         return pushStrikes.isShed(clientKey);
+    }
+
+    /**
+     * True when {@code clientKey} already pushed {@code payload} past the free allowance within the
+     * window: the HTTP boundary refuses the push before the engine or the pool runs, and records no
+     * strike for it. See {@link PushStrikeTable#isReplay}.
+     */
+    public boolean isReplayedPush(String clientKey, SHA256Hash payload) {
+        return pushStrikes.isReplay(clientKey, payload);
     }
 
     /** Visible for testing: strike count recorded for {@code clientKey} in the current window. */

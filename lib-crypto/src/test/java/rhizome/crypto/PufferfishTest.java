@@ -9,7 +9,7 @@ import org.junit.jupiter.api.Test;
 
 /**
  * Validates the pure-Java Pufferfish2 port bit-for-bit against golden vectors
- * generated from the reference C implementation bundled with Pandanite
+ * generated from the reference C implementation
  * (cost_t=0, cost_m=8, all-zero salt). The `pow` value is
  * {@code SHA-256(pf_newhash(input))}, which is exactly what
  * {@link Crypto#PUFFERFISH} produces.

@@ -100,8 +100,8 @@ public final class PrivateKey {
      *
      * <p>The record this replaced inherited {@code Ed25519PrivateKeyParameters.equals}, which
      * BouncyCastle does not override — so two keys built from the SAME seed compared unequal, and
-     * any caller pairing that with a bytewise equals broke the equals/hashCode contract (as
-     * {@code UserImpl} did: equal users hashed differently, so a HashSet kept duplicates).
+     * any caller pairing that with a bytewise equals broke the equals/hashCode contract (equal
+     * keys hashed differently, so a HashSet kept duplicates).
      *
      * <p>{@link java.security.MessageDigest#isEqual} rather than {@code Arrays.equals}: the
      * latter short-circuits on the first differing byte, leaking through timing how many leading

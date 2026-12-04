@@ -62,6 +62,7 @@ final class DashboardApi {
     private static final Key K_STATE_ROOT = Key.of("stateRoot");
     private static final Key K_DEGRADED = Key.of("degraded");
     private static final Key K_REORG_IN_PROGRESS = Key.of("reorgInProgress");
+    private static final Key K_INITIAL_SYNC_COMPLETE = Key.of("initialSyncComplete");
     private static final Key K_SYNC_ROUNDS_WITHOUT_PROGRESS = Key.of("syncRoundsWithoutProgress");
     private static final Key K_SYNC_PEERS_BANNED = Key.of("syncPeersBanned");
     private static final Key K_SYNC_ECLIPSED = Key.of("syncEclipsed");
@@ -169,6 +170,9 @@ final class DashboardApi {
         }
         // A normal reorg window also pauses block production — distinguishable from degraded.
         sink.field(K_REORG_IN_PROGRESS, node.isReorgInProgress());
+        // A node with configured peers takes no pushed block and mines nothing until its first sync
+        // round has run (networking P-11): false is why a fresh miner is quiet after a restart.
+        sink.field(K_INITIAL_SYNC_COMPLETE, node.initialSyncComplete());
         // Sync observability (testnet campaign S5): rounds with neither sync progress nor a
         // height advance, how many peers the last round skipped as banned, and whether it had
         // any usable sync source at all. A node wedged at a height with healthy peers shows a
@@ -223,6 +227,7 @@ final class DashboardApi {
         gauge(out, "rhizome_last_block_timestamp_seconds", window.lastTs() / 1000.0);
         gauge(out, "rhizome_reorg_in_progress", node.isReorgInProgress() ? 1 : 0);
         gauge(out, "rhizome_degraded", node.degradedState() != null ? 1 : 0);
+        gauge(out, "rhizome_initial_sync_complete", node.initialSyncComplete() ? 1 : 0);
         gauge(out, "rhizome_sync_rounds_without_progress", node.syncHealth().roundsWithoutProgress());
         gauge(out, "rhizome_sync_peers_banned", node.syncHealth().peersSkippedBanned());
         gauge(out, "rhizome_sync_eclipsed", node.syncHealth().eclipsed() ? 1 : 0);
