@@ -164,10 +164,9 @@ Run the last five (all but the binary copy) from inside `scripts/local-testnet/d
 before enabling it — it documents its own shutdown budget (`TimeoutStopSec=180s`, sized against
 `RhizomeNode.close()`'s real ~110 s worst-case ordered unwind), its `StateDirectory=rhizome-node`
 (materialises `/var/lib/rhizome-node`, matching the `RHIZOME_DATA` line `node.env.example` tells
-you to uncomment for a systemd deployment), and its hardening posture. It was authored and
-reviewed by hand against `systemd.service(5)`/`systemd.exec(5)`/`systemd.kill(5)` syntax but
-**not run through `systemd-analyze verify`** on a live system, and no unit here has actually been
-enabled or started — see [Known limits](#known-limits-accepted-not-defects) below.
+you to uncomment for a systemd deployment), and its hardening posture. It passes
+`systemd-analyze verify` (systemd 252), but no unit here has been enabled or started on a live
+system — see [Known limits](#known-limits-accepted-not-defects) below.
 
 For a container deployment instead, use `app-node/Dockerfile` (O-1) with `--env-file` pointed at
 the same `node.env`; see `README.md`'s "Join the public staging testnet" section for the pointer
@@ -179,8 +178,8 @@ Two independent checks, both against the freshly booted node's own HTTP surface 
 catch different mistakes:
 
 1. **`GET /info`** and read `chainId` and `network` yourself: `staging` is `chainId = 4`,
-   `network = "rhizome-staging"`. A node that booted with a typo'd `RHIZOME_NETWORK` or an
-   accidentally-inherited `mainnet` default will show a different pair immediately — the node
+   `network = "rhizome-staging"`. A node that booted with a typo'd `RHIZOME_NETWORK` or a
+   wrongly inherited one will show a different pair immediately — the node
    already refuses to boot on an unrecognised network name (`byName` in
    [NetworkParameters.java](../../lib-core/src/main/java/rhizome/core/blockchain/NetworkParameters.java)),
    so what you are really checking here is that it booted the network **you** intended.
@@ -204,20 +203,30 @@ catch different mistakes:
 
 [scripts/local-testnet/faucet/faucet.py](../../scripts/local-testnet/faucet/faucet.py) is a
 standalone, stdlib-only Python service — not a node route, not a dashboard page — that hands out
-`staging`-network coins by shelling out to the `app-wallet` CLI. Its real routes, as implemented:
+coins on the network named by its `--network` flag (`mainnet`, `testnet`, `devnet` or `staging`;
+the systemd unit pins `staging`) by shelling out to the `app-wallet` CLI. Its real routes, as
+implemented:
 
 - **`GET /challenge`** issues a fresh, single-use hashcash-style proof-of-work puzzle:
   `{"nonce", "difficultyBits", "expiresAt"}`. Solving it means finding a `solution` such that
   `sha256(nonce + ":" + solution)` has at least `difficultyBits` leading zero bits — the faucet's
   own `GET /` page does this in the browser with the Web Crypto API, no third-party script.
 - **`POST /drip`** with `{"address", "nonce", "solution"}` — malformed input, or a
-  bad/expired/already-consumed challenge, is rejected before the wallet CLI is ever invoked.
+  bad/expired/already-consumed challenge, is rejected before the wallet CLI is ever invoked. Drips
+  run one at a time, each signed with an explicit `--nonce` the faucet tracks itself, so several
+  drips in one block do not collide; a drip still pending on the node is kept ahead for six block
+  intervals of the network served.
   Responses: `200` with `{"status": "SUCCESS", "amountBaseUnits", ...}`, `400` malformed
   request or failed PoW, `429` the address is in cooldown or the source IP hit its daily cap,
   `503` the daily faucet budget is exhausted or the node/wallet CLI could not complete the
   transfer.
 - **`GET /status`** reports `{"nodeReachable", "faucetAddress", "dailyBudget*",
   "dripBaseUnits", ...}` — no secrets.
+
+The per-IP cap counts an IPv4 address on its own and an IPv6 address per `/64`. Behind a reverse
+proxy the faucet needs `RHIZOME_FAUCET_TRUST_XFF=true` (the env equivalent of `--trust-xff`) to key
+the cap on the client, read from the right-most `X-Forwarded-For` hop, as the node's
+`RHIZOME_TRUST_XFF` does.
 
 Whoever operates a `staging` faucet publishes its base URL alongside the seed peers this document
 cannot yet name; there is no faucet running against a real `staging` network today either, for
@@ -236,8 +245,8 @@ truth for both and is not re-derived here to avoid the two drifting apart:
   its pre-reorg tip. Expected, self-resolving behaviour during a deep resync, not a fault.
 - `degraded` — non-`null` means chain integrity is suspect (a reorg restore failed, or a
   peripheral store failed to revert). This is a hard barrier: the node stops progressing
-  entirely until the underlying cause clears or, for a torn pop specifically, until an operator
-  restart. `null` is healthy; alert on anything else.
+  entirely, skips its sync rounds (so no honest peer pays for it) and only an operator restart
+  lifts it. `null` is healthy; alert on anything else.
 
 `journalctl -u rhizome-node` is where the systemd unit's stdout/stderr lands (`Type=simple`, no
 separate log file configured). Because `staging` has no seed hosts and no operating body yet
@@ -255,11 +264,11 @@ Deployment-shaped gaps in the `staging` story specifically — narrower than
   standing-alone node; none of them can currently connect it to a wider `staging` network,
   because there is not yet one to connect to. `RHIZOME_PEERS`/`RHIZOME_ADVERTISE` in O-3 stay
   blank until one is published.
-- **The deployment artifacts are unvalidated against live infrastructure.** The systemd unit
-  (O-4) and the nginx template `README.md` points at were authored and reviewed by hand on a box
-  with no running `systemd`/`nginx` to check them against — their own header comments say so —
-  and neither has been enabled/started/reloaded against a real service manager. Validate on your
-  own infrastructure before depending on either.
+- **The deployment artifacts are not yet proven on live infrastructure.** The systemd unit
+  (O-4) passes `systemd-analyze verify`, and the nginx template `README.md` points at passes
+  `nginx -t` on nginx 1.28 with stub certificates. Neither has been enabled, started or reloaded
+  against a real service manager or real certificates. Run the pre-deploy checks in
+  `docs/operations/runbooks.md` RB-08 on your own infrastructure before depending on either.
 - **The genesis difficulty floor is an admitted placeholder.** `genesisDifficulty`/
   `minDifficulty = 8` was sized from a single-machine benchmark (O-2), explicitly not a
   measurement of real campaign hardware, and is load-bearing forever once published (it is part
@@ -287,7 +296,8 @@ Source: [genesis/rhizome-staging.json](../../lib-core/src/main/resources/genesis
   the address.
 - The provisional mainnet artifact (`genesis/rhizome-mainnet.json`, `"source": "genesis-allocation:provisional"`,
   the whole supply at the all-zero address) must not ship in any release that accepts
-  `RHIZOME_NETWORK=mainnet`.
+  `RHIZOME_NETWORK=mainnet`. `NodeConfig.fromEnv` enforces it (API-23): a mainnet node without an
+  operator `RHIZOME_SNAPSHOT` refuses to start while the artifact is marked provisional.
 
 ## References
 

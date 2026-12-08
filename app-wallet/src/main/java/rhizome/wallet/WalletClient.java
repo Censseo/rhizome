@@ -31,22 +31,32 @@ public final class WalletClient {
         // PeerJson: the node is remote-controlled input — depth-bound before the recursive
         // org.json parser runs, same rule as for peer bodies (a hostile node is still a
         // network peer even though the blast radius here is only this CLI's stack).
-        return PeerJson.parseObject(get("/info")).getInt("chainId");
+        return parsed("/info", () -> PeerJson.parseObject(get("/info").body()).getInt("chainId"));
+    }
+
+    /** The node's minimum fee in base units, or 0 when it advertises none. */
+    public long minFee() {
+        return parsed("/info", () -> PeerJson.parseObject(get("/info").body()).optLong("minFee", 0));
     }
 
     public WalletInfo walletInfo(PublicAddress address) {
-        JSONObject json = PeerJson.parseObject(get("/wallet?address=" + address.toHexString()));
-        return new WalletInfo(json.getLong("balance"), json.getLong("nextNonce"));
+        return parsed("/wallet", () -> {
+            JSONObject json = PeerJson.parseObject(get("/wallet?address=" + address.toHexString()).body());
+            return new WalletInfo(json.getLong("balance"), json.getLong("nextNonce"));
+        });
     }
 
     /** Submits a signed transaction; returns the node's status string (SUCCESS or a rejection). */
     public String submit(Transaction transaction) {
         byte[] body = transaction.serialize().toBuffer();
-        return PeerJson.parseObject(wrap(() -> http.postBinary("/add_transaction", body))).getString("status");
+        String status = parsed("/add_transaction", () -> PeerJson.parseObject(
+            wrap(() -> http.postBinary("/add_transaction", body)).body()).getString("status"));
+        // Decoded JSON escapes can carry control characters the transport filter never sees.
+        return NodeHttpClient.printable(status);
     }
 
-    /** Raw JSON of a read-only contract call (dry run) against committed state. */
-    public String callReadonly(PublicAddress contract, byte[] input) {
+    /** Raw JSON of a read-only contract call (dry run) against committed state, with the status. */
+    public NodeHttpClient.Reply callReadonly(PublicAddress contract, byte[] input) {
         JSONObject body = new JSONObject().put("to", contract.toHexString());
         if (input.length > 0) {
             body.put("input", rhizome.core.common.Utils.bytesToHex(input));
@@ -54,23 +64,23 @@ public final class WalletClient {
         return wrap(() -> http.postJson("/call_readonly", body.toString()));
     }
 
-    /** Raw JSON of a token's metadata by id. */
-    public String token(String tokenIdHex) {
+    /** Raw JSON of a token's metadata by id, with the status. */
+    public NodeHttpClient.Reply token(String tokenIdHex) {
         return get("/token?id=" + query(tokenIdHex));
     }
 
-    /** Raw JSON of a token balance for an address. */
-    public String tokenBalance(String tokenIdHex, PublicAddress address) {
+    /** Raw JSON of a token balance for an address, with the status. */
+    public NodeHttpClient.Reply tokenBalance(String tokenIdHex, PublicAddress address) {
         return get("/token_balance?id=" + query(tokenIdHex) + "&address=" + address.toHexString());
     }
 
-    /** Raw JSON of the tokens held by an address. */
-    public String tokensByHolder(PublicAddress holder) {
+    /** Raw JSON of the tokens held by an address, with the status. */
+    public NodeHttpClient.Reply tokensByHolder(PublicAddress holder) {
         return get("/tokens?holder=" + holder.toHexString());
     }
 
-    /** Raw JSON of a box by id (or the node's error JSON), for the box CLI to print. */
-    public String box(String boxIdHex) {
+    /** Raw JSON of a box by id (or the node's error JSON) with the status, for the box CLI to print. */
+    public NodeHttpClient.Reply box(String boxIdHex) {
         return get("/box?id=" + query(boxIdHex));
     }
 
@@ -85,17 +95,31 @@ public final class WalletClient {
         return java.net.URLEncoder.encode(value, java.nio.charset.StandardCharsets.UTF_8);
     }
 
-    /** Raw JSON of the boxes owned by an address. */
-    public String boxesByOwner(PublicAddress owner) {
+    /** Raw JSON of the boxes owned by an address, with the status. */
+    public NodeHttpClient.Reply boxesByOwner(PublicAddress owner) {
         return get("/boxes?owner=" + owner.toHexString());
     }
 
-    private String get(String path) {
+    private NodeHttpClient.Reply get(String path) {
         return wrap(() -> http.get(path));
     }
 
+    /**
+     * Runs a read of the node's JSON. org.json quotes the DECODED offending value in its exception
+     * message, and a JSON unicode escape for ESC decodes after the transport's control-character
+     * filter, so the failure would carry the node's text to the terminal. The message is therefore
+     * fixed and no cause is chained (a debug stack trace would print the cause's message too).
+     */
+    private static <T> T parsed(String path, java.util.function.Supplier<T> read) {
+        try {
+            return read.get();
+        } catch (org.json.JSONException e) {
+            throw new WalletException("node answered " + path + " with JSON the wallet cannot read", null);
+        }
+    }
+
     /** Maps transport failures onto the wallet's own exception type. */
-    private static String wrap(java.util.function.Supplier<String> request) {
+    private static <T> T wrap(java.util.function.Supplier<T> request) {
         try {
             return request.get();
         } catch (NodeHttpClient.NodeUnavailableException e) {

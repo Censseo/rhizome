@@ -77,6 +77,29 @@ public final class BoxPayload {
         }
     }
 
+    // ---- admission ----
+
+    /**
+     * Whether a payload of {@code length} bytes is one {@link #decode} could read and the
+     * processor's box cap could hold, for {@code kind}: the pool's size gate. It is derived from the
+     * layout above and from {@code maxBoxSizeBytes}, the cap {@code DefaultBoxProcessor} enforces
+     * on the resulting box, so it refuses only lengths the executor never applies. Size only: what
+     * the bytes say is still the decoder's to judge.
+     *
+     * <p>{@link Box#HEADER_SIZE} already counts the register-count byte, so a box of at most
+     * {@code maxBoxSizeBytes} holds at most {@code maxBoxSizeBytes - HEADER_SIZE} bytes of registers,
+     * and the payload carries those plus that one count byte (plus the 32-byte id for an update).
+     */
+    public static boolean admissibleLength(TransactionKind kind, int length, int maxBoxSizeBytes) {
+        long registers = (long) maxBoxSizeBytes - Box.HEADER_SIZE;
+        return switch (kind) {
+            case BOX_CREATE -> length >= 1 && length <= 1 + registers;
+            case BOX_UPDATE -> length >= 33 && length <= 33 + registers;
+            case BOX_SPEND, BOX_COLLECT -> length == 32;
+            default -> false;
+        };
+    }
+
     // ---- decoding (executor / processor) ----
 
     /**

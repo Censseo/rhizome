@@ -1,0 +1,9 @@
+{
+  "_about": "Shared address checksum vectors (L39). Read by BrowserWalletVectorTest (Java, PublicAddress.isValidChecksum), run.js (dashboard tx.js isValidAddressChecksum) and scripts/local-testnet/faucet/test_faucet.py (faucet.is_valid_address). Classic/PQ addresses come from the dashboard seed 0x07 x32.",
+  "vectors": [
+    {"address": "00057a79bbe10e1f772ec7a783a7060d30edfd53aebce17f26", "valid": true, "note": "classic Ed25519 wallet address"},
+    {"address": "015746e91d6782ac7e799408c81c5ed22df049ef613d73f28e", "valid": true, "note": "post-quantum committed address (version 0x01)"},
+    {"address": "00057a79bbe10e1f772ec7a783a7060d30edfd53aebce17f27", "valid": false, "note": "last byte flipped"},
+    {"address": "01057a79bbe10e1f772ec7a783a7060d30edfd53aebce17f26", "valid": false, "note": "version byte flipped"}
+  ]
+}

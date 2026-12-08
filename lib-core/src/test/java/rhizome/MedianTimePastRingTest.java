@@ -72,20 +72,20 @@ class MedianTimePastRingTest {
 
     @Test
     void ringMedianMatchesFreshStoreComputationAcrossAddsPopsAndReExtension() {
-        assertEquals(expectedMtp(), engine.medianTimePastForTest(), "at genesis");
+        assertEquals(expectedMtp(), ChainEngineTestAccess.medianTimePast(engine), "at genesis");
 
         long ts = 1_000_000L;
         // Fill and slide the window past its size (window = 5): add 12 blocks.
         for (int i = 0; i < 12; i++) {
             ts += 1_000 + (i % 3) * 250; // strictly increasing, with jitter so the median is non-trivial
             assertEquals(ExecutionStatus.SUCCESS, engine.addBlock(mineOn(ts)));
-            assertEquals(expectedMtp(), engine.medianTimePastForTest(), "after add to height " + engine.height());
+            assertEquals(expectedMtp(), ChainEngineTestAccess.medianTimePast(engine), "after add to height " + engine.height());
         }
 
         // Pop 8 — slides the window back down across its own size, exercising the front re-entry.
         for (int i = 0; i < 8; i++) {
             ChainEngineTestAccess.popBlock(engine);
-            assertEquals(expectedMtp(), engine.medianTimePastForTest(), "after pop to height " + engine.height());
+            assertEquals(expectedMtp(), ChainEngineTestAccess.medianTimePast(engine), "after pop to height " + engine.height());
         }
 
         // Re-extend with fresh timestamps (a reorg's apply half): add 7 more.
@@ -93,7 +93,7 @@ class MedianTimePastRingTest {
         for (int i = 0; i < 7; i++) {
             ts += 2_000 + (i % 2) * 500;
             assertEquals(ExecutionStatus.SUCCESS, engine.addBlock(mineOn(ts)));
-            assertEquals(expectedMtp(), engine.medianTimePastForTest(), "after re-add to height " + engine.height());
+            assertEquals(expectedMtp(), ChainEngineTestAccess.medianTimePast(engine), "after re-add to height " + engine.height());
         }
     }
 }

@@ -599,6 +599,113 @@ class RocksDbNodeStoreTest implements ChainStoreContract, NonceStoreContract, Le
     }
 
     @Test
+    void bodyPruningDeferredAcrossAReorgWindowCatchesUpOnTheNextAppend() throws IOException {
+        // A reorg window can apply far more blocks than the store retains bodies for, then be
+        // popped back one by one — and a pop reads the body it removes. While the engine holds a
+        // window open the store must therefore keep every body; once it closes, the next append
+        // drops everything that fell out of retention in the meantime, not just one body.
+        NetworkParameters params = fastParams();
+        int keep = 5;
+        AtomicLong clock = new AtomicLong(0);
+        try (RocksDbNodeStore store = new RocksDbNodeStore(tempDir.resolve("db").toString(), keep)) {
+            ChainStore chain = store.chainStore();
+            ChainEngine engine = ChainEngine.boot(params, store, new LedgerSnapshot("test", 0, params.chainId()))
+                .clock(clock::get)
+                .build();
+            PublicAddress miner = PublicAddress.random();
+
+            chain.deferBodyPruning(true);
+            for (int i = 0; i < 15; i++) {
+                assertEquals(ExecutionStatus.SUCCESS, engine.addBlock(mine(engine, params, miner, List.of(), clock)));
+            }
+            assertEquals(16, chain.height());
+            assertEquals(0, chain.prunedBelow(), "nothing is pruned while the window is open");
+            for (long h = 1; h <= 16; h++) {
+                assertTrue(chain.hasBody(h), "body " + h + " must be retained for a possible restore");
+            }
+
+            chain.deferBodyPruning(false);
+            assertEquals(ExecutionStatus.SUCCESS, engine.addBlock(mine(engine, params, miner, List.of(), clock)));
+            long height = chain.height();
+            assertEquals(17, height);
+            assertEquals(height - keep + 1, chain.prunedBelow(), "the first append after the window catches up");
+            assertTrue(chain.hasBody(1), "genesis body always kept");
+            for (long h = 2; h < height - keep + 1; h++) {
+                assertFalse(chain.hasBody(h), "old body " + h + " must now be pruned");
+            }
+            for (long h = height - keep + 1; h <= height; h++) {
+                assertTrue(chain.hasBody(h), "recent body " + h + " must remain");
+            }
+        }
+    }
+
+    @Test
+    void aPopThenAReAppendNeverLowersTheBodyPruneWatermark() throws IOException {
+        // The incremental prune drops the body that falls out of retention behind each append.
+        // After a pop, the re-append's fall-out height is one the store pruned already: recording
+        // it as the watermark would claim the bodies between it and the old watermark are still
+        // held, and peers would be told to fetch bodies this node no longer has.
+        NetworkParameters params = fastParams();
+        int keep = 5;
+        AtomicLong clock = new AtomicLong(0);
+        try (RocksDbNodeStore store = new RocksDbNodeStore(tempDir.resolve("db").toString(), keep)) {
+            ChainStore chain = store.chainStore();
+            ChainEngine engine = ChainEngine.boot(params, store, new LedgerSnapshot("test", 0, params.chainId()))
+                .clock(clock::get)
+                .build();
+            PublicAddress miner = PublicAddress.random();
+            for (int i = 0; i < 10; i++) {
+                assertEquals(ExecutionStatus.SUCCESS, engine.addBlock(mine(engine, params, miner, List.of(), clock)));
+            }
+            assertEquals(11 - keep + 1, chain.prunedBelow());
+
+            for (int i = 0; i < 3; i++) {
+                ChainEngineTestAccess.popBlock(engine);            // tip 8
+            }
+            assertEquals(ExecutionStatus.SUCCESS, engine.addBlock(mine(engine, params, miner, List.of(), clock)));
+
+            assertEquals(11 - keep + 1, chain.prunedBelow(), "the watermark only ever rises");
+            for (long h = chain.prunedBelow(); h <= chain.height(); h++) {
+                assertTrue(chain.hasBody(h), "body " + h + " is at or above the watermark, so it must be held");
+            }
+        }
+    }
+
+    @Test
+    void aReopenAfterTheTipShrankKeepsTheRetentionFloorThePrunesReached() throws IOException {
+        // The stores prune against the highest tip they saw, not the tip the node reopens at: tip
+        // 31 (floor 21) cut back to 24, then reopened. A floor booted from the height alone
+        // (24 - 10 = 14) would let pops reach heights 21..15, whose ledger journals are gone.
+        int depth = 10;
+        NetworkParameters params = fastParams().toBuilder().maxReorgDepth(depth).build();
+        String path = tempDir.resolve("db").toString();
+        LedgerSnapshot snapshot = new LedgerSnapshot("test", 0, params.chainId());
+        PublicAddress miner = PublicAddress.random();
+        AtomicLong clock = new AtomicLong(0);
+        try (RocksDbNodeStore store = new RocksDbNodeStore(path)) {
+            ChainEngine engine = ChainEngine.boot(params, store, snapshot).clock(clock::get).build();
+            for (int i = 0; i < 3 * depth; i++) {
+                assertEquals(ExecutionStatus.SUCCESS, engine.addBlock(mine(engine, params, miner, List.of(), clock)));
+            }
+            for (int i = 0; i < 7; i++) {
+                ChainEngineTestAccess.popBlock(engine);
+            }
+            assertEquals(24, engine.height());
+        }
+
+        try (RocksDbNodeStore store = new RocksDbNodeStore(path)) {
+            ChainEngine reopened = ChainEngine.boot(params, store, snapshot).clock(clock::get).build();
+            for (int i = 0; i < 3; i++) {
+                ChainEngineTestAccess.popBlock(reopened);          // 24, 23, 22: still held
+            }
+            IllegalStateException refusal = assertThrows(IllegalStateException.class,
+                () -> ChainEngineTestAccess.popBlock(reopened));
+            assertTrue(refusal.getMessage().contains("undo data"), refusal.getMessage());
+            assertEquals(21, reopened.height());
+        }
+    }
+
+    @Test
     void enablingPruningOnAnArchivePrunesOldBodiesAtBoot() throws IOException {
         NetworkParameters params = fastParams();
         String path = tempDir.resolve("db").toString();

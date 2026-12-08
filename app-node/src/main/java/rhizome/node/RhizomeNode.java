@@ -103,27 +103,41 @@ public final class RhizomeNode implements AutoCloseable {
                 + "network. Set RHIZOME_API_TOKEN, bind 127.0.0.1, or set RHIZOME_ALLOW_OPEN_API=true "
                 + "for a pure P2P relay.");
         }
-        // The same exposure through a reverse proxy: the node binds loopback (so the gate above
-        // is satisfied) with no token, but is advertised / allow-listed under a public name — so a
-        // proxy fronts it and EVERY client arrives from 127.0.0.1. Without RHIZOME_TRUST_XFF they
-        // all share one rate-limit/strike/scan identity and every operator route is open to the
-        // world through the proxy.
-        if (config.apiToken().isEmpty() && isLoopbackBind(config.bindAddress())
-            && !config.allowOpenApi() && !config.trustXff() && namesNonLoopbackHost(config)) {
-            throw new IllegalStateException("refusing to start: RHIZOME_ADVERTISE / RHIZOME_ALLOWED_HOSTS "
-                + "name a non-loopback host, so a reverse proxy is presumed in front of this loopback "
-                + "bind, yet there is no RHIZOME_API_TOKEN and no RHIZOME_TRUST_XFF: every client would "
-                + "share one identity and the operator routes would be open through the proxy. Set "
-                + "RHIZOME_API_TOKEN, set RHIZOME_TRUST_XFF=true (proxy only), or set "
-                + "RHIZOME_ALLOW_OPEN_API=true to accept it.");
+        // Two distinct exposures through a reverse proxy: the node binds loopback (so the gate above
+        // is satisfied) but is advertised / allow-listed under a public name — so a proxy fronts it
+        // and EVERY client arrives from 127.0.0.1. A token closes the operator routes and does
+        // nothing for the identity; RHIZOME_TRUST_XFF fixes the identity and does nothing for the
+        // routes. So each is refused on its own terms: TRUST_XFF whatever the token, and no token
+        // needs the explicit RHIZOME_ALLOW_OPEN_API (which accepts open routes, never a shared
+        // identity).
+        if (isLoopbackBind(config.bindAddress()) && namesNonLoopbackHost(config)) {
+            java.util.List<String> exposures = new java.util.ArrayList<>();
+            if (!config.trustXff()) {
+                exposures.add("without RHIZOME_TRUST_XFF every client would share one identity (every "
+                    + "request arrives from 127.0.0.1): one client could drain the rate-limit bucket and "
+                    + "trip the push-strike table for everyone, whatever the API token. Set "
+                    + "RHIZOME_TRUST_XFF=true (proxy only)");
+            }
+            if (config.apiToken().isEmpty() && !config.allowOpenApi()) {
+                exposures.add("with no RHIZOME_API_TOKEN the operator routes (/add_peer, /scan/register, "
+                    + "/call_readonly) would be open to the world through the proxy. Set RHIZOME_API_TOKEN, "
+                    + "or set RHIZOME_ALLOW_OPEN_API=true to accept it");
+            }
+            if (!exposures.isEmpty()) {
+                throw new IllegalStateException("refusing to start: RHIZOME_ADVERTISE / RHIZOME_ALLOWED_HOSTS "
+                    + "name a non-loopback host, so a reverse proxy is presumed in front of this loopback "
+                    + "bind, and " + String.join("; and ", exposures) + ".");
+            }
         }
         // The opt-in is legitimate for a relay, but it is worth saying out loud what it buys the
         // network: anyone can POST /add_peer, so anyone chooses hosts this node will periodically
         // fetch (SSRF-filtered, bounded, evicted on failure — audit B-3).
-        if (config.apiToken().isEmpty() && !isLoopbackBind(config.bindAddress())) {
+        if (operatorRoutesOpen(config)) {
             log.warn("RHIZOME_ALLOW_OPEN_API=true: /add_peer and the other operator routes are "
-                + "unauthenticated on {}. Any caller can enqueue a host for this node to fetch; "
-                + "set RHIZOME_API_TOKEN unless this is a public relay.", config.bindAddress());
+                + "unauthenticated on {}{}. Any caller can enqueue a host for this node to fetch; "
+                + "set RHIZOME_API_TOKEN unless this is a public relay.", config.bindAddress(),
+                isLoopbackBind(config.bindAddress())
+                    ? " behind a reverse proxy (every caller arrives through it)" : "");
         }
         // Block SSRF-prone (loopback / private / metadata) peer hosts by DEFAULT on every node.
         // The previous heuristic keyed this off whether the *advertised* self URL was loopback, but
@@ -148,8 +162,9 @@ public final class RhizomeNode implements AutoCloseable {
         // deployment secret — in cleartext over http — to any gossip-learned peer (audit: peer
         // token exfiltration via gossip). The token now only goes to explicitly configured peers
         // (config.peers()) over https; gossip/sync to any other peer is unauthenticated. When an
-        // operator gates the ingest routes behind RHIZOME_API_TOKEN, configured peers must
-        // therefore be reached over https or their 401-refused pushes simply do not converge.
+        // operator runs with RHIZOME_PROTECT_READS (gating the ingest routes behind
+        // RHIZOME_API_TOKEN), configured peers must therefore be reached over https or their
+        // 401-refused pushes simply do not converge.
         // Never logged.
         String peerToken = config.peerToken().orElse(null);
         PeerTokenPolicy peerTokenPolicy = new PeerTokenPolicy(peerToken, config.peers());
@@ -344,11 +359,12 @@ public final class RhizomeNode implements AutoCloseable {
         components = assemble(config);
         runtime = startServing(components);
 
-        log.info("Rhizome node started: network={} height={} apiPort={} mining={} seedPeers={}",
-            config.params().networkName(), components.engine().height(), config.apiPort(),
+        log.info("Rhizome node started: build={} network={} height={} apiPort={} mining={} seedPeers={}",
+            buildIdentity(), config.params().networkName(), components.engine().height(), config.apiPort(),
             config.miner().isPresent(), config.peers().size());
         // The open-bind posture is only reachable through the RHIZOME_ALLOW_OPEN_API override
-        // (assemble() refuses it otherwise) — surface it loudly (audit H-2).
+        // (assemble() refuses it otherwise) — surface it loudly (audit H-2). A loopback bind behind a
+        // proxy is warned about once, in assemble(), with the proxy wording; this banner names the bind.
         if (config.apiToken().isEmpty() && !isLoopbackBind(config.bindAddress())) {
             log.warn("RHIZOME_ALLOW_OPEN_API override active: the API binds {} without "
                 + "RHIZOME_API_TOKEN — state-changing/operator routes are open to the network.",
@@ -368,6 +384,16 @@ public final class RhizomeNode implements AutoCloseable {
                 + " is below maxReorgDepth=" + maxReorgDepth
                 + "; a reorg that deep could not rebuild state roots — raise the retention");
         }
+    }
+
+    /**
+     * True when the operator routes are reachable without a token: on a non-loopback bind, or on a
+     * loopback bind that a reverse proxy fronts (RHIZOME_ADVERTISE / RHIZOME_ALLOWED_HOSTS name a
+     * public host). The second case passes assemble() only with RHIZOME_ALLOW_OPEN_API and TRUST_XFF.
+     */
+    static boolean operatorRoutesOpen(NodeConfig config) {
+        return config.apiToken().isEmpty()
+            && (!isLoopbackBind(config.bindAddress()) || namesNonLoopbackHost(config));
     }
 
     /** True when RHIZOME_ADVERTISE or RHIZOME_ALLOWED_HOSTS names a host that is not loopback. Textual
@@ -443,6 +469,16 @@ public final class RhizomeNode implements AutoCloseable {
                 return t;
             },
             new java.util.concurrent.ThreadPoolExecutor.AbortPolicy());
+        // Dedicated pool for /sync and /headers: they take the engine lock, and sharing
+        // the general pool let explorer reads shed them with 429 where they always answered 200.
+        var syncWorkers = new java.util.concurrent.ThreadPoolExecutor(2, 2,
+            60L, TimeUnit.SECONDS, new java.util.concurrent.ArrayBlockingQueue<>(256),
+            r -> {
+                Thread t = new Thread(r, "rhizome-sync-worker");
+                t.setDaemon(true);
+                return t;
+            },
+            new java.util.concurrent.ThreadPoolExecutor.AbortPolicy());
         // Stream every applied block's logs (plus a heartbeat) to SSE subscribers,
         // whatever path the block arrived by: API submit, gossip, sync or the local
         // producer. The engine listener only enqueues onto the event loop.
@@ -465,7 +501,7 @@ public final class RhizomeNode implements AutoCloseable {
         // RHIZOME_PROTECT_READS gates EVERY route (not just POSTs) behind RHIZOME_API_TOKEN,
         // for private nodes/explorers — except the static SPA/docs shell, which a plain browser
         // navigation cannot bear a token for; RHIZOME_TRUST_XFF keys rate limits and scan
-        // ownership on the first X-Forwarded-For hop, for nodes only reachable through a
+        // ownership on the right-most X-Forwarded-For hop, for nodes only reachable through a
         // trusted proxy.
         boolean protectReads = config.protectReads();
         boolean trustXff = config.trustXff();
@@ -480,7 +516,8 @@ public final class RhizomeNode implements AutoCloseable {
         }
         HttpServer httpServer = HttpServer.builder(eventloop,
                 NodeApi.servlet(eventloop, c.service(), limiter, sseHub, c.allowedHosts(),
-                    config.apiToken().orElse(null), apiWorkers, ingestWorkers, protectReads, trustXff))
+                    config.apiToken().orElse(null), apiWorkers, ingestWorkers, syncWorkers, protectReads,
+                    trustXff))
             .withListenAddress(new java.net.InetSocketAddress(config.bindAddress(), config.apiPort()))
             // Bound how long a connection may stall a read or write: body sizes are capped, but
             // without an inactivity deadline a client can trickle a POST body one byte at a time
@@ -488,6 +525,9 @@ public final class RhizomeNode implements AutoCloseable {
             // limiter only sees fully-received requests (audit M2). 30 s is generous for any
             // honest client on the bounded bodies this API serves; active SSE streams and large
             // snapshot chunks update the connection's activity timestamp, so they are unaffected.
+            // This timer alone does not bound a request body: every byte resets it, so a trickle
+            // never trips it. Body reads also have a total deadline in NodeApi (BODY_DEADLINE,
+            // JSON_TX_BODY_DEADLINE, BLOCK_BODY_DEADLINE) and an in-flight budget (A-7).
             .withReadWriteTimeout(java.time.Duration.ofSeconds(30))
             .build();
         eventloop.keepAlive(true);
@@ -511,6 +551,7 @@ public final class RhizomeNode implements AutoCloseable {
                 producer = new BlockProducer(c.engine(), c.mempool(), config.miner().get(),
                     System::currentTimeMillis, config.blockIntervalMs());
                 producer.setOnProduced(c.broadcaster()::broadcastBlock);
+                producer.setProductionGate(c.service()::initialSyncComplete);
                 // Optional parameter vote this miner casts on each block (RHIZOME_VOTE):
                 // ±1 storageFeeFactor, ±2 minValuePerByte, 0/absent = abstain.
                 if (config.vote() != 0) {
@@ -552,13 +593,13 @@ public final class RhizomeNode implements AutoCloseable {
                 }, "snapshot materialisation"), config.syncPeriodMs(), config.syncPeriodMs(), TimeUnit.MILLISECONDS);
             }
 
-            return new NodeRuntime(eventloop, eventloopThread, httpServer, apiWorkers, ingestWorkers, producer,
-                syncScheduler, discovery);
+            return new NodeRuntime(eventloop, eventloopThread, httpServer, apiWorkers, ingestWorkers,
+                syncWorkers, producer, syncScheduler, discovery);
         } catch (Throwable t) {
             if (producer != null) {
                 producer.stop();
             }
-            stopServing(eventloop, eventloopThread, httpServer, apiWorkers, ingestWorkers);
+            stopServing(eventloop, eventloopThread, httpServer, apiWorkers, ingestWorkers, syncWorkers);
             throw t;
         }
     }
@@ -570,7 +611,8 @@ public final class RhizomeNode implements AutoCloseable {
      */
     private static void stopServing(Eventloop eventloop, Thread eventloopThread,
                                     HttpServer httpServer, java.util.concurrent.ExecutorService apiWorkers,
-                                    java.util.concurrent.ExecutorService ingestWorkers) {
+                                    java.util.concurrent.ExecutorService ingestWorkers,
+                                    java.util.concurrent.ExecutorService syncWorkers) {
         try {
             eventloop.submit(() -> httpServer.close());
             eventloop.keepAlive(false);
@@ -583,6 +625,7 @@ public final class RhizomeNode implements AutoCloseable {
         } finally {
             apiWorkers.shutdownNow();
             ingestWorkers.shutdownNow();
+            syncWorkers.shutdownNow();
         }
     }
 
@@ -743,9 +786,11 @@ public final class RhizomeNode implements AutoCloseable {
         if (rt != null) {
             rt.apiWorkers().shutdownNow();
             rt.ingestWorkers().shutdownNow();
+            rt.syncWorkers().shutdownNow();
             try {
                 if (!rt.apiWorkers().awaitTermination(30, TimeUnit.SECONDS)
-                    | !rt.ingestWorkers().awaitTermination(30, TimeUnit.SECONDS)) {
+                    | !rt.ingestWorkers().awaitTermination(30, TimeUnit.SECONDS)
+                    | !rt.syncWorkers().awaitTermination(30, TimeUnit.SECONDS)) {
                     workersStuck = true;
                     log.error("API worker pool still busy after 30 s; the store close will be "
                         + "skipped (native use-after-free / lock-hang risk)");
@@ -803,6 +848,23 @@ public final class RhizomeNode implements AutoCloseable {
                 c.release(!syncStuck && !workersStuck);
             }
         }
+    }
+
+    /**
+     * {@code <version>+<commit>} as stamped by Gradle's {@code stageBuildInfo}; {@code unknown}
+     * for a build that carries no stamp. Logged at boot so a running node can be tied to a
+     * released artifact.
+     */
+    static String buildIdentity() {
+        java.util.Properties stamp = new java.util.Properties();
+        try (java.io.InputStream in = RhizomeNode.class.getResourceAsStream("/rhizome-build.properties")) {
+            if (in != null) {
+                stamp.load(in);
+            }
+        } catch (IOException e) {
+            log.warn("unreadable build stamp", e);
+        }
+        return stamp.getProperty("version", "unknown") + "+" + stamp.getProperty("commit", "unknown");
     }
 
     public static void main(String[] args) throws Exception {

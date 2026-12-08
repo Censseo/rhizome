@@ -112,10 +112,11 @@ string.
 
 **Act**
 
-- Restart the node process. Per README: a restore-failure form of `degraded` heals automatically
-  once a subsequent full restore later succeeds; a torn-pop form only heals via an operator
-  restart, because boot recovery specifically rewinds the peripheral state that was left
-  inconsistent. A restart is the only remedy this deployment shape has today.
+- Restart the node process. Sync rounds are skipped while `degraded` is non-null (the node would
+  only fetch blocks it refuses, and the peers would pay for it), so no later restore can lift a
+  restore-failure mark; and a torn pop only heals through boot recovery, which rewinds the
+  peripheral state that was left inconsistent. A restart is the only remedy this deployment shape
+  has today.
 
 **Verify**
 
@@ -230,27 +231,31 @@ round"` WARN.
 
 ## RB-05 — Rotating `RHIZOME_API_TOKEN` / `RHIZOME_PEER_TOKEN`
 
-The two variables are, in a token-gated deployment, **the same shared secret**: `RHIZOME_PEER_TOKEN`
-is what a node presents on outbound pushes, and `RHIZOME_API_TOKEN` is what a peer's inbound
-gate compares an incoming bearer against — so a fleet gating ingest with `RHIZOME_API_TOKEN` sets
-every node's `RHIZOME_PEER_TOKEN` to that same value ([node-api](../node-api/spec.md) A-2,
+The two variables are, in a fleet running with `RHIZOME_PROTECT_READS`, **the same shared
+secret**: `RHIZOME_PEER_TOKEN` is what a node presents on outbound requests, and `RHIZOME_API_TOKEN`
+is what a peer's inbound gate compares an incoming bearer against — so every node's
+`RHIZOME_PEER_TOKEN` is set to that same value ([node-api](../node-api/spec.md) A-2,
 [networking](../networking/spec.md) P-8). The node's token check
 (`NodeApi.bearerMatches`) compares against exactly **one** configured value — there is **no
 dual-accept grace window** for "old token OR new token" during a rotation. Rotation must
 therefore be treated as an explicit, ordered procedure, not a per-node rolling restart done
 casually.
 
-**What does and does not break mid-rotation.** Only routes carrying `RoutePolicy.Guard.TOKEN` —
-`/submit`, `/add_transaction`, `/add_transaction_json`, `/add_peer`, `/scan/register`,
-`/scan/deregister`, `/call_readonly` — are gated by the bearer token. The pure P2P protocol
-routes (`/sync`, `/headers`, `/block_count`, `/total_work`, `/peers`, `/blocks`, `/block`,
-`/info`, `/state/snapshot/*`) carry `Guard.PEER_PROTOCOL` instead and **stay open regardless of
-token state** ([node-api](../node-api/spec.md) A-2). Practically: during a rotation window where
-two nodes disagree on the token, their **pushed** blocks/transactions to each other are refused
-with `401` (silently dropped, not banned — a token mismatch is not a protocol violation), but
-their periodic **pull**-based sync rounds keep working and eventually catch each side up to the
-other. Convergence degrades to the sync-round period during the window; it does not stop outright
-— but do not rely on that as a substitute for finishing the rotation quickly.
+**What does and does not break mid-rotation.** Only the `Guard.OPERATOR` routes — `/add_peer`,
+`/scan/register`, `/scan/deregister`, `/call_readonly` — are gated by the bearer token in the
+default posture. The P2P protocol routes (`/sync`, `/headers`, `/block_count`, `/total_work`,
+`/peers`, `/blocks`, `/block`, `/info`, `/state/snapshot/*`) carry `Guard.PEER_PROTOCOL` and
+**stay open regardless of token state**, and the ingest routes `/submit` and `/add_transaction*`
+(`Guard.INGEST`) are not token-gated either, so gossip keeps flowing through a rotation
+([node-api](../node-api/spec.md) A-2). Under `RHIZOME_PROTECT_READS` every route is gated, and
+then two nodes that disagree on the token refuse each other's requests with `401` (silently
+dropped, not banned — a token mismatch is not a protocol violation) until the rotation is
+finished: do not run that posture through a rotation without finishing it quickly.
+
+**New values.** A new `RHIZOME_API_TOKEN` or `RHIZOME_PEER_TOKEN` must be at least 16 characters,
+and a boolean switch must be exactly `true` or `false` (case-insensitive). A node whose environment
+still writes `1` or `yes` refuses to boot, and the error names the variable; fix the value and
+restart.
 
 **Procedure**
 
@@ -267,7 +272,8 @@ other. Convergence degrades to the sync-round period during the window; it does 
    though: every node still on the old token is, for the duration, isolated from every
    already-rotated node's pushes.
 4. After the **last** node is rotated, confirm the fleet has re-converged: check each node's logs
-   for `401`s on push routes settling out, and `/stats` sync rounds returning `EXTENDED`/`REORGED`
+   for `401`s on push routes settling out (under `RHIZOME_PROTECT_READS` only; the default posture
+   does not gate push routes), and `/stats` sync rounds returning `EXTENDED`/`REORGED`
    again rather than relying on stale pull-cached state (`NO_CHANGE` from a peer that is actually
    behind is the symptom of a still-mismatched pair).
 5. Discard the old token value once every node confirms the new one. There is no grace window to
@@ -314,8 +320,8 @@ IP retrying rapidly despite the per-IP cap).
 1. **Tighten per-address/per-IP limits without stopping the service**: restart the faucet process
    with a lower `--ip-daily-cap`/`RHIZOME_FAUCET_IP_DAILY_CAP`, a longer
    `--cooldown-seconds`/`RHIZOME_FAUCET_COOLDOWN_SECONDS`, a lower
-   `--drip-pdn`/`RHIZOME_FAUCET_DRIP_PDN`, a lower
-   `--daily-budget-pdn`/`RHIZOME_FAUCET_DAILY_BUDGET_PDN`, or a higher
+   `--drip-rhz`/`RHIZOME_FAUCET_DRIP_RHZ`, a lower
+   `--daily-budget-rhz`/`RHIZOME_FAUCET_DAILY_BUDGET_RHZ`, or a higher
    `--pow-difficulty-bits`/`RHIZOME_FAUCET_POW_DIFFICULTY_BITS` (raises the CPU cost of each
    `/drip` attempt). All of these are process-startup flags/env vars, not runtime-mutable — a
    restart is required to change any of them (state such as spent-budget and cooldowns is
@@ -343,3 +349,118 @@ IP retrying rapidly despite the per-IP cap).
   escalate the decision to pause the faucet for an extended period, or to fund it more
   conservatively per top-up, to whoever owns the staging deployment's operating budget — this is
   a policy call about acceptable test-network spend, not something a limit tweak alone resolves.
+
+## RB-07 — Cutting a release
+
+Not an incident, but the one procedure where a skipped step ships to every operator at once.
+The gate is `./gradlew releaseCheck`; the pipeline that runs it and publishes is
+[.github/workflows/release.yml](../../.github/workflows/release.yml), triggered by a `v*` tag.
+
+**Before tagging**
+
+1. Bump `version` in [gradle.properties](../../gradle.properties) — the single source of the
+   release version — and commit it. The tag must be `v<version>`; the pipeline refuses any other.
+2. If the release moves or introduces a consensus activation height, O-8 of
+   [operations](spec.md) applies: the new `rulesetVersion` (`/info`) is what every seed operator
+   must confirm before the chain reaches that height.
+3. Run the gate locally if the tag is not going through CI:
+
+   ```bash
+   ./gradlew releaseCheck
+   ```
+
+   It is `build` (lint and every test, which already includes the adversarial protocol gate and
+   its suites), the slow adversarial bucket (`:app-node:periodicAdversarial`), and
+   `:app-node:releaseSmoke` — a black-box user journey over the **packaged** node and wallet
+   (`ReleaseSmokeTest`: mining, sync, a payment relayed through a non-mining node, a contract, a
+   token, a box, a clean restart, a from-genesis resync).
+
+**Build and certify the artifacts**
+
+```bash
+commit="$(git rev-parse HEAD)"
+./gradlew :app-node:nativeImage -PbuildCommit="$commit"
+./gradlew :app-node:releaseSmoke releaseBundle -PbuildCommit="$commit" \
+    -PreleaseNodeBinary=app-node/build/native/rhizome-node
+```
+
+`-PreleaseNodeBinary` makes the journey run against the native binary and makes `releaseBundle`
+ship that same file, so what is published is what was exercised. `build/release/` then holds the
+node and wallet archives, the native binary and `SHA256SUMS`. `-PbuildCommit` is the commit the
+node announces at boot; CI takes it from `GITHUB_SHA`, and a build given neither reads `dev`.
+
+**Verify — as an operator would**
+
+- `sha256sum -c SHA256SUMS` in the download directory.
+- The node's first log line names its build: `Rhizome node started: build=<version>+<commit>`.
+  A node whose line disagrees with the release it is supposed to run is not on that release.
+- `/info` `rulesetVersion` matches the value published with the release.
+
+**Escalate**: a red `releaseCheck` is not overridden by tagging anyway. `ReleaseSmokeTest`
+failing while `build` is green means the packaging is broken, not the code — look at the
+launcher, the staged resources (`stageDocs`, `stageContractTemplates`, `stageBuildInfo`) and, for
+the native binary, `reachability-metadata.json`.
+
+## RB-08 — Pre-deploy checks for the systemd unit, the nginx template and the genesis check
+
+Not an incident. Run these on the target host before the node is enabled or nginx is reloaded.
+The repo's own files are checked offline (no live service manager needed), but only the host
+shows the real certificates, the real binary path and the real `/etc/nginx/nginx.conf`.
+
+1. **Install the binary and the env file first** (see the header of
+   [rhizome-node.service](../../scripts/local-testnet/deploy/rhizome-node.service)): the binary at
+   `/usr/local/bin/rhizome-node`, and `/etc/rhizome/node.env` at mode `0600`, owned `root:root`.
+
+2. **systemd unit** — copy it into place, then verify it:
+
+   ```bash
+   sudo install -o root -g root -m 0644 scripts/local-testnet/deploy/rhizome-node.service \
+       /etc/systemd/system/rhizome-node.service
+   systemd-analyze verify /etc/systemd/system/rhizome-node.service
+   ```
+
+   Expected: no output and exit status 0. A line saying `not executable` means step 1 is not done.
+   If you deploy the faucet too, run the same command on
+   [rhizome-faucet.service](../../scripts/local-testnet/deploy/rhizome-faucet.service).
+
+3. **nginx template** — the http-level zones must exist before the site file is loaded. Add these
+   four lines inside `http { }` in `/etc/nginx/nginx.conf`, before the `sites-enabled` include:
+
+   ```nginx
+   server_tokens off;
+   limit_conn_zone $binary_remote_addr zone=rhz_conn:10m;
+   limit_conn_zone $binary_remote_addr zone=rhz_sse:1m;
+   limit_req_zone $binary_remote_addr zone=rhz_req:10m rate=50r/s;
+   ```
+
+   Obtain the certificate for `server_name` first (the template refers to its paths), then:
+
+   ```bash
+   sudo install -o root -g root -m 0644 scripts/local-testnet/deploy/nginx-rhizome.conf.example \
+       /etc/nginx/sites-available/rhizome
+   sudo ln -sfn ../sites-available/rhizome /etc/nginx/sites-enabled/rhizome
+   sudo nginx -t
+   ```
+
+   Expected: `syntax is ok` and `test is successful`, exit status 0. On nginx 1.25.1 and later, two
+   warnings that `listen ... http2` is deprecated are expected and are not an error. Reload only
+   after this passes: `sudo systemctl reload nginx`.
+
+4. **Genesis and configuration check** — after the node is up, from any machine that can reach it:
+
+   ```bash
+   scripts/local-testnet/deploy/verify-genesis.sh https://<node-host> \
+       --network <published network name> --chain-id <published chainId> \
+       --genesis-hash <published block-1 hash>
+   ```
+
+   Expected: every line `OK`, exit status 0. This is a configuration check, not an integrity proof.
+   Take the expected values from a source other than the node being checked (the project's published
+   values, not the node's own `/info`), or a match proves only that the node agrees with itself. The
+   token is refused over plain `http://` to a non-loopback host (exit status 1, nothing sent).
+
+5. **Repo-side offline tests** (from a checkout, no host needed):
+
+   ```bash
+   python3 -I -m unittest discover -s scripts/local-testnet/deploy -p 'test_*.py'
+   ```

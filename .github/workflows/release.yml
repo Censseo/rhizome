@@ -1,0 +1,83 @@
+# Release pipeline — docs/operations/runbooks.md RB-07.
+#
+# A `v<version>` tag runs the script and dashboard guards and the release gate, builds the
+# GraalVM binary, replays the packaged-artifact journey against that binary, and publishes the
+# archives with their SHA256SUMS as a GitHub pre-release. Nothing is published unless every step
+# before it is green.
+
+name: Release
+
+on:
+  push:
+    tags: [ 'v*' ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Gate, build, publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: write   # create the GitHub release
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Tag matches gradle.properties version
+        run: |
+          version="$(sed -n 's/^version=//p' gradle.properties)"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match gradle.properties version $version"
+            exit 1
+          fi
+
+      # The guards Gradle never runs (same steps as the `scripts-and-dashboard` job of ci.yml; this
+      # workflow does not depend on it). python3 and node are preinstalled on ubuntu-latest.
+      - name: Faucet tests
+        run: python3 -I -m unittest discover -s scripts/local-testnet/faucet -p 'test_*.py'
+
+      - name: verify-genesis.sh tests
+        run: python3 -I -m unittest discover -s scripts/local-testnet/deploy -p 'test_*.py'
+
+      - name: Dashboard render harness
+        working-directory: app-node/src/test/resources/dashboard-harness
+        run: node run.js
+
+      # One JDK for everything: GraalVM runs Gradle, the tests and native-image.
+      - name: Set up GraalVM JDK 25
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: graalvm
+          java-version: '25'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+
+      - name: Release gate
+        run: ./gradlew releaseCheck --no-daemon --stacktrace
+
+      - name: Native binary
+        run: ./gradlew :app-node:nativeImage --no-daemon
+
+      - name: Journey against the native binary, then bundle it
+        run: >
+          ./gradlew :app-node:releaseSmoke releaseBundle --no-daemon --stacktrace
+          -PreleaseNodeBinary=app-node/build/native/rhizome-node
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-test-reports
+          path: '**/build/reports/tests/**'
+          if-no-files-found: ignore
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" build/release/* --verify-tag --prerelease --generate-notes

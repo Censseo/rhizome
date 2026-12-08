@@ -3,17 +3,17 @@ package rhizome.core.blockchain;
 /**
  * Difficulty retargeting for the clean chain.
  *
- * <p>Design constraints, learned from Pandanite's C++ flaws:
+ * <p>Design constraints, each answering a known retargeting failure mode:
  * <ul>
  *   <li><b>Pure and deterministic</b> — a function of the observed window only,
- *       never of mutable engine state. Pandanite kept a stored difficulty that
- *       went stale after {@code popBlock}, which forced a hardcoded exception
- *       for blocks 536100–536200.</li>
+ *       never of mutable engine state. A stored difficulty goes stale after
+ *       {@code popBlock}, which forces a hardcoded exception for the affected
+ *       block range.</li>
  *   <li><b>Integer-only</b> — no floating point anywhere near consensus.</li>
  *   <li><b>Bounded step</b> — at most {@value #MAX_STEP_BITS} bits per retarget,
- *       so timestamp manipulation cannot swing difficulty wildly (Pandanite's
- *       doubling search had an inconsistent cap and {@code abs()} on raw
- *       int32 deltas).</li>
+ *       so timestamp manipulation cannot swing difficulty wildly (a doubling
+ *       search with an inconsistent cap and {@code abs()} on raw int32 deltas
+ *       can).</li>
  * </ul>
  *
  * <p>Difficulty is a number of required leading zero bits: +1 bit doubles the

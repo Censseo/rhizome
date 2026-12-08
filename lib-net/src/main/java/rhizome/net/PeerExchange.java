@@ -83,8 +83,18 @@ public final class PeerExchange {
     public static HttpRequest.Builder pinnedRequest(String baseUrl, String path,
                                                     boolean blockPrivateHosts,
                                                     PeerTokenPolicy tokenPolicy, String tokenTarget) {
-        String pinned = PeerHosts.pin(baseUrl, blockPrivateHosts);
-        return PeerAuth.withToken(HttpRequest.newBuilder(URI.create(pinned + path)),
+        return requestTo(PeerHosts.pin(baseUrl, blockPrivateHosts), path, tokenPolicy, tokenTarget);
+    }
+
+    /**
+     * The request for {@code pinnedUrl + path}, a URL {@link PeerHosts#pin} already rewrote: an
+     * exchange that pins once (see {@link HttpPeerSource#pin}) dials the same address for every
+     * request when the pin is an IP literal (http). An https pin keeps the hostname, which the dial
+     * re-resolves (NET-19). The token decision is still taken against the unpinned {@code tokenTarget}.
+     */
+    static HttpRequest.Builder requestTo(String pinnedUrl, String path, PeerTokenPolicy tokenPolicy,
+                                         String tokenTarget) {
+        return PeerAuth.withToken(HttpRequest.newBuilder(URI.create(pinnedUrl + path)),
             tokenPolicy.tokenFor(tokenTarget));
     }
 }

@@ -8,6 +8,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import rhizome.core.blockchain.PeerUnavailableException;
 
 /**
  * Shared host classification and DNS-pinning for outbound peer traffic.
@@ -33,6 +34,11 @@ import java.util.Map;
  * so a spray of unresolvable names cannot force a blocking resolver round-trip per call while an
  * honestly-mistyped name is retried soon after. The full address array is cached so the
  * all-addresses routability check and the first-address pin/subnet/ban keys stay consistent.
+ *
+ * <p>Only NXDOMAIN is remembered as a failure: a timeout, a saturated pool or a SERVFAIL says nothing
+ * about the name, so it is never negative-cached, and a refresh that fails serves the last validated
+ * addresses. A resolution failure that reaches a peer exchange is a {@link PeerUnavailableException}
+ * (a transport fault), never a {@link SecurityException} (a verdict on the address).
  */
 final class PeerHosts {
 
@@ -41,9 +47,10 @@ final class PeerHosts {
     /** How long a successful DNS resolution is reused before re-resolving. */
     private static final long CACHE_TTL_NANOS = 60L * 1_000_000_000L;
 
-    /** How long a FAILED resolution is reused: long enough to keep repeated lookups of an
+    /** How long a remembered NXDOMAIN is reused: long enough to keep repeated lookups of an
      *  unresolvable (attacker-supplied) name off the blocking resolver, short enough that a
-     *  transient DNS failure or a newly-registered name is retried promptly (audit F3). */
+     *  newly-registered name is retried promptly (audit F3). The same interval paces the refresh of a
+     *  stale positive entry whose lookup keeps failing. */
     private static final long NEGATIVE_TTL_NANOS = 30L * 1_000_000_000L;
 
     /**
@@ -86,16 +93,22 @@ final class PeerHosts {
      * All addresses {@code host} resolves to, via a short-TTL cache. Mirrors
      * {@link InetAddress#getAllByName}; {@link InetAddress#getByName} returns the first of these, so
      * callers needing a single address use {@code resolveAll(host)[0]}. Successes are cached for
-     * {@link #CACHE_TTL_NANOS}, failures (thrown here as {@link UnknownHostException}) for the
-     * shorter {@link #NEGATIVE_TTL_NANOS}.
+     * {@link #CACHE_TTL_NANOS}. An NXDOMAIN is cached for the shorter {@link #NEGATIVE_TTL_NANOS};
+     * any other failure is thrown without being cached. When a refresh fails, the last successful
+     * addresses are returned and retried after {@link #NEGATIVE_TTL_NANOS}. An IP literal is parsed
+     * in place and never reaches the resolver pool or the cache.
      */
     static InetAddress[] resolveAll(String host) throws UnknownHostException {
+        InetAddress literal = ipLiteral(host);
+        if (literal != null) {
+            return new InetAddress[] {literal};
+        }
         String key = host.toLowerCase(Locale.ROOT);
         long now = System.nanoTime();
         CacheEntry cached = DNS_CACHE.get(key);
         if (cached != null && cached.expiresAtNanos() - now > 0) {
             if (cached.addrs() == null) {
-                throw new UnknownHostException(host); // cached negative (short TTL)
+                throw new UnknownHostException(host); // cached NXDOMAIN (short TTL)
             }
             return cached.addrs();
         }
@@ -104,11 +117,37 @@ final class PeerHosts {
             DNS_CACHE.put(key, new CacheEntry(addrs, now + CACHE_TTL_NANOS));
             return addrs;
         } catch (UnknownHostException e) {
-            // Cache the miss briefly in the same bounded LRU: without it, every call for an
-            // unresolvable name blocks on the resolver again (audit F3).
-            DNS_CACHE.put(key, new CacheEntry(null, now + NEGATIVE_TTL_NANOS));
+            if (cached != null && cached.addrs() != null) {
+                // A failed refresh does not void a validated address: keep serving it, retry later.
+                DNS_CACHE.put(key, new CacheEntry(cached.addrs(), now + NEGATIVE_TTL_NANOS));
+                return cached.addrs();
+            }
+            if (isNxdomain(e)) {
+                // Remember the miss briefly in the same bounded LRU: without it, every call for an
+                // absent name blocks on the resolver again (audit F3).
+                DNS_CACHE.put(key, new CacheEntry(null, now + NEGATIVE_TTL_NANOS));
+            }
             throw e;
         }
+    }
+
+    /** The address {@code host} spells out, or null for a hostname. Bracketed IPv6 is accepted. */
+    private static InetAddress ipLiteral(String host) {
+        String h = host.startsWith("[") && host.endsWith("]") ? host.substring(1, host.length() - 1) : host;
+        try {
+            return InetAddress.ofLiteral(h);
+        } catch (IllegalArgumentException notALiteral) {
+            return null;
+        }
+    }
+
+    /** True only for the resolver's "no such name" answer (NXDOMAIN), the one failure that is a verdict
+     *  on the name. Our own timeout, saturation and interrupt messages never match. A resolver that
+     *  words it differently is merely not negative-cached: a retry, never a wrong verdict. */
+    private static boolean isNxdomain(UnknownHostException e) {
+        String message = String.valueOf(e.getMessage());
+        return message.endsWith("Name or service not known")
+            || message.endsWith("nodename nor servname provided, or not known");
     }
 
     /** Hard wall-clock bound on one blocking lookup: the JDK resolver can sit in a ~5 s (or worse)
@@ -160,6 +199,32 @@ final class PeerHosts {
         return resolveAll(host)[0];
     }
 
+    /**
+     * Every address {@code host} resolves to, or null when it is blank or does not resolve. Admission
+     * resolves once through this and judges that one answer for routability, subnet and ban key.
+     */
+    static InetAddress[] resolvedOrNull(String host) {
+        if (host == null || host.isBlank()) {
+            return null;
+        }
+        try {
+            InetAddress[] addrs = resolveAll(host);
+            return addrs.length == 0 ? null : addrs;
+        } catch (UnknownHostException e) {
+            return null;
+        }
+    }
+
+    /** The literal of the first of {@code addrs} (scope id stripped), or null when there is none. */
+    static String literalOf(InetAddress[] addrs) {
+        if (addrs == null) {
+            return null;
+        }
+        String ip = addrs[0].getHostAddress();
+        int scope = ip.indexOf('%');
+        return scope >= 0 ? ip.substring(0, scope) : ip;
+    }
+
     /** Visible for testing: number of cached DNS entries (bounded by {@link #MAX_ENTRIES}). */
     static int cachedEntryCount() {
         return DNS_CACHE.size();
@@ -182,6 +247,13 @@ final class PeerHosts {
             new CacheEntry(addrs.clone(), System.nanoTime() + CACHE_TTL_NANOS));
     }
 
+    /** Visible for testing: ages {@code host}'s cached entry past its TTL, keeping its addresses, so
+     *  the next resolution has to refresh it. */
+    static void expireCacheEntryForTests(String host) {
+        DNS_CACHE.computeIfPresent(host.toLowerCase(Locale.ROOT),
+            (k, e) -> new CacheEntry(e.addrs(), System.nanoTime() - 1));
+    }
+
     /** Visible for testing: true if {@code host} currently holds a live cached NEGATIVE resolution. */
     static boolean isCachedNegative(String host) {
         CacheEntry cached = DNS_CACHE.get(host.toLowerCase(Locale.ROOT));
@@ -194,19 +266,23 @@ final class PeerHosts {
             return false;
         }
         try {
-            InetAddress[] addrs = resolveAll(host);
-            if (addrs.length == 0) {
-                return false;
-            }
-            for (InetAddress a : addrs) {
-                if (!isRoutable(a)) {
-                    return false;
-                }
-            }
-            return true;
+            return allRoutable(resolveAll(host));
         } catch (UnknownHostException e) {
             return false;
         }
+    }
+
+    /** True only if every address in {@code addrs} is globally routable unicast; false when there are none. */
+    static boolean allRoutable(InetAddress[] addrs) {
+        if (addrs == null) {
+            return false;
+        }
+        for (InetAddress a : addrs) {
+            if (!isRoutable(a)) {
+                return false;
+            }
+        }
+        return addrs.length > 0;
     }
 
     /**
@@ -301,36 +377,32 @@ final class PeerHosts {
      *  v6 is /32, not /48: an ISP hands a customer a /48 or /56, so a /48 bucket let one allocation
      *  holder mint 2^16 distinct buckets and fill the table one bucket at a time. */
     static String subnetKey(String host) {
+        return subnetKey(host, resolvedOrNull(host));
+    }
+
+    /** As {@link #subnetKey(String)}, over the addresses {@code host} already resolved to (null if it did not). */
+    static String subnetKey(String host, InetAddress[] addrs) {
         if (host == null) {
             return "host:";
         }
-        try {
-            byte[] b = resolveFirst(host).getAddress();
-            if (b.length == 4) {
-                return "v4:" + (b[0] & 0xFF) + "." + (b[1] & 0xFF);
-            }
-            return String.format("v6:%02x%02x:%02x%02x", b[0], b[1], b[2], b[3]);
-        } catch (UnknownHostException e) {
+        if (addrs == null) {
             return "host:" + host;
         }
-    }
-
-    /** Resolved IP a URL's host maps to, or {@code null} if it cannot be resolved. */
-    static InetAddress resolve(String url) {
-        try {
-            String host = URI.create(url).getHost();
-            return host == null ? null : resolveFirst(host);
-        } catch (IllegalArgumentException | UnknownHostException e) {
-            return null;
+        byte[] b = addrs[0].getAddress();
+        if (b.length == 4) {
+            return "v4:" + (b[0] & 0xFF) + "." + (b[1] & 0xFF);
         }
+        return String.format("v6:%02x%02x:%02x%02x", b[0], b[1], b[2], b[3]);
     }
 
     /**
      * Resolves the base URL's host and returns an equivalent URL with the resolved IP literal
      * in place of the hostname, pinning the connection to the validated address (anti-rebinding).
-     * When {@code blockPrivate} is set, a host that resolves to a non-routable address — or does
-     * not resolve — is refused with a {@link SecurityException}. When it is not set (dev/testnet),
-     * an unresolvable host is left untouched so local hostnames keep working.
+     * When {@code blockPrivate} is set, a host that resolves to a non-routable address is refused with
+     * a {@link SecurityException}, and a host that fails to resolve with a {@link PeerUnavailableException}:
+     * the failure is the resolver's, not a verdict on the peer, so it is a transport fault that is
+     * never banned. When it is not set (dev/testnet), an unresolvable host is left untouched so local
+     * hostnames keep working.
      *
      * <p>{@code https://} URLs are validated (resolution + routability) but returned with the
      * ORIGINAL hostname: an IP literal would fail TLS SAN verification. The dial re-resolves,
@@ -345,6 +417,26 @@ final class PeerHosts {
      * peer that was admitted also pins — one verdict, one place.
      */
     static String pin(String baseUrl, boolean blockPrivate) {
+        return pinTo(baseUrl, blockPrivate).url();
+    }
+
+    /** A pinned dial target: the URL to connect to, and the IP it is pinned to (null when the dial
+     *  is not pinned to a validated address: the permissive unresolved case, and an https hostname). */
+    record Pinned(String url, String dialledIp) {}
+
+    /**
+     * True when a dial to {@code uri} resolves its host again instead of going to the address
+     * {@link #pinTo} validated: an https hostname, kept for TLS. Whoever owns the name decides both
+     * answers, so the address we resolved says nothing about the machine the connection reached.
+     */
+    static boolean reResolvesOnDial(URI uri) {
+        return "https".equalsIgnoreCase(uri.getScheme()) && uri.getHost() != null && ipLiteral(uri.getHost()) == null;
+    }
+
+    /** As {@link #pin}, also reporting the address the connection is made to, so the registry can bind
+     *  bans to it (lot L23). An https hostname reports none: the dial re-resolves it and may reach any
+     *  address its owner chooses, so a ban bound to ours could land on a victim (NET-19). */
+    static Pinned pinTo(String baseUrl, boolean blockPrivate) {
         URI uri;
         try {
             uri = URI.create(baseUrl);
@@ -352,29 +444,29 @@ final class PeerHosts {
             if (blockPrivate) {
                 throw new SecurityException("malformed peer URL: " + baseUrl);
             }
-            return baseUrl;
+            return new Pinned(baseUrl, null);
         }
         String host = uri.getHost();
         if (host == null) {
             if (blockPrivate) {
                 throw new SecurityException("peer URL has no host: " + baseUrl);
             }
-            return baseUrl;
+            return new Pinned(baseUrl, null);
         }
         InetAddress[] addrs;
         try {
             addrs = resolveAll(host);
         } catch (UnknownHostException e) {
             if (blockPrivate) {
-                throw new SecurityException("unresolvable peer host: " + host);
+                throw new PeerUnavailableException("peer host did not resolve: " + host, e);
             }
-            return baseUrl; // permissive (dev/testnet): keep the hostname
+            return new Pinned(baseUrl, null); // permissive (dev/testnet): keep the hostname
         }
         if (addrs.length == 0) {
             if (blockPrivate) {
                 throw new SecurityException("peer host resolves to no address: " + host);
             }
-            return baseUrl;
+            return new Pinned(baseUrl, null);
         }
         if (blockPrivate) {
             // ALL addresses, not just the pinned first one: the https dial re-resolves and may
@@ -399,16 +491,17 @@ final class PeerHosts {
         // reach the internal network, a port-scan oracle). Accepted trade-off: pinning the
         // IP would break every legitimate https peer. Cleartext http:// keeps the
         // IP-literal pin.
-        if ("https".equalsIgnoreCase(uri.getScheme())) {
-            return baseUrl;
-        }
         String ip = addr.getHostAddress();
         int scope = ip.indexOf('%');
         if (scope >= 0) {
             ip = ip.substring(0, scope);
         }
+        if ("https".equalsIgnoreCase(uri.getScheme())) {
+            // The dial resolves the name again, so no address it reaches is known: none is reported (NET-19).
+            return new Pinned(baseUrl, reResolvesOnDial(uri) ? null : ip);
+        }
         String literal = (addr instanceof Inet6Address) ? "[" + ip + "]" : ip;
         int port = uri.getPort();
-        return uri.getScheme() + "://" + literal + (port >= 0 ? ":" + port : "");
+        return new Pinned(uri.getScheme() + "://" + literal + (port >= 0 ? ":" + port : ""), ip);
     }
 }

@@ -6,6 +6,7 @@ import java.util.List;
 
 import org.rocksdb.ColumnFamilyDescriptor;
 import org.rocksdb.ColumnFamilyHandle;
+import org.rocksdb.ColumnFamilyOptions;
 import org.rocksdb.DBOptions;
 import org.rocksdb.RocksDB;
 import org.rocksdb.RocksDBException;
@@ -62,10 +63,31 @@ abstract class RocksDbStore implements AutoCloseable {
     /** Throttles the unsynced bulk-write tail: one WAL fsync per {@link #BULK_SYNC_EVERY} writes. */
     private static final long BULK_SYNC_EVERY = 4096;
 
+    /**
+     * Range tombstones one column family's memtable may hold before RocksDB switches it out for a
+     * flush. The retention prunes write nested {@code [0, cutoff)} tombstones (the ledger journal one
+     * per block), and RocksDB fragments a memtable's tombstones keeping every covering sequence number
+     * per fragment, so reading or flushing n of them costs memory in n squared. A quiet chain writes
+     * too little to fill a memtable, so nothing else ever flushed them: a staging node held 37 335
+     * after three days and its WAL recovery could no longer finish in any memory (OOM-kill loop,
+     * 2026-12-06). At this bound a fragmented list stays near 4 MB.
+     */
+    static final int MEMTABLE_MAX_RANGE_DELETIONS = 1000;
+
+    /**
+     * Live WAL bytes a store may keep before RocksDB flushes the column families that pin the oldest
+     * WAL file. A quiet column family (block bodies and headers on a near-empty chain) pins every WAL
+     * written since its last flush, and the default bound, four times the memtable budget, is about
+     * 4.6 GB for the node store: months of WAL that every boot replays.
+     */
+    static final long MAX_TOTAL_WAL_SIZE = 64L * 1024 * 1024;
+
     private final String storeName;
 
     protected final RocksDB db;
     protected final DBOptions dbOptions;
+    /** Shared by every column family; closed with {@link #dbOptions}, after the DB. */
+    private final ColumnFamilyOptions cfOptions;
 
     /** Every open column-family handle, in creation order ({@code default} first). */
     protected final List<ColumnFamilyHandle> handles;
@@ -81,27 +103,32 @@ abstract class RocksDbStore implements AutoCloseable {
 
     protected RocksDbStore(String path, String storeName, byte[]... cfNames) throws IOException {
         this.storeName = storeName;
+        ColumnFamilyOptions familyOptions = new ColumnFamilyOptions()
+            .setMemtableMaxRangeDeletions(MEMTABLE_MAX_RANGE_DELETIONS);
         List<ColumnFamilyDescriptor> descriptors = new ArrayList<>(cfNames.length + 1);
-        descriptors.add(new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY));
+        descriptors.add(new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, familyOptions));
         for (byte[] name : cfNames) {
-            descriptors.add(new ColumnFamilyDescriptor(name));
+            descriptors.add(new ColumnFamilyDescriptor(name, familyOptions));
         }
         // DBOptions is kept and closed in close() AFTER db.close(): never while the DB is live
         // (rocksdbjni keeps referencing it — closing it live corrupts the native heap), and not
         // at all was a native-handle leak (audit F12).
         DBOptions options = new DBOptions()
             .setCreateIfMissing(true)
-            .setCreateMissingColumnFamilies(true);
+            .setCreateMissingColumnFamilies(true)
+            .setMaxTotalWalSize(MAX_TOTAL_WAL_SIZE);
         List<ColumnFamilyHandle> created = new ArrayList<>();
         RocksDB opened;
         try {
             opened = RocksDB.open(options, path, descriptors, created);
         } catch (RocksDBException e) {
             options.close();
+            familyOptions.close();
             throw new IOException("Failed to open " + storeName + " at " + path, e);
         }
         this.db = opened;
         this.dbOptions = options;
+        this.cfOptions = familyOptions;
         this.handles = created;
         this.defaultCf = created.get(0);
     }
@@ -226,5 +253,6 @@ abstract class RocksDbStore implements AutoCloseable {
         bulkWriteOptions.close();
         db.close();
         dbOptions.close(); // after the DB: rocksdbjni references the options while the DB is live
+        cfOptions.close();
     }
 }

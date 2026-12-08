@@ -6,6 +6,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.math.BigInteger;
 import java.nio.file.Path;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -86,10 +88,11 @@ class E2EHostilePeerTest {
             try (HostilePeer liar = HostilePeer.builder()
                     .sharesGenesisWith(victim)
                     .claimsHeight(5_000)
-                    .claimsWork(() -> BigInteger.TWO.pow(220).toString())
+                    .claimsWork(() -> HostilePeer.totalWorkBody(BigInteger.TWO.pow(220).toString()))
                     .serves(() -> HostilePeer.unprovenWindow(2, 33, 30))
                     .start()) {
                 meet(victim, liar.url());
+                liar.assertReached("/sync");
                 assertSurvivedIntact(victim, before);
             }
         }
@@ -115,6 +118,7 @@ class E2EHostilePeerTest {
                     .serves(() -> garbage)
                     .start()) {
                 meet(victim, liar.url());
+                liar.assertReached("/sync");
                 assertSurvivedIntact(victim, before);
             }
         }
@@ -135,9 +139,12 @@ class E2EHostilePeerTest {
             String enormous = "9".repeat(4 * 1024 * 1024);
             try (HostilePeer liar = HostilePeer.builder()
                     .sharesGenesisWith(victim)
-                    .claimsWork(() -> enormous)
+                    .claimsWork(() -> HostilePeer.totalWorkBody(enormous))
                     .start()) {
                 meet(victim, liar.url());
+                liar.assertReached("/total_work");
+                assertEquals(0, liar.requests("/block") + liar.requests("/headers") + liar.requests("/sync"),
+                    "the victim went on to judge a peer whose scalar it had not bounded");
                 assertSurvivedIntact(victim, before);
             }
         }
@@ -157,6 +164,7 @@ class E2EHostilePeerTest {
 
             try (HostilePeer broken = HostilePeer.builder().failsEverythingWith(500).start()) {
                 meet(victim, broken.url());
+                broken.assertReached("/total_work");
                 assertSurvivedIntact(victim, before);
                 assertFalse(victim.banList().isBanned(PeerId.of(broken.url())),
                     "a peer that only fails to answer has not misbehaved and must not be banned");
@@ -166,13 +174,18 @@ class E2EHostilePeerTest {
 
     /**
      * E2E-15 — a peer that trickles its response forever, one byte every half second. Each byte is
-     * progress, so an idle-only timeout would never fire; the whole-exchange deadline
-     * ({@code HttpPeerSource.REQUEST_DEADLINE}, 30 s) is what reclaims the round.
+     * progress, so an idle-only timeout would never fire.
      *
-     * <p>The bound alone is not the interesting property, though — a node that merely survives by
-     * stopping is no better off. What matters is that the parked round is confined to the sync
-     * thread: block production runs on its own and must be entirely unaffected while the exchange
-     * hangs. That is asserted directly, by counting the blocks mined during the park.
+     * <p>What reclaims the round here is the scalar deadline: a round opens with
+     * {@code /total_work}, a tiny body read under {@code HttpPeerSource.SCALAR_DEADLINE} (5 s,
+     * whole-exchange), and this peer drips on every path, so the round ends there and {@code /sync}
+     * is never requested. The peer that passes the scalar probes and trickles {@code /sync} instead
+     * is the next test's scenario.
+     *
+     * <p>What this proves is the part that holds for any parked exchange — a node that merely
+     * survives by stopping is no better off. The parked round is confined to the sync thread: block
+     * production runs on its own and must be entirely unaffected while the exchange hangs. That is
+     * asserted directly, by counting the blocks mined during the park.
      */
     @Test
     void aPeerThatDripsForeverParksOnlyItsOwnSyncRoundAndNeverProduction() throws Exception {
@@ -191,6 +204,7 @@ class E2EHostilePeerTest {
                 victim.syncRound();
                 long elapsed = System.currentTimeMillis() - started;
 
+                slow.assertReached("/total_work");
                 assertTrue(elapsed < 2 * PEER_REQUEST_DEADLINE_MS,
                     "the exchange was never reclaimed: the round ran for " + elapsed + " ms");
                 assertTrue(victim.engine().height() - heightAtStart >= 10,
@@ -202,8 +216,71 @@ class E2EHostilePeerTest {
         }
     }
 
-    /** {@code HttpPeerSource.REQUEST_DEADLINE}: the whole-exchange bound on one peer request. */
+    /**
+     * {@code HttpPeerSource.REQUEST_DEADLINE}: the deadline on one peer request. For {@code /sync}
+     * it is the idle bound and also the window of the minimum-rate rule; for the scalar fetches it
+     * is only a generous ceiling, the 5 s scalar deadline being what actually ends the round.
+     */
     private static final long PEER_REQUEST_DEADLINE_MS = 30_000;
+
+    /**
+     * E2E-15 — the peer that passes every scalar probe and only then trickles {@code /sync}, one
+     * byte every half second, so each byte is progress and the 30 s idle bound is re-armed forever.
+     * Only the minimum average rate can end the exchange, and it has to: the round is the node's
+     * single sync thread, and a parked {@code /sync} is what held a reorg window open.
+     *
+     * <p>The node must keep working while the exchange is parked — mining on its own thread and
+     * answering its API — and the round must end near one window rather than ride on the drip,
+     * as a transport failure that earns the peer no ban.
+     */
+    @Test
+    void aPeerThatPassesTheProbesAndTricklesSyncIsCutWhileTheNodeKeepsMiningAndAnswering()
+            throws Exception {
+        try (TestNetwork network = new TestNetwork(tempDir)) {
+            RhizomeNode victim = network.node("victim").mining().blockInterval(150).start();
+            TestNetwork.awaitHeight(victim, 5);
+            Untouched before = Untouched.of(victim);
+
+            try (HostilePeer slow = HostilePeer.builder()
+                    .sharesGenesisWith(victim)
+                    .claimsHeight(5_000)
+                    // The JSON a real node serves: a bare number is refused as malformed, which ends
+                    // the round at the probe and would make this scenario never reach /sync.
+                    .claimsWork(() -> "{\"totalWork\":\"" + BigInteger.TWO.pow(220) + "\"}")
+                    .dripsSyncForever()
+                    .start()) {
+                admit(victim, slow.url());
+
+                long heightAtStart = victim.engine().height();
+                long started = System.currentTimeMillis();
+                CompletableFuture<Void> round = CompletableFuture.runAsync(victim::syncRound);
+
+                TestNetwork.await(() -> slow.requests("/sync") > 0,
+                    () -> "the round never reached /sync: the scenario did not run");
+                int answered = 0;
+                while (!round.isDone() && System.currentTimeMillis() - started < 3 * PEER_REQUEST_DEADLINE_MS) {
+                    assertEquals(200, RawHttp.get(victim.apiPort(), "/block_count", Map.of()).status(),
+                        "the node stopped answering while a peer trickled /sync");
+                    answered++;
+                    Thread.sleep(500);
+                }
+                assertTrue(round.isDone(), "the trickled /sync was never cut: the round is still parked after "
+                    + (System.currentTimeMillis() - started) + " ms");
+                round.get();
+                long elapsed = System.currentTimeMillis() - started;
+
+                assertTrue(elapsed < PEER_REQUEST_DEADLINE_MS + 15_000,
+                    "the round rode the drip instead of ending near one window: " + elapsed + " ms");
+                assertTrue(answered >= 10, "the node was only probed " + answered + " times during the park");
+                assertTrue(victim.engine().height() - heightAtStart >= 10,
+                    "block production stalled while a peer trickled /sync (mined only "
+                        + (victim.engine().height() - heightAtStart) + " blocks in " + elapsed + " ms)");
+                assertFalse(victim.banList().isBanned(PeerId.of(slow.url())),
+                    "a cut transport is an outage, not misbehaviour, and must not be banned");
+                assertSurvivedIntact(victim, before);
+            }
+        }
+    }
 
     /**
      * E2E-28 — the realistic topology: honest nodes do not meet a liar alone, they meet one while
@@ -227,7 +304,7 @@ class E2EHostilePeerTest {
             try (HostilePeer liar = HostilePeer.builder()
                     .sharesGenesisWith(alice)
                     .claimsHeight(10_000)
-                    .claimsWork(() -> BigInteger.TWO.pow(230).toString())
+                    .claimsWork(() -> HostilePeer.totalWorkBody(BigInteger.TWO.pow(230).toString()))
                     .serves(() -> HostilePeer.unprovenWindow(2, 33, 30))
                     .start()) {
 
@@ -256,6 +333,7 @@ class E2EHostilePeerTest {
                     "the honest pair failed to agree while a liar was in the peer set");
                 assertEquals(alice.engine().blockAt(2).hash(), bob.engine().blockAt(2).hash(),
                     "convergence must reach the fork point");
+                liar.assertReached("/sync");
                 assertFalse(alice.engine().isDegraded() || bob.engine().isDegraded(),
                     "the liar left an honest node degraded");
             }

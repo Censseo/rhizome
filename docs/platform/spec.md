@@ -34,7 +34,7 @@ Two rules govern everything below:
 | Reachability metadata | [app-node/src/main/resources/META-INF/native-image/](../../app-node/src/main/resources/META-INF/native-image/) |
 | Benchmark harness plumbing | [build.gradle](../../build.gradle) (`bench*` system-property forwarding) |
 | Local testnet prerequisite checks | [scripts/local-testnet/common.sh](../../scripts/local-testnet/common.sh) |
-| CI toolchain setup | [.github/ci-workflow.yml.example](../../.github/ci-workflow.yml.example) |
+| CI toolchain setup | [.github/workflows/ci.yml](../../.github/workflows/ci.yml) |
 
 **Does not own**
 
@@ -86,7 +86,7 @@ than the number.
 
 | Dependency | Pin | Why this floor |
 |---|---|---|
-| ActiveJ (fork) | `com.github.Censseo.activej` `v7.0.0` | Java 25-baseline fork, served from JitPack. Upstream ActiveJ has been unmaintained since 2026-01. **Do not "downgrade to stable" 5.x or upstream 6.x** — that is a breaking API change. v7 hardening deltas are documented in [node-api](../node-api/spec.md) A-12. |
+| ActiveJ (fork) | `com.github.Censseo.activej` at commit `7d4e94884e8c5f946673a197d11e1e1a98cf87fc` (the `v7.0.0` tag's commit; the tag itself is not used) | Java 25-baseline fork, served from JitPack. A commit cannot move; the tag can. The build refuses a non-commit `activejVersion`. Upstream ActiveJ has been unmaintained since 2026-01. **Do not "downgrade to stable" 5.x or upstream 6.x** — that is a breaking API change. v7 hardening deltas are documented in [node-api](../node-api/spec.md) A-12. |
 | BouncyCastle | `1.85.2` | Java 25 runtime support begins at **1.81**. 1.76 is vulnerable to **CVE-2024-30172** — that floor is preserved. 1.85 is the security-focus release (parser hardening, crypto fixes). |
 | logback | `1.5.38` | Runtime-only logging backend. **1.5.13** fixed CVE-2024-12798 / CVE-2024-12801 (config-time expression/DTD injection). Do not drop below 1.5.13. |
 | slf4j | `2.0.12` | Declared floor; conflict resolution may lift it (the ActiveJ fork pulls 2.0.16). |
@@ -97,13 +97,62 @@ than the number.
 (build, test, lint and plugin classpaths) and Gradle verifies them on every resolution; a mismatch
 fails the build. The wrapper is pinned by `distributionSha256Sum`, the JitPack repository is
 `exclusiveContent` for the ActiveJ group only (nothing else can supply it, and JitPack can supply
-nothing else), Docker base images are pinned by digest and CI actions by commit SHA. When bumping a
-pin, regenerate with `./gradlew --write-verification-metadata sha256 build -x test` (add `-x
-:app-node:stageDocs` only if unrelated docs checks fail), review the diff, and for ActiveJ compare the
-new hashes with an independent build of the fork's commit. **Residual risk:** the fork is still a
-mutable git tag built by JitPack, so the first resolution is trust-on-first-use; the recorded hashes
-stop later swaps, not a bad first fetch. Next step: publish the fork to a repository the project
-controls, pinned by commit.
+nothing else), Docker base images are pinned by digest and CI actions by commit SHA. Dependabot
+watches the `gradle`, `github-actions` and `docker` (`app-node/Dockerfile`) ecosystems; it cannot
+regenerate `verification-metadata.xml`, so a Gradle bump PR fails verification until someone runs the
+procedure below.
+
+**Regenerating `verification-metadata.xml`** (never accept a regeneration you have not reviewed):
+
+1. Change the pin in the root `ext` block (`build.gradle`) only. Keep the old version's entries until
+   step 3; they are the baseline for the review.
+2. `./gradlew --refresh-dependencies --write-verification-metadata sha256 build -x test` (add `-x
+   :app-node:stageDocs` only if unrelated docs checks fail). `--refresh-dependencies` forces every
+   artifact to be re-fetched and re-hashed. In the run for ActiveJ `7d4e948`, write mode only added entries and
+   left the old version's in place, so check for stale ones in step 3.
+3. Review `git diff gradle/verification-metadata.xml`. Every line must be explained:
+   - a new `component`/`version` pair that matches the bumped pin: expected; check its artifacts
+     are all there (jar and pom per module);
+   - a changed sha256 for a component and version that did not change: **stop**. The publisher
+     re-published the artifact, or a download was tampered with. Investigate before accepting;
+   - a changed entry outside the bumped coordinates: stop, the same way;
+   - the old version's entries: delete them by hand once nothing resolves them. Each deletion is
+     explained in the commit body.
+4. Prove the regenerated file by a verified run without write mode:
+   `./gradlew --refresh-dependencies build -x test`. Corrupting one recorded sha256 must make it
+   fail (the negative control used for ActiveJ `7d4e948`).
+5. Commit the pin change and the metadata together. The commit body lists each resolution attempt
+   and each explained checksum change.
+
+**ActiveJ special case (JitPack).** JitPack builds a git coordinate on first request, which takes
+minutes and can fail: retry before concluding anything. A commit coordinate yields different bytes
+from the tag coordinate for the same source (the pom's `<version>` changes, and zip entry timestamps
+change the jar bytes), so every ActiveJ checksum changes when the pin moves between the tag and its
+commit. Before accepting the new hashes, prove the content unchanged: fetch the old and the new jars
+for every module, extract both, and `diff -r` the extracted trees; they must be identical. Resolve
+the tag to its commit first with `git ls-remote https://github.com/Censseo/activej.git
+'refs/tags/v7.0.0*'` (the `^{}` line is the commit). A bump to a new tag repeats the same steps with
+the new commit.
+
+**What was tried for `7d4e948` (L36, the `v7.0.0` tag's commit).**
+- `git ls-remote`: tag `v7.0.0` points at annotated object `2068bdc…`, peeled commit `7d4e948…`.
+- JitPack pom for the `v7.0.0` coordinate: sha256 `76a44915…`, unchanged across two fetches, and
+  equal to the recorded value. The tag path was not moved.
+- JitPack pom and jars for `7d4e948…` (11 modules): all resolved (HTTP 200). Extracted trees of
+  every module are identical to the tag build's (`diff -r` clean; 16 to 174 entries per module).
+  Only the zip container and the pom `<version>` differ, which is why each checksum changed.
+- Scratch copy: pin switched to `7d4e948…`, `--refresh-dependencies --write-verification-metadata
+  sha256 build -x test` green; the 11 tag entries removed by hand; `--refresh-dependencies build -x
+  test` green; one recorded sha256 corrupted to zeros made `:app-node:compileJava` fail, and was
+  restored.
+- Not done: an independent source build of the fork at `7d4e948`. Both the old and the new hashes
+  come from JitPack, so the content check compares two JitPack builds, not a build from source.
+
+**Residual risk:** the first JitPack build of a commit is still trust-on-first-use. The recorded
+hashes stop later swaps, but not a bad first fetch, and JitPack's builder is not in the trust
+boundary we control. The commit pin removes the mutable tag from the boundary: a moved tag can no
+longer change what the build resolves. Next step: publish the fork to a repository the project
+controls, or build it from source in CI and compare.
 
 **ASM: deliberately unpinned.** A legacy `resolutionStrategy` force of ASM 9.7 was removed. Neither
 the v6 nor the v7 ActiveJ resolved graph contains an `org.ow2.asm` artifact — verified empirically
@@ -130,7 +179,8 @@ under `app-node/src/main/resources/META-INF/native-image/`.
 
 Any resource the node loads from the classpath at runtime needs a glob there or the native binary
 finds nothing at that path. Current entries cover the RocksDB JNI library, logback configurators,
-the dashboard assets, `docs/*.md`, and — since the genesis allocation shipped —
+the dashboard assets, `docs/*.md`, the logback appender, encoder and shutdown-hook classes that
+`logback.xml` names (logback creates them by reflection), and — since the genesis allocation shipped —
 **`genesis/*.json`**, the per-network default snapshot artifact
 (`NetworkParameters.genesisSnapshotResource()`). Adding a shipped resource means adding its glob in
 the same change.
@@ -194,7 +244,7 @@ lands in:
 | Task | Selects | Budget |
 |---|---|---|
 | `test` (and so `build`) | everything **except** `rhizome.periodic.*` (exclusion declared in `app-node/build.gradle`, where that bucket lives) | the routine loop |
-| `adversarial` | the protocol gate plus `rhizome.adversarial.*` / `*AttackTest` / `*AdversarialTest` | ~1 minute |
+| `adversarial` | the protocol gate plus `rhizome.adversarial.*` / `*AttackTest` / `*AdversarialTest` | ~3 minutes |
 | `periodicAdversarial` | `rhizome.periodic.*` only | manual, unbounded |
 
 `periodicAdversarial` (`:app-node`) holds scenarios that are genuinely slow or resource-heavy —

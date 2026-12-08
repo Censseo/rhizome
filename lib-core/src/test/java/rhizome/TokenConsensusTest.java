@@ -110,7 +110,7 @@ class TokenConsensusTest {
         rhizome.core.token.TokenId id = TokenMeta.deriveId(sender, 0);
 
         assertEquals(ExecutionStatus.SUCCESS, mine(List.of(tokenTx(TransactionKind.TOKEN_MINT, sender,
-            TokenPayload.encodeMint(1_000, 2, "PNDA", "Panda"), 0))));
+            TokenPayload.encodeMint(1_000, 2, "TKNA", "Token"), 0))));
         assertNotNull(engine.tokenMeta(id));
         assertEquals(1_000, engine.tokenBalance(rhizome.core.token.TokenBalanceKey.of(id, sender)));
 

@@ -1,10 +1,9 @@
-# Activated from .github/ci-workflow.yml.example (audit finding I1) — the automation account
-# that generated the example lacked the `workflows` permission to push this file itself; a
-# maintainer push carries normal `workflows` scope, so this copy is the activation step.
+# Activated from the former .github/ci-workflow.yml.example (audit finding I1); the maintainer push carries workflows scope.
 #
 # It builds the project, runs the full test suite on every push/PR to master, and runs a
 # dependency review on PRs (which would flag a vulnerable dependency bump such as the
-# BouncyCastle CVE-2024-30172 class of issue before merge).
+# BouncyCastle CVE-2024-30172 class of issue before merge). A separate job runs the Python and
+# JavaScript guards that Gradle does not (faucet, verify-genesis.sh, dashboard render harness).
 
 name: CI
 
@@ -40,6 +39,11 @@ jobs:
       - name: Build and run the full test suite
         run: ./gradlew build test --no-daemon --stacktrace
 
+      # The packaged node and wallet, driven as black boxes through a full user journey
+      # (rhizome.release.ReleaseSmokeTest) — what `test` cannot see: the launchers and the jars.
+      - name: Packaged-artifact journey
+        run: ./gradlew :app-node:releaseSmoke --no-daemon --stacktrace
+
       - name: Upload test reports
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -47,6 +51,27 @@ jobs:
           name: test-reports
           path: '**/build/reports/tests/**'
           if-no-files-found: ignore
+
+  # Guards Gradle never runs: the faucet and verify-genesis.sh tests, and the dashboard render
+  # harness (the only proof of several dashboard signing fixes). python3, node, bash and curl are
+  # preinstalled on ubuntu-latest, so no setup action and no package install. release.yml repeats
+  # these steps, as it does not depend on this workflow.
+  scripts-and-dashboard:
+    name: Scripts and dashboard harness
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Faucet tests
+        run: python3 -I -m unittest discover -s scripts/local-testnet/faucet -p 'test_*.py'
+
+      - name: verify-genesis.sh tests
+        run: python3 -I -m unittest discover -s scripts/local-testnet/deploy -p 'test_*.py'
+
+      - name: Dashboard render harness
+        working-directory: app-node/src/test/resources/dashboard-harness
+        run: node run.js
 
   dependency-review:
     name: Dependency review

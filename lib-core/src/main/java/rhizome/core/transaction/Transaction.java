@@ -12,10 +12,6 @@ import rhizome.core.transaction.dto.TransactionDto;
 
 public sealed interface Transaction permits TransactionImpl {
 
-    public static Transaction empty() {
-        return TransactionImpl.builder().build();
-    }
-
     public static Transaction of(JSONObject json){
         return serializer().fromJson(json);
     }
@@ -202,6 +198,9 @@ public sealed interface Transaction permits TransactionImpl {
         static final String SIG_SCHEME = "sigScheme";
         static final String PQ_COMMITMENT = "pqCommitment";
 
+        /** ASCII digits only: {@code Long.parseLong} alone would accept "+1" and non-ASCII digits. */
+        private static final java.util.regex.Pattern DECIMAL = java.util.regex.Pattern.compile("[0-9]+");
+
         // Pre-encoded "name": keys for the JsonSink writer (see JsonSink's class Javadoc for why
         // these are built once per call site rather than encoded per response). Names mirror the
         // String constants above field-for-field, so NONCE's key stays "accountNonce".
@@ -284,7 +283,9 @@ public sealed interface Transaction permits TransactionImpl {
             if (transactionImpl.kind().hasPayload()) {
                 result.put(KIND, transactionImpl.kind().name());
                 result.put(GAS_LIMIT, transactionImpl.gasLimit());
-                result.put(GAS_PRICE, transactionImpl.gasPrice());
+                // Decimal string like timestamp: nothing bounds a price below 2^53 (gasLimit 0 makes
+                // any price affordable), and a JS Number would silently round it.
+                result.put(GAS_PRICE, Long.toString(transactionImpl.gasPrice()));
                 result.put(DATA, rhizome.core.common.Utils.bytesToHex(transactionImpl.data()));
             }
 
@@ -326,7 +327,7 @@ public sealed interface Transaction permits TransactionImpl {
             if (transactionImpl.kind().hasPayload()) {
                 sink.field(K_KIND, transactionImpl.kind().name());
                 sink.field(K_GAS_LIMIT, transactionImpl.gasLimit());
-                sink.field(K_GAS_PRICE, transactionImpl.gasPrice());
+                sink.fieldLongAsString(K_GAS_PRICE, transactionImpl.gasPrice());
                 sink.hexUpper(K_DATA, transactionImpl.data());
             }
 
@@ -358,29 +359,48 @@ public sealed interface Transaction permits TransactionImpl {
 
         public Transaction fromJson(JSONObject json) {
             var builder = TransactionImpl.builder()
-                .timestamp(json.getLong(TIMESTAMP))
-                .fee(new TransactionAmount(json.getLong(FEE)))
-                .chainId(json.optInt(CHAIN_ID, 0))
-                .nonce(json.optLong(NONCE, 0))
+                .timestamp(quantity(json, TIMESTAMP, true, Long.MAX_VALUE))
+                .fee(new TransactionAmount(quantity(json, FEE, true, Long.MAX_VALUE)))
+                .chainId((int) quantity(json, CHAIN_ID, false, Integer.MAX_VALUE))
+                .nonce(quantity(json, NONCE, false, Long.MAX_VALUE))
                 .to(PublicAddress.of(json.getString(TO)));
 
+            var kind = rhizome.core.transaction.TransactionKind.TRANSFER;
             if (json.has(KIND)) {
-                byte[] data = rhizome.core.common.Utils.hexStringToByteArray(json.optString(DATA, ""));
+                // Cheapest first: the kind, the gas fields and the raw payload string are judged
+                // before the payload (up to 128 KiB of hex) is decoded, so a body that is going to
+                // be refused costs no allocation.
+                kind = rhizome.core.transaction.TransactionKind.valueOf(json.getString(KIND));
+                long gasLimit = quantity(json, GAS_LIMIT, false, Long.MAX_VALUE);
+                long gasPrice = quantity(json, GAS_PRICE, false, Long.MAX_VALUE);
+                String hex = json.optString(DATA, "");
+                // Canonicality parity with the wire: a transfer's wire form and signed preimage hold
+                // no data or gas, so a JSON body that names the kind and adds them smuggles unsigned
+                // bytes the pool would retain (a third party can graft them onto someone else's
+                // signed transfer without breaking its signature). Zero values are what an absent
+                // field decodes to, so only a payload is refused.
+                if (!kind.hasPayload() && (!hex.isEmpty() || gasLimit != 0 || gasPrice != 0)) {
+                    throw new IllegalArgumentException("a " + kind + " carries no data or gas: data "
+                        + hex.length() + " hex digits, gasLimit " + gasLimit + ", gasPrice " + gasPrice);
+                }
                 // Canonicality parity with TransactionDto.readFrom (audit F5): the payload cap the
                 // binary codec enforces on the wire must hold on the JSON path too, so a JSON-sourced
-                // transaction cannot smuggle a payload a binary peer would have rejected.
-                if (data.length > TransactionDto.MAX_DATA) {
-                    throw new IllegalArgumentException("contract data length out of range: " + data.length);
+                // transaction cannot smuggle a payload a binary peer would have rejected. Two hex
+                // digits per byte, so the cap is exact on the string before it is decoded.
+                if (hex.length() > 2 * TransactionDto.MAX_DATA) {
+                    throw new IllegalArgumentException(
+                        "contract data length out of range: " + hex.length() / 2);
                 }
-                builder.kind(rhizome.core.transaction.TransactionKind.valueOf(json.getString(KIND)))
-                    .gasLimit(json.optLong(GAS_LIMIT, 0))
-                    .gasPrice(json.optLong(GAS_PRICE, 0))
+                byte[] data = rhizome.core.common.Utils.hexStringToByteArray(hex);
+                builder.kind(kind)
+                    .gasLimit(gasLimit)
+                    .gasPrice(gasPrice)
                     .data(data);
             }
 
         
             if (json.getString("from").isEmpty()) {
-                builder.amount(new TransactionAmount(json.getLong(AMOUNT)))
+                builder.amount(new TransactionAmount(quantity(json, AMOUNT, true, Long.MAX_VALUE)))
                     .isTransactionFee(true);
             } else {
                 // Scheme agility on the JSON path, with the same canonicality parity the payload cap
@@ -396,9 +416,16 @@ public sealed interface Transaction permits TransactionImpl {
                     throw new IllegalArgumentException(scheme + " requires a "
                         + scheme.commitmentBytes() + "-byte post-quantum commitment, got " + commitment.length);
                 }
+                // Same rule as TransactionDto.readFrom: rent collection is self-authorized, so a
+                // non-default scheme (and the commitment it carries) is pure wire malleability.
+                if (kind == rhizome.core.transaction.TransactionKind.BOX_COLLECT
+                        && scheme != rhizome.crypto.SignatureScheme.ED25519) {
+                    throw new IllegalArgumentException("self-authorized transaction must use "
+                        + rhizome.crypto.SignatureScheme.ED25519 + ", got " + scheme);
+                }
                 builder.from(PublicAddress.of(json.getString(FROM)))
                     .signature(TransactionSignature.of(json.getString(SIGNATURE)))
-                    .amount(new TransactionAmount(json.getLong(AMOUNT)))
+                    .amount(new TransactionAmount(quantity(json, AMOUNT, true, Long.MAX_VALUE)))
                     .isTransactionFee(false)
                     .scheme(scheme)
                     .pqCommitment(commitment)
@@ -406,6 +433,37 @@ public sealed interface Transaction permits TransactionImpl {
             }
             
             return builder.build();
+        }
+
+        /**
+         * Reads one quantity strictly: a JSON integer or a decimal string, in {@code [0, max]}, and
+         * nothing else. org.json's {@code getLong}/{@code optLong} would wrap a decimal above
+         * {@code Long.MAX_VALUE} (a {@code BigInteger} narrowed by {@code longValue()}) and read a
+         * non-numeric string as the default, so the node would load a value other than the one the
+         * sender signed. {@code String.valueOf} renders every integer type as its plain decimal, and
+         * a float, boolean, null, array or object never renders as plain digits, so one digit check
+         * refuses them all (a signed value too: no quantity here is negative). An absent optional
+         * key is zero; an absent required key is the usual {@code JSONException}.
+         */
+        private static long quantity(JSONObject json, String key, boolean required, long max) {
+            Object raw = required ? json.get(key) : json.opt(key);
+            if (raw == null) {
+                return 0;
+            }
+            String text = String.valueOf(raw);
+            if (!DECIMAL.matcher(text).matches()) {
+                throw new IllegalArgumentException(key + " must be a non-negative integer, a JSON number or a decimal string");
+            }
+            long value;
+            try {
+                value = Long.parseLong(text); // all digits, so this only fails past Long.MAX_VALUE
+            } catch (NumberFormatException overflow) {
+                throw new IllegalArgumentException(key + " out of range, at most " + max, overflow);
+            }
+            if (value > max) {
+                throw new IllegalArgumentException(key + " out of range, at most " + max);
+            }
+            return value;
         }
 
         /**

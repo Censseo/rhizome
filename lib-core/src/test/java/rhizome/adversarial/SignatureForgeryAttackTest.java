@@ -21,9 +21,9 @@ import rhizome.core.transaction.TransactionSignature;
  * Attacks that try to move value without the owner's key (SIG family — see docs/adversarial/spec.md).
  *
  * <p>Ed25519 signatures are malleable: {@code (R, S)} and {@code (R, S + L)} (L the group order)
- * encode the same mathematical signature over the same message. Pandanite keyed its anti-replay
- * set on a hash that <em>included</em> the signature, so malleating S produced a second identity for
- * the same authorised spend and the transaction executed twice (WHITEPAPER §4.6, upstream #37).
+ * encode the same mathematical signature over the same message. An anti-replay
+ * set keyed on a hash that <em>includes</em> the signature lets malleating S produce a second identity for
+ * the same authorised spend, so the transaction executes twice (WHITEPAPER §4.6).
  *
  * <p>Rhizome closes that with two independent properties, both pinned here: the signature is range-
  * checked so the malleated form does not verify at all, and — the load-bearing half — transaction

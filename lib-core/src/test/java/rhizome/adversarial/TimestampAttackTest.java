@@ -8,6 +8,7 @@ import java.util.List;
 
 import org.junit.jupiter.api.Test;
 
+import rhizome.core.blockchain.ChainEngineTestAccess;
 import rhizome.core.blockchain.DifficultyAdjustment;
 import rhizome.core.blockchain.NetworkParameters;
 import rhizome.core.mempool.ExecutionStatus;
@@ -17,9 +18,9 @@ import rhizome.core.mempool.ExecutionStatus;
  * families — see docs/adversarial/spec.md).
  *
  * <p>Block timestamps are miner-supplied and unverifiable, so every proof-of-work chain has to
- * decide how much they are allowed to move difficulty. Pandanite bounded "future" by a
- * Sybil-manipulable network median and took its median-time-past over ten blocks, and miners used
- * both to push timestamps forward and reject honest blocks (WHITEPAPER §4.7, upstream #19/#22).
+ * decide how much they are allowed to move difficulty. A design that bounds "future" by a
+ * Sybil-manipulable network median, with a median-time-past over only ten blocks, lets miners use
+ * both to push timestamps forward and reject honest blocks (WHITEPAPER §4.7).
  *
  * <p>Rhizome bounds the future by the <em>local</em> clock and the retarget step by whole bits. The
  * scenarios below attack the two directions a liar can push: forward (pre-mining a branch into the
@@ -119,7 +120,7 @@ class TimestampAttackTest {
         AdversarialChain chain = AdversarialChain.testnet().build();
         chain.extendBy(8);
 
-        long medianTimePast = chain.engine().medianTimePastForTest();
+        long medianTimePast = ChainEngineTestAccess.medianTimePast(chain.engine());
         long parentTimestamp = chain.engine().headerAt(chain.height()).timestamp();
 
         var atMedian = chain.forge();

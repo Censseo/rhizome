@@ -1,6 +1,7 @@
 package rhizome.node;
 
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -11,6 +12,7 @@ import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import rhizome.core.blockchain.BlockProducer;
 import rhizome.core.blockchain.NetworkParameters;
 import rhizome.crypto.PowAlgorithm;
 import rhizome.core.ledger.PublicAddress;
@@ -66,16 +68,7 @@ class PeerDiscoveryTest {
         }
     }
 
-    private static void awaitKnown(RhizomeNode node, List<String> urls, String message)
-            throws InterruptedException {
-        long deadline = System.currentTimeMillis() + 10_000;
-        while (!node.knownPeers().containsAll(urls) && System.currentTimeMillis() < deadline) {
-            Thread.sleep(25);
-        }
-        assertTrue(node.knownPeers().containsAll(urls), message);
-    }
-
-    private RhizomeNode node(String name, int port, List<String> seeds, boolean miner) {
+    private NodeConfig config(String name, int port, List<String> seeds, boolean miner) {
         NodeConfig config = NodeConfig.defaults(FAST, tempDir.resolve(name).toString(), port)
             .withPeers(seeds)
             .withAdvertisedUrl("http://localhost:" + port)
@@ -83,7 +76,43 @@ class PeerDiscoveryTest {
         if (miner) {
             config = config.withMiner(PublicAddress.random()).withBlockIntervalMs(50);
         }
-        return new RhizomeNode(config);
+        return config;
+    }
+
+    private RhizomeNode node(String name, int port, List<String> seeds, boolean miner) {
+        return new RhizomeNode(config(name, port, seeds, miner));
+    }
+
+    /** The peers one node must know, and what to fail with when it does not know them. */
+    private record Expect(RhizomeNode node, List<String> urls, String message) {}
+
+    private static boolean allKnown(Expect... expected) {
+        for (Expect e : expected) {
+            if (!e.node().knownPeers().containsAll(e.urls())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Runs PEX rounds on every node until each one knows the peers it must, or fails at the deadline.
+     * The rounds repeat the way periodic discovery repeats them in production: the admission queue
+     * coalesces duplicate hosts (every node here is on localhost), so an announce that arrives while
+     * another admission for that host is in flight is dropped (see PeerAdmissionQueue), and the next
+     * round delivers it. A fixed number of rounds would turn that drop into a failure.
+     */
+    private static void awaitMesh(Expect... expected) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 10_000;
+        while (!allKnown(expected) && System.currentTimeMillis() < deadline) {
+            for (Expect e : expected) {
+                e.node().discoverRound();
+            }
+            Thread.sleep(100);
+        }
+        for (Expect e : expected) {
+            assertTrue(e.node().knownPeers().containsAll(e.urls()), e.message());
+        }
     }
 
     @Test
@@ -95,33 +124,43 @@ class PeerDiscoveryTest {
         String urlB = "http://localhost:" + portB;
         String urlC = "http://localhost:" + portC;
 
-        // A is the miner seed; B and C only know A.
+        // A is the miner seed; B and C only know A. C's sync period is long, so the first sync round
+        // of C is the one this test drives by hand below. Until that round C is held: it answers every
+        // block A pushes with IS_SYNCING (InitialSyncGate), so only gossip after it can grow C past it.
+        NodeConfig configC = config("c", portC, List.of(urlA), false).toBuilder().syncPeriodMs(600_000L).build();
+
         try (RhizomeNode a = node("a", portA, List.of(), true);
              RhizomeNode b = node("b", portB, List.of(urlA), false);
-             RhizomeNode c = node("c", portC, List.of(urlA), false)) {
+             RhizomeNode c = new RhizomeNode(configC)) {
             a.start();
             b.start();
             c.start();
 
-            // A few PEX rounds propagate the membership through the seed.
-            for (int i = 0; i < 3; i++) {
-                b.discoverRound();
-                c.discoverRound();
-                a.discoverRound();
-            }
+            // Admission is off-loop and probes the candidate's /info first (chain identity), so the
+            // table fills after a PEX round returns: the rounds run until the mesh has formed.
+            awaitMesh(new Expect(a, List.of(urlB, urlC), "A should learn B and C"),
+                new Expect(b, List.of(urlA, urlC), "B should learn A and C"),
+                new Expect(c, List.of(urlA, urlB), "C should learn A and B"));
 
-            // Admission is off-loop and now probes the candidate's /info first (chain identity), so
-            // the table fills a moment after the PEX round returns.
-            awaitKnown(a, List.of(urlB, urlC), "A should learn B and C");
-            awaitKnown(b, List.of(urlA, urlC), "B should learn A and C");
-            awaitKnown(c, List.of(urlA, urlB), "C should learn A and B");
+            // C's first sync round opens its gate. A is stopped for it, so A mines no block that C would
+            // have to refuse: C ends the round exactly level with A.
+            BlockProducer producer = a.runtime().producer();
+            producer.stop();
+            c.syncRound();
+            assertTrue(c.service().initialSyncComplete(), "C's first sync round must open its gate");
+            long synced = c.engine().height();
+            assertEquals(a.engine().height(), synced,
+                "C's first sync round should bring it level with A, which is stopped at " + a.engine().height()
+                    + " (one round covers up to HeaderSynchronizer.MAX_HEADER_WINDOW heights)");
 
-            // A now knows C (learned via discovery) and gossips its blocks there.
+            // A knows C (learned above), so each block A mines from here on is pushed to C, which now
+            // takes it. No further sync round runs, so only gossip can move C past the synced height.
+            producer.start();
             long deadline = System.currentTimeMillis() + 25_000;
-            while (c.engine().height() < 4 && System.currentTimeMillis() < deadline) {
+            while (c.engine().height() <= synced && System.currentTimeMillis() < deadline) {
                 Thread.sleep(30);
             }
-            assertTrue(c.engine().height() >= 4, "mined blocks should reach the discovered node C");
+            assertTrue(c.engine().height() > synced, "a block A mines after C's sync should reach C by gossip");
         }
     }
 }

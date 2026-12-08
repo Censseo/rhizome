@@ -76,20 +76,6 @@ public class TransactionDto {
     private static final byte[] NO_COMMITMENT = new byte[0];
 
     public TransactionDto(
-        TransactionSignature signature,
-        PublicKey signingKey,
-        long timestamp,
-        PublicAddress to,
-        long amount,
-        long fee,
-        boolean isTransactionFee,
-        int chainId,
-        long nonce) {
-        this(SignatureScheme.ED25519, signature, signingKey, NO_COMMITMENT, timestamp, to, amount, fee,
-            isTransactionFee, chainId, nonce, KIND_TRANSFER, 0, 0, new byte[0]);
-    }
-
-    public TransactionDto(
         SignatureScheme scheme,
         TransactionSignature signature,
         PublicKey signingKey,
@@ -178,19 +164,23 @@ public class TransactionDto {
             throw new IllegalArgumentException("non-canonical isTransactionFee byte: " + feeFlag);
         }
         boolean isTransactionFee = feeFlag != 0;
-        // Coinbase and rent collection are minted by the block producer and carry no signature, so
-        // any scheme other than the default would be pure malleability: a free 32-byte commitment
-        // field on an unsigned transaction, changing its wire bytes without changing its meaning.
-        if (isTransactionFee && scheme != SignatureScheme.ED25519) {
-            throw new IllegalArgumentException("self-authorized transaction must use "
-                + SignatureScheme.ED25519 + ", got " + scheme);
-        }
         int chainId = buffer.getInt();
         long nonce = buffer.getLong();
         byte kind = buffer.get();
-        // These bytes are not in the txid hash (TransactionImpl.hash), so any non-zero value on a
-        // self-authorized tx is free relay malleability: coinbase carries no signature and no key,
-        // BOX_COLLECT carries no key (its signature field is likewise unverified).
+        // Coinbase (isTransactionFee) and rent collection (BOX_COLLECT, whose fee flag is clear and
+        // which is therefore recognised by kind) are minted by the block producer and carry no
+        // signature, so any scheme other than the default would be pure malleability: a free 32-byte
+        // commitment field on an unsigned transaction. Neither the scheme nor the commitment is in
+        // the txid or the Merkle leaf, and the derived sender stays the empty address, so the twin
+        // would validate wherever the original does while its stored and served bytes differ per node.
+        if ((isTransactionFee || kind == KIND_BOX_COLLECT) && scheme != SignatureScheme.ED25519) {
+            throw new IllegalArgumentException("self-authorized transaction must use "
+                + SignatureScheme.ED25519 + ", got " + scheme);
+        }
+        // The signing key is in no hash, and neither is the signature of a coinbase, so a non-zero
+        // value there is free relay malleability: both must be zero. The signature of a BOX_COLLECT is
+        // folded into TransactionImpl.hash() and so into the Merkle root. Only the block producer
+        // chooses it and no relay can change it, so it is not checked here.
         if (isTransactionFee && (!isAllZero(rawSignature) || !isAllZero(rawKey))) {
             throw new IllegalArgumentException("coinbase must carry a zero signature and signing key");
         }

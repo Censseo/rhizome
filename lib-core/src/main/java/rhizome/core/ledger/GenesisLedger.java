@@ -7,8 +7,7 @@ import rhizome.core.transaction.TransactionAmount;
 /**
  * Seeds a {@link Ledger} with the genesis allocations carried by a {@link LedgerSnapshot} —
  * the network's shipped default allocation, an operator-supplied file, or an empty snapshot.
- * Not Pandanite-specific: the snapshot may be an explicit, authored allocation (mainnet's
- * genesis today) as readily as an imported one.
+ * The snapshot is an explicit, authored allocation (mainnet's genesis today).
  *
  * <p>Storage-agnostic: it drives any {@link Ledger} implementation through the
  * public {@code createWallet}/{@code deposit} API.

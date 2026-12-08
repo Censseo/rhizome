@@ -52,7 +52,7 @@ exactly on reorg**, including across a restart.
 | `blocks` | block bodies |
 | `headers` | block headers |
 | `txindex` | transaction → height index |
-| `ledger` | native PDN balances |
+| `ledger` | native RHZ balances |
 | `nonces` | per-account next nonce |
 | `uncles` | uncle bookkeeping |
 | `meta` | `height`, `prunedBelow`, `nonceHeight`, `bootstrapInProgress`, `headersBackfilledThrough` |
@@ -69,6 +69,16 @@ rewinds any store found ahead of the chain height back down to it via its per-bl
 (bounded by the reorg window), so the node comes up at **one consistent height** rather than wedging
 on the next block's state-root check.
 
+A failure that stays inside the process does not wait for a reboot. If a store throws between two
+domain commits, or between the domain commits and the block append, the engine reverts every domain
+at the failed height itself — a height a domain never committed reverts as a no-op — so the node is
+left at the pre-block state and the same block can be retried. Only a revert that fails too marks the
+node degraded restart-required, leaving the rewind to boot reconciliation. The producer's stamp dry
+run follows the same rule — including a failure after the executor succeeded, in its state-accumulator
+step — and refuses a candidate that no longer extends the tip before it touches any store, so a stale
+candidate can never rewind the standing block's state. A candidate whose stamp is refused is never mined
+(PERS-09, PERS-12, PERS-13, PERS-14).
+
 ### D-3 — Persisted undo journals and receipts *(implemented)*
 
 Each peripheral store keeps a **per-block undo journal** (each written key's prior value) and, for
@@ -81,6 +91,29 @@ Each store commits its own mutations **and** its undo journal in **one atomic `W
 The SMT is the exception: content-addressed nodes make every historical root resolvable, so state
 reversal is journal-free — reverting a block moves the current root back to the previous block's,
 kept per height (see [state](../state/spec.md)).
+
+**Retention.** Journals, receipts, state roots and the ledger's undo journal are kept for the last
+`maxReorgDepth` heights and pruned from the chain tip on every applied block — except while a reorg
+window is open. A header-synchronised reorg applies up to `MAX_HEADER_WINDOW` (20 000) peer blocks
+above the fork before it decides adoption, and an abandoned exchange must pop every one of them, so
+no tip-indexed prune runs until the window closes (a pruned node's body discard included, see
+[networking](../networking/spec.md)); the first block applied after it catches up in one pass. Undo
+data held during a window is bounded by `MAX_HEADER_WINDOW` heights.
+
+`ChainEngine.popBlock` enforces the other side of that retention: it refuses — an
+`IllegalStateException`, before any store, counter or in-memory view moves, and without marking the
+node degraded — to pop a height whose undo data is gone. "Gone" is read as availability, not as a
+depth from the current tip: the engine remembers the highest cutoff its prunes have run with (set to
+`tip - maxReorgDepth` at boot, raised only by a prune, so it stands still while a window suspends
+them), and independently requires the state root of the height below. The ledger and the state
+domains journal only blocks that mutate, so a missing journal cannot be told from an empty block —
+the cutoff is what says it was dropped. (REORG-18.) The same question is asked up front,
+without popping, by `ChainEngine.canPop(depth)` (availability of the lowest height the run would
+pop), and both synchronizers consult it with the tip-depth bound before their first pop — the
+headers-first path before any header or body is fetched — so a reorg whose pops would cross the
+floor (only possible once the chain has shrunk below an earlier prune, or on a node whose history
+was never held) is refused as `REORG_TOO_DEEP` with the chain, the state root and the captured
+local branch untouched, instead of popping down to the floor and stopping there.
 
 ### D-4 — Crash atomicity and fsync *(implemented)*
 

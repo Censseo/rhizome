@@ -47,7 +47,7 @@ met without giving up the composability of contract tokens for the cases that ne
 - Carries a **minter**, a **symbol** (≤ `maxTokenSymbolBytes` = 16), a **name**
   (≤ `maxTokenNameBytes` = 64), **decimals** (≤ `maxTokenDecimals` = 18), and a current **total
   supply**.
-- Balances are a per-`(token, address)` map held **alongside** the native PDN ledger — not inside
+- Balances are a per-`(token, address)` map held **alongside** the native RHZ ledger — not inside
   boxes.
 
 ### N-2 — Lifecycle *(implemented)*
@@ -63,9 +63,9 @@ Three transaction kinds, **deterministic and gas-free**, paid by the ordinary fe
 There is **no way to mint the same id twice** (the nonce never repeats), so supply is fixed at
 issuance unless the token is later burned.
 
-### N-3 — Token ops move no PDN *(implemented)*
+### N-3 — Token ops move no RHZ *(implemented)*
 
-A token op moves **no PDN**: the token amount lives in the payload and the PDN `amount` field must
+A token op moves **no RHZ**: the token amount lives in the payload and the RHZ `amount` field must
 be **zero**. Only the fee moves, to the miner.
 
 ### N-4 — Reorg-safe balances *(implemented)*
@@ -82,6 +82,13 @@ Minter and holder indexes back:
 - `GET /token_balance` — a holding
 - `GET /tokens?minter=` / `?holder=` — enumeration
 
+A mint amount is chosen by the minter anywhere in `1..2^63-1`, far past the 2^53 a JavaScript `Number`
+holds exactly, so **`totalSupply` and `balance` are decimal strings** on all three routes (`"balance":
+"4611686018427387903"`, never a bare number); `decimals` and `createdHeight` stay numbers. This is a
+deliberate API break made before any integrator existed — see [node-api](../node-api/spec.md) A-18.
+Parse them with `BigInt`, never `Number`. A token transaction itself carries no amount field in its
+JSON: its `amount` is zero and the token quantity is in the hex `data` payload.
+
 Token lifecycle events `token.minted` / `transferred` / `burned` join the log/SSE feed. The wallet
 gains `token-mint` / `token-transfer` / `token-burn` / `token-show` / `token-balance` /
 `token-list`; the dashboard surfaces holdings on the **Wallet** page.
@@ -96,12 +103,15 @@ header. See [state](../state/spec.md).
 
 - Token state must move atomically with its block and reverse exactly on reorg (persisted undo
   journal).
-- A token op's PDN `amount` field must be zero; only the fee moves.
+- A token op's RHZ `amount` field must be zero; only the fee moves.
 - Token ids are derived from `(minter, nonce)` and can never repeat.
 - Secondary indexes (minter, holder) are **recomputed locally** on snapshot import, never
   transferred — an untrusted index cannot be smuggled in.
 - A token transaction is refused at mempool admission below `tokenActivationHeight`, symmetric with
   the executor's gate.
+- A token payload of a length the processor can never apply — a transfer or burn that is not exactly
+  a 32-byte id and an 8-byte amount, a mint past the longest symbol and name — is refused at admission
+  with `TOKEN_PAYLOAD_INVALID` ([transactions](../transactions/spec.md) T-6).
 
 ## Key parameters
 

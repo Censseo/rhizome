@@ -69,6 +69,18 @@ public interface ChainStore {
     }
 
     /**
+     * Suspends ({@code true}) or resumes ({@code false}) the store's own discarding of bodies as
+     * they fall out of its retention window. The engine suspends it for the whole of a reorg
+     * window: the chain may have to be popped back through every block the window applied, and a
+     * pop reads the body of the block it removes, so a body pruned while the window ran would make
+     * the restore fail. The first append after resuming catches up on what was skipped. Archive
+     * stores keep every body and ignore it.
+     */
+    default void deferBodyPruning(boolean deferred) {
+        // Archive stores keep everything; no-op.
+    }
+
+    /**
      * Opens a block commit: ledger writes made until the matching {@link #append} or {@link #pop}
      * are staged and flushed atomically with the block/height, so a crash can never leave the ledger
      * a block ahead of the height (audit S3). Persistent stores that co-locate the ledger override
