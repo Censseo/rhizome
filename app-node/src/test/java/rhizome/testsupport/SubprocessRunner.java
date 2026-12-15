@@ -2,6 +2,7 @@ package rhizome.testsupport;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -10,6 +11,14 @@ import java.util.concurrent.TimeUnit;
 /**
  * Launches an arbitrary {@code main(String[])} class as a genuine, separate {@code java}
  * child process with caller-chosen JVM flags, and waits for it to finish.
+ *
+ * <p><b>Child classpath.</b> {@code rhizome.test.childClasspath} (set by the {@code stageChildClasspath}
+ * task in {@code app-node/build.gradle}, a task-owned copy of the test runtime classpath) when
+ * present; otherwise {@code java.class.path}. The fallback is only for launches outside the
+ * {@code test} task (IDE/JUnit console): under a parallel {@code ./gradlew build} the worker's own
+ * classpath names live {@code build/} outputs that sibling tasks (jar, processResources,
+ * installDist) rewrite concurrently, so a child started mid-test can class-load from a jar being
+ * rewritten and die with {@code NoClassDefFoundError} — the staged copy cannot be touched by them.
  *
  * <p>Exists for the handful of scenarios that need a JVM property genuinely isolated from the
  * one running the test — a specific {@code -Xmx} (this module's Gradle test workers run with a
@@ -40,8 +49,14 @@ public final class SubprocessRunner {
         List<String> command = new ArrayList<>();
         command.add(javaExecutable());
         command.addAll(jvmArgs);
+        // Same GraalVM 25.0.4 first-class-load-from-a-jar workaround the Test tasks carry
+        // (root build.gradle): a spawned child is not a Test task, so it needs the flags itself,
+        // else the child can die on NoClassDefFoundError loading a jar — see that comment.
+        command.add("-XX:+IgnoreUnrecognizedVMOptions");
+        command.add("-XX:+UnlockExperimentalVMOptions");
+        command.add("-XX:-UseJVMCICompiler");
         command.add("-cp");
-        command.add(System.getProperty("java.class.path"));
+        command.add(childClasspath());
         command.add(mainClass);
         command.addAll(programArgs);
 
@@ -76,6 +91,26 @@ public final class SubprocessRunner {
         thread.setDaemon(true);
         thread.start();
         return thread;
+    }
+
+    /**
+     * The staged, test-owned classpath when the build provided one
+     * ({@code rhizome.test.childClasspath}); every entry is verified to exist so a stale staging
+     * fails here with the entry named, not as a child's {@code NoClassDefFoundError}. Falls back
+     * to {@code java.class.path} only when launched outside the {@code test} task.
+     */
+    public static String childClasspath() {
+        String staged = System.getProperty("rhizome.test.childClasspath");
+        if (staged == null || staged.isBlank()) {
+            return System.getProperty("java.class.path");
+        }
+        for (String entry : staged.split(java.io.File.pathSeparator)) {
+            if (!entry.isBlank() && !Files.exists(Path.of(entry))) {
+                throw new IllegalStateException("staged child classpath entry does not exist "
+                    + "(stale stageChildClasspath staging?): " + entry);
+            }
+        }
+        return staged;
     }
 
     private static String javaExecutable() {

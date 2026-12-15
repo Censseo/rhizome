@@ -30,10 +30,17 @@ import java.util.concurrent.TimeUnit;
  * a {@code java -cp <classpath> rhizome.node.RhizomeNode} invocation, real environment variables
  * (not an injected lookup function — see {@code NodeConfig.fromEnv(UnaryOperator)}'s test-only
  * overload, which every other suite uses instead), a real stdout/stderr pair, and a real exit code.
- * The classpath is {@link System#getProperty} {@code "java.class.path"} verbatim: empirically (see
- * this class's test-writing history) the Gradle test worker's own classpath is already an explicit,
- * colon-separated list of real jar/directory paths — not a manifest-jar wrapper — so passing it
- * straight through to a child {@code -cp} resolves identically.
+ * The classpath is the staged, test-owned copy the build hands the worker as
+ * {@code rhizome.test.childClasspath} ({@code stageChildClasspath} in
+ * {@code app-node/build.gradle}) — NOT {@code java.class.path} verbatim. The fallback to
+ * {@code java.class.path} exists only for launches outside the {@code test} task: under a parallel
+ * {@code ./gradlew build} the worker's classpath names live {@code build/} outputs that sibling
+ * tasks (this module's {@code jar}/{@code processResources} staging, a dependency's {@code jar},
+ * {@code installDist}) rewrite while {@code test} is still running, and a child launched mid-test
+ * then class-loads from a jar being rewritten — observed once as a child dying with
+ * {@code NoClassDefFoundError: io/activej/promise/Promise} while the same test run alone passed.
+ * The staged copy is written by a task the {@code test} task depends on and nothing else writes,
+ * so no concurrent task can remove or rewrite it under a child.
  */
 final class ProcessHarness implements AutoCloseable {
 
@@ -237,9 +244,15 @@ final class ProcessHarness implements AutoCloseable {
             Files.createDirectories(dataDir);
 
             String javaExe = javaExecutable();
-            String classpath = System.getProperty("java.class.path");
+            String classpath = rhizome.testsupport.SubprocessRunner.childClasspath();
 
-            ProcessBuilder pb = new ProcessBuilder(javaExe, "-cp", classpath, "rhizome.node.RhizomeNode");
+            // Same GraalVM 25.0.4 first-class-load-from-a-jar workaround the Test tasks carry
+            // (root build.gradle): a spawned child is not a Test task, so it needs the flags
+            // itself, else the child can die on NoClassDefFoundError loading a jar.
+            ProcessBuilder pb = new ProcessBuilder(javaExe,
+                "-XX:+IgnoreUnrecognizedVMOptions", "-XX:+UnlockExperimentalVMOptions",
+                "-XX:-UseJVMCICompiler",
+                "-cp", classpath, "rhizome.node.RhizomeNode");
             pb.environment().put("RHIZOME_DATA", dataDir.toString());
             pb.environment().put("RHIZOME_PORT", String.valueOf(port));
             // Explicit overrides win: applied last, over the two defaults above.

@@ -1266,13 +1266,30 @@ writing a test — a fixture that does not exist, or a decision that has not bee
   (`ProcessHandle.current().info().command()`) rather than assuming `java` is on `PATH`, draining
   stdout/stderr on two independent daemon threads so neither pipe's OS buffer can deadlock a
   `waitFor()`, and polling a raw TCP connect for port liveness -- needed both to prove a port DID
-  open and, negated, that it NEVER did within a bounded window. The classpath passthrough
-  (`System.getProperty("java.class.path")` verbatim as the child's `-cp`) was verified empirically
-  before any scenario was written on top of it: on this toolchain the Gradle test worker's own
-  classpath is already an explicit, colon-separated list of real jar/directory paths, not a
-  manifest-jar wrapper, so passing it straight through resolves identically -- confirmed by
-  launching a real child and watching it bind a port and answer `/block?blockId=1` in under a
-  second. E2E-48 boots three real processes (testnet/no-override, mainnet/no-override,
+  open and, negated, that it NEVER did within a bounded window. The classpath passthrough was
+  verified empirically before any scenario was written on top of it: on this toolchain the Gradle
+  test worker's own classpath is already an explicit, colon-separated list of real jar/directory
+  paths, not a manifest-jar wrapper, so passing it straight through resolves identically --
+  confirmed by launching a real child and watching it bind a port and answer `/block?blockId=1` in
+  under a second. That passthrough was later found to be the one flaky joint in the fixture: the
+  worker's classpath names live `build/` outputs (this module's classes/resources dirs, the
+  project jars under `build/libs`, the `installDist` tree) that sibling tasks with no ordering
+  against `test` rewrite while a full `./gradlew build --max-workers=2` runs, so a child spawned
+  mid-test could class-load from a jar being rewritten and die with
+  `NoClassDefFoundError: io/activej/promise/Promise` (the same class of failure the root
+  `build.gradle` already documents for the test worker itself on GraalVM 25.0.4, whose
+  `-XX:-UseJVMCICompiler` workaround the spawned children — not being Test tasks — never
+  received). The fix is ownership, not a retry: `stageChildClasspath` (app-node/build.gradle)
+  declares the whole test runtime classpath as its input and materialises a private copy under
+  `build/generated/child-classpath` that nothing else writes; every Test task (except the
+  packaged-artifact `releaseSmoke`) depends on it and hands it to the worker as
+  `rhizome.test.childClasspath`, which `ProcessHarness`, `MinimalNodeProcess` and
+  `SubprocessRunner` prefer over `java.class.path` (verifying every staged entry exists, so a
+  stale staging fails naming the entry instead of as a child's `NoClassDefFoundError`), and the
+  children now also carry the same JVMCI flags as the workers. The `java.class.path` fallback
+  remains only for launches outside the `test` task (IDE/JUnit console), where no sibling task
+  exists. `ChildClasspathTest` locks that preference/failure contract.
+  E2E-48 boots three real processes (testnet/no-override, mainnet/no-override,
   mainnet/file-override with a same-total-different-distribution snapshot) and checks the reported
   genesis over each one's real HTTP API, cross-checking the no-override mainnet case against
   `GenesisBlock.build()` recomputed independently in the test JVM from the identical shipped
