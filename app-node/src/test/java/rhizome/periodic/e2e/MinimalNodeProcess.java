@@ -135,8 +135,16 @@ final class MinimalNodeProcess implements AutoCloseable {
         java.util.List<String> command = new java.util.ArrayList<>();
         command.add(javaExecutable());
         command.addAll(java.util.Arrays.asList(jvmArgs));
+        // Same GraalVM 25.0.4 first-class-load-from-a-jar workaround the Test tasks carry
+        // (root build.gradle): a spawned child is not a Test task, so it needs the flags itself.
+        command.add("-XX:+IgnoreUnrecognizedVMOptions");
+        command.add("-XX:+UnlockExperimentalVMOptions");
+        command.add("-XX:-UseJVMCICompiler");
         command.add("-cp");
-        command.add(System.getProperty("java.class.path"));
+        // Staged test-owned classpath (see SubprocessRunner.childClasspath), not java.class.path
+        // verbatim: under a parallel build the worker's own entries are live build/ outputs that
+        // sibling tasks rewrite concurrently.
+        command.add(rhizome.testsupport.SubprocessRunner.childClasspath());
         command.add("rhizome.node.RhizomeNode");
 
         ProcessBuilder pb = new ProcessBuilder(command);

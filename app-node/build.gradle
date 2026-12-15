@@ -220,6 +220,90 @@ def stageBuildInfo = tasks.register('stageBuildInfo') {
 sourceSets.main.resources.srcDir(stagedBuildInfoRoot)
 tasks.named('processResources') { dependsOn stageBuildInfo }
 
+// ---- child-process classpath (owned by the test tasks) ----
+// ProcessHarness / MinimalNodeProcess / SubprocessRunner launch `java -cp ...` children from
+// inside the test JVM. Passing the worker's java.class.path verbatim (the old behaviour) names
+// entries that are LIVE build outputs of tasks with no ordering against `test`: this module's own
+// classes/resources dirs (rewritten by compileJava/processResources — stageDocs and
+// stageContractTemplates deleteDir()+recopy theirs), the project jars of lib-core/lib-net/
+// lib-persistence/lib-vm under their build/libs (rewritten by their `jar` tasks), and the
+// installDist tree. In a full `./gradlew build --max-workers=2` those tasks run CONCURRENTLY with
+// :app-node:test, so a child spawned mid-test can open a jar being rewritten and die with
+// NoClassDefFoundError (observed: io/activej/promise/Promise) even though the same test passes
+// alone — Gradle's task graph gives `test` no happens-before edge against any of those rewrites.
+//
+// stageChildClasspath therefore materialises a private copy of the test runtime classpath under
+// build/generated/child-classpath, with the whole runtimeClasspath declared as its input (so any
+// change re-stages, and every Test task below dependsOn it, so it is complete before a worker
+// starts). Nothing else writes that directory. Each runtimeClasspath entry becomes one staged
+// entry in the same order (a directory copied to its own tree, a jar copied by name), so -cp
+// resolution (first entry wins) is preserved exactly. The staged entries are handed to the worker as the
+// rhizome.test.childClasspath system property, which the three launchers prefer over
+// java.class.path. The staged copy keeps the test runtime classpath (test classes + testFixtures
+// included), so scenarios that launch test-only mains (SnapshotFallbackProbeMain) still resolve.
+def childClasspathRoot = layout.buildDirectory.dir('generated/child-classpath')
+
+def stageChildClasspath = tasks.register('stageChildClasspath') {
+    group = 'verification'
+    description = 'Stages a test-owned copy of the test runtime classpath for child JVMs spawned by tests.'
+
+    def entries = sourceSets.test.runtimeClasspath
+    def outDir = childClasspathRoot
+    inputs.files(entries)
+    outputs.dir(outDir)
+
+    doLast {
+        def dir = outDir.get().asFile
+        dir.deleteDir()
+        def mergedDir = new File(dir, 'dirs')
+        mergedDir.mkdirs()
+        def jarsDir = new File(dir, 'jars')
+        jarsDir.mkdirs()
+        def names = []
+        def seenJarNames = [] as Set
+        // One entry per runtimeClasspath element, in order: a directory entry is copied to its
+        // own tree (no merging — later entries cannot shadow earlier ones), a jar is copied
+        // under its file name (first occurrence wins, matching -cp order).
+        entries.files.each { File src ->
+            if (src.isDirectory()) {
+                def destDir = new File(mergedDir, 'entry-' + entries.files.indexOf(src))
+                destDir.mkdirs()
+                src.eachFileRecurse { File f ->
+                    if (f.isFile()) {
+                        def dest = new File(destDir, src.toPath().relativize(f.toPath()).toString())
+                        dest.parentFile.mkdirs()
+                        dest.bytes = f.bytes
+                    }
+                }
+                names << destDir.absolutePath
+            } else if (src.isFile()) {
+                if (seenJarNames.add(src.name)) {
+                    def dest = new File(jarsDir, src.name)
+                    dest.bytes = src.bytes
+                    names << dest.absolutePath
+                }
+            } else {
+                throw new GradleException('stageChildClasspath: classpath entry is neither file nor directory: ' + src)
+            }
+        }
+        new File(dir, 'classpath.txt').setText(names.join(File.pathSeparator), 'UTF-8')
+    }
+}
+
+// releaseSmoke's black-box journey covers the PACKAGED node, not this classpath.
+tasks.withType(Test).configureEach {
+    if (name != 'releaseSmoke') {
+        dependsOn stageChildClasspath
+        doFirst {
+            def cpFile = childClasspathRoot.map { new File(it.asFile, 'classpath.txt') }.get()
+            if (!cpFile.isFile()) {
+                throw new GradleException('stageChildClasspath did not produce ' + cpFile)
+            }
+            systemProperty 'rhizome.test.childClasspath', cpFile.getText('UTF-8').trim()
+        }
+    }
+}
+
 tasks.named('test') {
     // Use JUnit Platform for unit tests.
     useJUnitPlatform()
