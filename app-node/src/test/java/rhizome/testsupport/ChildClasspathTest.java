@@ -23,14 +23,12 @@ class ChildClasspathTest {
     @TempDir
     Path tempDir;
 
-    private String restore(String key) {
-        String previous = System.getProperty(key);
+    private static void restore(String key, String previous) {
         if (previous == null) {
             System.clearProperty(key);
         } else {
             System.setProperty(key, previous);
         }
-        return previous;
     }
 
     @Test
@@ -43,7 +41,7 @@ class ChildClasspathTest {
             System.setProperty("rhizome.test.childClasspath", staged);
             assertEquals(staged, SubprocessRunner.childClasspath());
         } finally {
-            restore("rhizome.test.childClasspath");
+            restore("rhizome.test.childClasspath", previous);
             assertEquals(previous, System.getProperty("rhizome.test.childClasspath"));
         }
     }
@@ -59,7 +57,7 @@ class ChildClasspathTest {
             assertTrue(thrown.getMessage().contains(missing.toString()),
                 "the failure must name the missing entry, got: " + thrown.getMessage());
         } finally {
-            restore("rhizome.test.childClasspath");
+            restore("rhizome.test.childClasspath", previous);
             assertEquals(previous, System.getProperty("rhizome.test.childClasspath"));
         }
     }
@@ -71,7 +69,7 @@ class ChildClasspathTest {
             System.clearProperty("rhizome.test.childClasspath");
             assertEquals(System.getProperty("java.class.path"), SubprocessRunner.childClasspath());
         } finally {
-            restore("rhizome.test.childClasspath");
+            restore("rhizome.test.childClasspath", previous);
             assertEquals(previous, System.getProperty("rhizome.test.childClasspath"));
         }
     }

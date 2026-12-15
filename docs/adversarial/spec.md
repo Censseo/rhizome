@@ -1288,7 +1288,8 @@ writing a test — a fixture that does not exist, or a decision that has not bee
   stale staging fails naming the entry instead of as a child's `NoClassDefFoundError`), and the
   children now also carry the same JVMCI flags as the workers. The `java.class.path` fallback
   remains only for launches outside the `test` task (IDE/JUnit console), where no sibling task
-  exists. `ChildClasspathTest` locks that preference/failure contract. E2E-48 boots three real processes (testnet/no-override, mainnet/no-override,
+  exists. `ChildClasspathTest` locks that preference/failure contract.
+  E2E-48 boots three real processes (testnet/no-override, mainnet/no-override,
   mainnet/file-override with a same-total-different-distribution snapshot) and checks the reported
   genesis over each one's real HTTP API, cross-checking the no-override mainnet case against
   `GenesisBlock.build()` recomputed independently in the test JVM from the identical shipped

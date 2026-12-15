@@ -236,9 +236,10 @@ tasks.named('processResources') { dependsOn stageBuildInfo }
 // build/generated/child-classpath, with the whole runtimeClasspath declared as its input (so any
 // change re-stages, and every Test task below dependsOn it, so it is complete before a worker
 // starts). Nothing else writes that directory. Each runtimeClasspath entry becomes one staged
-// entry in the same order (a directory copied to its own tree, a jar copied by name), so -cp
-// resolution (first entry wins) is preserved exactly. The staged entries are handed to the worker as the
-// rhizome.test.childClasspath system property, which the three launchers prefer over
+// entry in the same order (a directory copied to its own tree, a jar copied as '<index>-<name>'
+// so same-named jars never collide), so -cp resolution (first entry wins) is preserved exactly.
+// The staged entries are handed to the worker as the rhizome.test.childClasspath system
+// property, which the three launchers prefer over
 // java.class.path. The staged copy keeps the test runtime classpath (test classes + testFixtures
 // included), so scenarios that launch test-only mains (SnapshotFallbackProbeMain) still resolve.
 def childClasspathRoot = layout.buildDirectory.dir('generated/child-classpath')
@@ -260,28 +261,26 @@ def stageChildClasspath = tasks.register('stageChildClasspath') {
         def jarsDir = new File(dir, 'jars')
         jarsDir.mkdirs()
         def names = []
-        def seenJarNames = [] as Set
-        // One entry per runtimeClasspath element, in order: a directory entry is copied to its
-        // own tree (no merging — later entries cannot shadow earlier ones), a jar is copied
-        // under its file name (first occurrence wins, matching -cp order).
-        entries.files.each { File src ->
+        // One staged entry per runtimeClasspath element, in order, so -cp resolution (first entry
+        // wins) is preserved exactly. A directory is copied to its own tree (no merging); a jar is
+        // copied as '<index>-<file name>', so two different jars sharing a file name can never
+        // overwrite or shadow one another.
+        entries.files.eachWithIndex { File src, int index ->
             if (src.isDirectory()) {
-                def destDir = new File(mergedDir, 'entry-' + entries.files.indexOf(src))
+                def destDir = new File(mergedDir, 'entry-' + index)
                 destDir.mkdirs()
                 src.eachFileRecurse { File f ->
                     if (f.isFile()) {
                         def dest = new File(destDir, src.toPath().relativize(f.toPath()).toString())
                         dest.parentFile.mkdirs()
-                        dest.bytes = f.bytes
+                        java.nio.file.Files.copy(f.toPath(), dest.toPath())
                     }
                 }
                 names << destDir.absolutePath
             } else if (src.isFile()) {
-                if (seenJarNames.add(src.name)) {
-                    def dest = new File(jarsDir, src.name)
-                    dest.bytes = src.bytes
-                    names << dest.absolutePath
-                }
+                def dest = new File(jarsDir, index + '-' + src.name)
+                java.nio.file.Files.copy(src.toPath(), dest.toPath())
+                names << dest.absolutePath
             } else {
                 throw new GradleException('stageChildClasspath: classpath entry is neither file nor directory: ' + src)
             }

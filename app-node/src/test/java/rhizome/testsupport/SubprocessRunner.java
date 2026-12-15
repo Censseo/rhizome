@@ -99,7 +99,7 @@ public final class SubprocessRunner {
      * fails here with the entry named, not as a child's {@code NoClassDefFoundError}. Falls back
      * to {@code java.class.path} only when launched outside the {@code test} task.
      */
-    static String childClasspath() {
+    public static String childClasspath() {
         String staged = System.getProperty("rhizome.test.childClasspath");
         if (staged == null || staged.isBlank()) {
             return System.getProperty("java.class.path");
