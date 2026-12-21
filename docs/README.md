@@ -18,6 +18,7 @@ truth: what each area does, what it owns, and which invariants must never regres
 | [boxes](boxes/spec.md) | Data boxes — typed registers, anti-dust deposit, storage rent, scans | `lib-core/box` | Draft |
 | [tokens](tokens/spec.md) | Native fungible assets — mint/transfer/burn with no contract and no gas | `lib-core/token` | Draft |
 | [banknotes](banknotes/spec.md) | Paper bearer notes — irrevocable escrow, NFC-chip redemption, machine attestation | *(none yet)* | Design |
+| [privacy](privacy/spec.md) | Design analysis for an opt-in privacy layer — stealth addresses, then confidential accounts (encrypted balances and amounts) | *(none yet)* | Design |
 | [networking](networking/spec.md) | HTTP p2p, PEX, gossip, ban scoring, headers-first sync, pruning | `lib-net`, `lib-core` sync | Draft |
 | [state](state/spec.md) | Sparse-Merkle state root, light-client proofs, snapshot bootstrap | `lib-core/state` | Draft |
 | [persistence](persistence/spec.md) | RocksDB column families, atomic batches, undo journals | `lib-persistence` | Draft |

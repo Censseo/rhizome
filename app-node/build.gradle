@@ -50,6 +50,7 @@ def docPages = [
     [slug: 'state',        group: 'Protocole',       source: 'docs/state/spec.md'],
     [slug: 'crypto',       group: 'Protocole',       source: 'docs/crypto/spec.md'],
     [slug: 'persistence',  group: 'Protocole',       source: 'docs/persistence/spec.md'],
+    [slug: 'privacy',      group: 'Protocole',       source: 'docs/privacy/spec.md'],
     [slug: 'networking',   group: 'Réseau',          source: 'docs/networking/spec.md'],
     [slug: 'node-api',     group: 'Réseau',          source: 'docs/node-api/spec.md'],
     [slug: 'contracts',    group: 'Applicatif',      source: 'docs/contracts/spec.md'],
