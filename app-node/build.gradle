@@ -53,6 +53,7 @@ def docPages = [
     [slug: 'networking',   group: 'Réseau',          source: 'docs/networking/spec.md'],
     [slug: 'node-api',     group: 'Réseau',          source: 'docs/node-api/spec.md'],
     [slug: 'contracts',    group: 'Applicatif',      source: 'docs/contracts/spec.md'],
+    [slug: 'formal-verification', group: 'Applicatif', source: 'docs/contracts/formal-verification.md'],
     [slug: 'tokens',       group: 'Applicatif',      source: 'docs/tokens/spec.md'],
     [slug: 'banknotes',    group: 'Applicatif',      source: 'docs/banknotes/spec.md'],
     [slug: 'boxes',        group: 'Applicatif',      source: 'docs/boxes/spec.md'],
