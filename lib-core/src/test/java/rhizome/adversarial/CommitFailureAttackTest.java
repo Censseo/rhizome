@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static rhizome.crypto.Crypto.generateKeyPairTyped;
@@ -73,6 +74,8 @@ class CommitFailureAttackTest {
     private boolean faultsAreRefusedWrites;
     /** Whether the injected store faults are JVM errors rather than exceptions. */
     private boolean faultsAreErrors;
+    /** When set, the one object every injected fault throws, as the JVM does once memory is short. */
+    private OutOfMemoryError theOnlyError;
 
     @BeforeEach
     void setUp() {
@@ -365,6 +368,65 @@ class CommitFailureAttackTest {
     }
 
     /**
+     * PERS-12 — The same error OBJECT in the commit and in its unwind. Once memory is short the JVM
+     * throws one preallocated {@code OutOfMemoryError} again and again; attaching it to itself throws,
+     * so the mark that follows was skipped and the node looked healthy with a domain ahead.
+     */
+    @Test
+    void oneErrorObjectInTheCommitAndInItsUnwindStillMarksTheNodeDegraded() {
+        var rig = new DomainRig(new InMemoryLedger());
+        theOnlyError = new OutOfMemoryError("Java heap space");
+        rig.smtGetFails.set(true);
+        rig.boxRevertFails.set(true);
+
+        assertSame(theOnlyError, assertThrows(Throwable.class, () -> engine.addBlock(rig.block)));
+        assertTrue(engine.isDegraded());
+        assertEquals(1, engine.height());
+    }
+
+    /** PERS-12 — The same object once more, when the executor's own commit loop is what failed. */
+    @Test
+    void oneErrorObjectInTheExecutionAndInItsUnwindStillMarksTheNodeDegraded() {
+        var rig = new DomainRig(new InMemoryLedger());
+        theOnlyError = new OutOfMemoryError("Java heap space");
+        rig.tokenCommitFails.set(true);
+        rig.boxRevertFails.set(true);
+
+        assertSame(theOnlyError, assertThrows(Throwable.class, () -> engine.addBlock(rig.block)));
+        assertTrue(engine.isDegraded());
+        assertEquals(1, engine.height());
+    }
+
+    /** PERS-12 — And in the producer's dry run. */
+    @Test
+    void oneErrorObjectInTheDryRunAndInItsUnwindStillMarksTheNodeDegraded() {
+        var rig = new DomainRig(new InMemoryLedger());
+        theOnlyError = new OutOfMemoryError("Java heap space");
+        rig.smtGetFails.set(true);
+        rig.boxRevertFails.set(true);
+
+        assertSame(theOnlyError, assertThrows(Throwable.class, () -> engine.stampStateRoot(rig.block)));
+        assertTrue(engine.isDegraded());
+        assertEquals(1, engine.height());
+    }
+
+    /**
+     * PERS-12 — The same object in the executor and in the clean-up of its own ledger operations:
+     * the caller must still see the JVM error, not an {@code IllegalArgumentException} about it.
+     */
+    @Test
+    void oneErrorObjectInTheExecutorAndInItsCleanUpReachesTheCallerAsItIs() {
+        var ledgerRevertFails = new AtomicBoolean();
+        var rig = new DomainRig(faulty(Ledger.class, new InMemoryLedger(), "revertDeposit", ledgerRevertFails));
+        theOnlyError = new OutOfMemoryError("Java heap space");
+        rig.tokenCommitFails.set(true);
+        ledgerRevertFails.set(true);
+
+        assertSame(theOnlyError, assertThrows(Throwable.class, () -> engine.addBlock(rig.block)));
+        assertEquals(1, engine.height());
+    }
+
+    /**
      * PERS-15 — Fail the write that makes the block's new state nodes durable (a disk that fills
      * up). The flush sat outside the {@code try} that discards the batch, so the batch stayed open
      * and every later block died on "a batch is already open" until a restart, on a node that said
@@ -519,6 +581,9 @@ class CommitFailureAttackTest {
         return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {type},
             (proxy, m, args) -> {
                 if (m.getName().equals(method) && armed.compareAndSet(true, false)) {
+                    if (theOnlyError != null) {
+                        throw theOnlyError;
+                    }
                     throw faultsAreErrors ? new OutOfMemoryError("injected " + method + " failure") : injected(method);
                 }
                 try {

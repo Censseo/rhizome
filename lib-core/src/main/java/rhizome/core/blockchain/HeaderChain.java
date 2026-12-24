@@ -16,13 +16,11 @@ import rhizome.crypto.SHA256Hash;
  * id continuity, hash chaining, proof-of-work, the difficulty recomputed from
  * header timestamps ({@link DifficultyAdjustment}), the median-time-past and
  * min-block-time rules, the future bound, and structural uncle limits. The
- * returned cumulative work is each header's {@code 2^difficulty} — BASE work
- * only, deliberately excluding the committed uncle difficulties: uncle refs
- * cannot be confirmed as real, pooled, eligible orphans until the bodies arrive,
- * so folding their claimed work into the gate would let a cheap branch inflate
- * its proof ~maxUnclesPerBlock× and force a pop/restore on every node (audit M4).
- * Genuine uncle work still decides fork choice authoritatively in the
- * synchronizer's phase-3 GHOST vote, after the bodies validated every ref.
+ * returned work is each header's own {@code 2^difficulty}, the quantity the fork
+ * choice compares ({@link ReorgSupport#wins}). The uncles a header cites are paid
+ * and never counted: their claimed difficulties cannot be confirmed before the
+ * bodies arrive, and counting them would let a cheap branch inflate its proof
+ * ~maxUnclesPerBlock× (audit M4).
  *
  * <p>What is <b>not</b> checked here — and must wait for the bodies in BODY_SYNC —
  * is uncle <em>eligibility</em> (that a referenced uncle is a real, recent,
@@ -168,16 +166,9 @@ public final class HeaderChain {
             if (!header.verifyNonce(params.powAlgorithm(), params.powCostsAt(header.id()))) {
                 return Result.reject(Rejection.INVALID_POW, h);
             }
-            // Validate the uncle references structurally (count, no dups, difficulty in range) but
-            // do NOT fold their claimed work into the total used by the reorg gate. The uncles are
-            // committed in the header preimage yet cannot be confirmed as real, pooled, eligible
-            // orphans until the bodies arrive, so counting them here lets an attacker pad each
-            // header with maxUnclesPerBlock same-difficulty fake uncles and inflate a cheap branch's
-            // claimed work ~3× — passing the gate with ~1/3 honest work and forcing a deep
-            // pop/restore on every node (audit M4, header-sync path). Base work only makes the gate
-            // count only PoW we verified per header; genuine uncle work is still counted
-            // authoritatively later in ChainEngine.addBlock/totalWork, with eligibility proven.
-            if (uncleWork(header, params) == null) {
+            // The uncle references are checked structurally (count, no dups, difficulty in range) and add
+            // nothing to the work: only the PoW verified per header counts (audit M4).
+            if (!UncleBounds.hold(header.uncles(), header.difficulty(), params)) {
                 return Result.reject(Rejection.INVALID_UNCLES, h);
             }
             work = work.add(BlockWork.of(header.difficulty()));
@@ -234,15 +225,6 @@ public final class HeaderChain {
             }
         }
         return difficulty;
-    }
-
-    /**
-     * Structural uncle check + summed committed work, or {@code null} if the references are
-     * malformed. Eligibility against the orphan pool is deferred to full validation — it needs
-     * the bodies. Shared with the engine so header sync and block validation cannot disagree.
-     */
-    private static BigInteger uncleWork(BlockHeader header, NetworkParameters params) {
-        return UncleWeight.structuralWork(header.uncles(), header.difficulty(), params);
     }
 
     /**

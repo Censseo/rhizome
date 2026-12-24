@@ -5,11 +5,13 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
 
+import rhizome.adversarial.AdversarialChain;
 import rhizome.core.block.BlockHeader;
 import rhizome.crypto.Crypto;
 import rhizome.crypto.PowAlgorithm;
@@ -17,9 +19,10 @@ import rhizome.crypto.PowCosts;
 import rhizome.crypto.SHA256Hash;
 
 /**
- * The fork-choice tie-break, written once in {@link ReorgSupport#tipWinsTie}: on an exact work tie
- * the tip with the smaller proof-of-work digest {@code H(hash || nonce)} wins. In-package because
- * the function is package-private — it is the one home of the rule, not a public API.
+ * The fork choice, written once in {@link ReorgSupport#wins}, and its tie-break
+ * ({@link ReorgSupport#tipWinsTie}): more own work wins, and at equal work the tip with the smaller
+ * proof-of-work digest {@code H(hash || nonce)}. In-package because the functions are
+ * package-private — they are the one home of the rule, not a public API.
  */
 class TipTieBreakTest {
 
@@ -109,6 +112,54 @@ class TipTieBreakTest {
     void aTipNeverBeatsItself() {
         BlockHeader tip = headerWithNonce(3);
         assertFalse(ReorgSupport.tipWinsTie(SHA, tip, tip));
+    }
+
+    @Test
+    void theForkChoiceReadsOwnWorkThenTheDigestAndNamesOneWinner() {
+        BlockHeader a = headerWithNonce(1);
+        BlockHeader b = headerWithNonce(2);
+        BlockHeader small = ReorgSupport.tipWinsTie(SHA, a, b) ? a : b;
+        BlockHeader large = small == a ? b : a;
+        assertBeats(11, large, 10, small, "one more unit of work wins against the better digest");
+        assertBeats(11, small, 10, large, "and with it");
+        assertBeats(10, small, 10, large, "at equal work the digest decides");
+        BigInteger ten = BigInteger.TEN;
+        assertFalse(ReorgSupport.wins(SHA, ten, small, ten, small), "a branch does not beat itself");
+    }
+
+    /** {@code winner} beats {@code loser} and not the other way round: both nodes read one verdict. */
+    private static void assertBeats(long work, BlockHeader winner, long otherWork, BlockHeader loser, String why) {
+        BigInteger w = BigInteger.valueOf(work);
+        BigInteger o = BigInteger.valueOf(otherWork);
+        assertTrue(ReorgSupport.wins(SHA, w, winner, o, loser), why);
+        assertFalse(ReorgSupport.wins(SHA, o, loser, w, winner), why + ", asked from the other side");
+    }
+
+    @Test
+    void theGateWeighsOurOwnBranchFromTheForkUp() {
+        AdversarialChain chain = AdversarialChain.testnet().build();
+        chain.extendBy(5);
+        ChainEngine engine = chain.engine();
+        SHA256Hash ours = digest(chain.params(), engine.tipHeader());
+        BlockHeader better = null;
+        BlockHeader worse = null;
+        for (long i = 0; better == null || worse == null; i++) {
+            BlockHeader candidate = headerWithNonce(i);
+            if (smaller(digest(chain.params(), candidate), ours)) {
+                better = candidate;
+            } else {
+                worse = candidate;
+            }
+        }
+        BigInteger threeBlocks = ReorgSupport.localWorkAboveFork(engine, 3);
+        assertEquals(BigInteger.TWO.pow(chain.engine().headerAt(6).difficulty()).multiply(BigInteger.valueOf(3)), threeBlocks);
+        BigInteger more = threeBlocks.add(BigInteger.ONE);
+        BigInteger less = threeBlocks.subtract(BigInteger.ONE);
+        assertTrue(ReorgSupport.headersWin(engine, 3, more, worse), "one unit more");
+        assertFalse(ReorgSupport.headersWin(engine, 3, less, better), "one unit less");
+        assertTrue(ReorgSupport.headersWin(engine, 3, threeBlocks, better), "equal, and the better digest");
+        assertFalse(ReorgSupport.headersWin(engine, 3, threeBlocks, worse), "equal, and the worse one");
+        assertTrue(ReorgSupport.headersWin(engine, engine.height(), BigInteger.ONE, worse), "any block extends our tip");
     }
 
     @Test

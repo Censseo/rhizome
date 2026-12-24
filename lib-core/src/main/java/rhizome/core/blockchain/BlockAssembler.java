@@ -68,9 +68,8 @@ public final class BlockAssembler {
             .difficulty(view.difficulty())
             .lastBlockHash(view.tipHash())
             .nonce(SHA256Hash.empty())
-            // Credit valid off-chain siblings as uncles (GHOST): weights the chain
-            // toward the true majority of work when blocks are produced faster than
-            // they propagate.
+            // Cite valid off-chain siblings as uncles (GHOST): their miners are paid part of
+            // the reward an orphaned block would lose. They add nothing to the chain's work.
             .uncles(view.uncles())
             .build();
 

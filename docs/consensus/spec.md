@@ -7,8 +7,8 @@
 ## Overview
 
 Rhizome is a proof-of-work chain with a **5-second block target paced by difficulty** (not by a
-per-block time floor) and a **GHOST-style fork choice** that credits and rewards orphaned (uncle)
-work. It starts from a fresh genesis with the consensus rules corrected from the outset, so that
+per-block time floor), a fork choice that reads **own work, then the digest of the tip**, and
+**uncle rewards** that repay the miners of orphaned blocks. It starts from a fresh genesis with the consensus rules corrected from the outset, so that
 none of the ten catalogued consensus failure modes (§4) is present.
 
 The domain owns everything that decides *whether a block is valid and whether a branch wins*:
@@ -27,7 +27,7 @@ window. It does **not** own what a transaction means once a block is accepted �
 | Block/header model, codecs, hash preimage | [core/block/](../../lib-core/src/main/java/rhizome/core/block/) |
 | Difficulty derivation | [DifficultyAdjustment.java](../../lib-core/src/main/java/rhizome/core/blockchain/DifficultyAdjustment.java) |
 | Order-preserving Merkle tree | [MerkleTree.java](../../lib-core/src/main/java/rhizome/core/merkletree/MerkleTree.java) |
-| Uncles / orphan pool / GHOST weighting | [OrphanPool.java](../../lib-core/src/main/java/rhizome/core/blockchain/OrphanPool.java), [UncleRef.java](../../lib-core/src/main/java/rhizome/core/block/UncleRef.java) |
+| Uncles / orphan pool | [OrphanPool.java](../../lib-core/src/main/java/rhizome/core/blockchain/OrphanPool.java), [UncleRef.java](../../lib-core/src/main/java/rhizome/core/block/UncleRef.java) |
 | Block production & assembly | [BlockProducer.java](../../lib-core/src/main/java/rhizome/core/blockchain/BlockProducer.java), [BlockAssembler.java](../../lib-core/src/main/java/rhizome/core/blockchain/BlockAssembler.java), [Miner.java](../../lib-core/src/main/java/rhizome/core/blockchain/Miner.java) |
 | Network constants & miner-voted params | [NetworkParameters.java](../../lib-core/src/main/java/rhizome/core/blockchain/NetworkParameters.java), [VoteableParams.java](../../lib-core/src/main/java/rhizome/core/blockchain/VoteableParams.java) |
 | Emission schedule — curve generation & evaluation, per-block issuance | [EmissionCurve.java](../../lib-core/src/main/java/rhizome/core/blockchain/EmissionCurve.java), [Issuance.java](../../lib-core/src/main/java/rhizome/core/blockchain/Issuance.java) |
@@ -130,11 +130,12 @@ difficulty pins near `minDifficulty` regardless of real hashrate, collapsing PoW
   cannot drag the chain's notion of past time.
 - Future is bounded by the **local clock**, not a Sybil-manipulable network median (§4.7).
 
-### C-6 — GHOST fork choice with uncles *(implemented)*
+### C-6 — Uncles: paid, and without weight in the fork choice *(implemented)*
 
 - **Uncle references** — up to `maxUnclesPerBlock` (2) per block. A reference commits the uncle's
   hash, difficulty *and* miner address; all three checked against the real orphan at admission, so
-  work cannot be inflated and the reward cannot be redirected.
+  the reward can be neither inflated nor redirected.
+- **No weight** — a cited uncle adds nothing to the work of the chain that cites it (C-7).
 - **Orphan pool** — bounded LRU of valid off-chain blocks (PoW-gated), fed from reorg losers and
   from siblings submitted to the node.
 - **Eligibility** — recent (within `uncleMaxDepth` = 7), forks from a recent main-chain block, is
@@ -160,22 +161,24 @@ difficulty pins near `minDifficulty` regardless of real hashrate, collapsing PoW
 
 ### C-7 — Fork choice, finality, and the anti-lying-peer gate *(implemented)*
 
-- Cumulative work is `Σ 2^difficulty` summed as `BigInteger`; a peer's chain is adopted **only if
-  strictly greater**.
-- **Exact ties** — equal base work above the fork and equal uncle-inclusive totals are broken
-  deterministically: the tip with the smaller proof-of-work digest `H(hash ‖ nonce)` (the value the PoW
-  check computes, compared as an unsigned 256-bit number) wins. Not the block hash, which excludes the
-  nonce and could be previewed for free by varying the timestamp. The rule is written once, in
-  `ReorgSupport.tipWinsTie`, and called by the header gate and the GHOST vote of both synchronisers
+- **Own work first** — a chain's work is `Σ 2^difficulty` of its own blocks, summed as `BigInteger`; the
+  branch with more of it wins. The uncles it cites count for nothing.
+- **Then the digest** — at exactly equal work the tip with the smaller proof-of-work digest
+  `H(hash ‖ nonce)` wins (the value the PoW check computes, compared as an unsigned 256-bit number). Not
+  the block hash, which excludes the nonce and could be previewed for free by varying the timestamp
   (WHITEPAPER §3.7, REORG-12).
+- **One function** — `ReorgSupport.wins` holds both steps and is what the gate on headers and the final
+  vote after the bodies ask, in both synchronisers. The verdict reads the headers of the two branches and
+  nothing else, so two nodes that see the same two branches choose the same one (REORG-26).
+- **Named in the ruleset** — `NetworkParameters.canonicalRuleset()` carries the line
+  `forkChoice=ownWork,tipDigest`: a node that chooses by another rule shows another `rulesetVersion`. All
+  the nodes of a network change together ([runbooks](../operations/runbooks.md) RB-07).
 - **Finality window** — a reorg deeper than `maxReorgDepth` (120 blocks, ≈10 min) is refused
   outright, whatever work is claimed.
-- **One work metric, base-only, at the gate** — the "should I look?" prefilter and the "should I
-  adopt?" decision both rank by *own-block* PoW with **no uncle term**. Counting a header's
-  *claimed* uncle work would let a cheaply-mined branch pad each header with in-range fake uncle
-  references and inflate apparent work ~3×, forcing an expensive pop/restore. Genuine uncle (GHOST)
-  work still decides the final fork choice once bodies prove eligibility, and the adopt path is
-  guarded so a reorg can never lower the chain's total work.
+- **One measure of work** — the "should I look?" prefilter, the choice, `/total_work`, `/stats` and
+  `rhizome_total_work` all give the same number, the one the headers prove. Fake uncle references in a
+  header therefore gain nothing. The number a peer reports can turn that peer away and is never what
+  makes a branch win.
 - **No free rollbacks** — a bounded prefix of the peer's branch is fetched and validated
   *statelessly* before any local mutation.
 - **Restore on failure** — if the stateful apply fails, the local chain is restored exactly.
@@ -478,10 +481,10 @@ profile in ~20 existing suites are unaffected.
   round-trip test.
 - No consensus quantity is ever a floating-point comparison. The subsidy is an integer schedule —
   a geometric step function of height, or (C-10) an integer stepped table indexed by the committed
-  supply, generated once and evaluated by `floorDiv` interpolation — and GHOST rewards scale by
+  supply, generated once and evaluated by `floorDiv` interpolation — and uncle rewards scale by
   `>>>` shifts. The curve's generated output is pinned bit-for-bit by a checked-in vector file, so
   a re-implementation that disagrees fails a test rather than forking the chain.
-- Difficulty, median-time, uncle work, vote tallies and the block subsidy read **only**
+- Difficulty, median-time, work, vote tallies and the block subsidy read **only**
   `headerAt(h)`, never bodies (this is what makes pruning and snap-sync possible).
 - **Pinned genesis supply.** A network profile that pins a genesis supply (`genesisSupply !=
   GENESIS_SUPPLY_UNPINNED`) MUST refuse to build or re-verify genesis against a snapshot whose
@@ -546,4 +549,4 @@ profile-scaled floor rather than assume the mainnet value stays out of the way.
 ## References
 
 - `WHITEPAPER.md` §3 (consensus model), §4 (consensus failure modes avoided), §7.1–7.2
-  (invariants, determinism), §9 (GHOST)
+  (invariants, determinism), §9 (uncles)

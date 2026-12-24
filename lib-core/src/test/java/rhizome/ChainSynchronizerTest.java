@@ -309,14 +309,12 @@ class ChainSynchronizerTest {
     }
 
     @Test
-    void keepsAHeavierGhostSubtreeAgainstABaseHeavierPeer() {
-        // GHOST fork choice (§3.7, audit S4). The LOCAL chain is base-lighter but carries uncle work:
-        // height 2 + a height-3 nephew citing two height-2 uncle orphans (base 2 + uncles 2 = 4 units
-        // above genesis). The PEER is a plain 3-block chain (base 3, no uncles). The peer has strictly
-        // more BASE work (3 > 2), so the base-only anti-DoS gate lets it in — but the authoritative
-        // fork choice weights uncle work, and the local SUBTREE (4) is heavier than the peer's (3), so
-        // the peer must be REFUSED and the local chain restored. Before the fix, fork choice was
-        // base-only and the node wrongly abandoned its heavier subtree for the peer.
+    void adoptsAPeerWithMoreOwnWorkOverAHeavierGhostSubtree() {
+        // Fork choice (§3.7, REORG-26): own work decides, uncles never do. The LOCAL chain is height 2
+        // + a height-3 nephew citing two height-2 uncle orphans (two blocks and two uncles above
+        // genesis). The PEER is a plain 3-block chain. Until 2026-12-24 this test pinned the opposite
+        // (audit S4): the local subtree, four units against three, was kept. But the peer refused that
+        // subtree at its own header gate, so neither side ever moved.
         AtomicLong localClock = new AtomicLong(1000);
         ChainEngine local = newEngine();
         mineBlocks(local, PublicAddress.random(), localClock, 1);       // height 2 (canonical)
@@ -324,24 +322,17 @@ class ChainSynchronizerTest {
         BlockImpl u2 = orphanSiblingOfTip(local, localClock, PublicAddress.random());
         assertEquals(ExecutionStatus.SUCCESS,
             local.addBlock(mineNephew(local, localClock, List.of(ref(u1), ref(u2)))));  // height 3 + 2 uncles
-        long localHeightBefore = local.height();
-        SHA256Hash localTipBefore = local.tipHash();
-        BigInteger localTotalBefore = local.totalWork();
 
         AtomicLong peerClock = new AtomicLong(9000);
         ChainEngine peer = newEngine();
-        mineBlocks(peer, PublicAddress.random(), peerClock, 3);          // height 4, base-only
-
-        // Sanity: the peer is base-heavier (would win a longest-base race) but subtree-lighter.
-        assertTrue(peer.totalWork().compareTo(local.baseWork()) > 0, "peer must clear the base-only gate");
-        assertTrue(local.totalWork().compareTo(peer.totalWork()) > 0, "local subtree must be GHOST-heavier");
+        mineBlocks(peer, PublicAddress.random(), peerClock, 3);          // height 4, no uncle
 
         Result result = new ChainSynchronizer(local).syncFrom(new EnginePeer(peer));
 
-        assertEquals(Result.NO_CHANGE, result, "a base-heavier but GHOST-lighter peer must be refused");
-        assertEquals(localHeightBefore, local.height(), "local chain must be intact");
-        assertEquals(localTipBefore, local.tipHash());
-        assertEquals(localTotalBefore, local.totalWork(), "local subtree weight must be exactly restored");
+        assertEquals(Result.REORGED, result, "more own work wins, whatever the uncles add up to");
+        assertEquals(peer.height(), local.height());
+        assertEquals(peer.tipHash(), local.tipHash());
+        assertEquals(peer.totalWork(), local.totalWork());
     }
 
     @Test

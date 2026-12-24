@@ -18,13 +18,13 @@ import rhizome.crypto.SHA256Hash;
  * The local-side mechanics of a reorg, shared by both synchronizers.
  *
  * <p>Both paths run the same sequence against the local chain: capture the branch above the
- * fork together with the GHOST total and the tip — the three facts the later fork-choice
- * comparison and a failed reorg's restore need — then pop to the fork; apply the peer branch;
+ * fork together with the chain's work and the tip — the facts the later fork-choice comparison
+ * and a failed reorg's restore need — then pop to the fork; apply the peer branch;
  * and either adopt it or restore the captured branch exactly. The copies drifted on exactly
  * the detail that matters: the header path once captured its tip outside the view that
- * popped, so a raced producer block made the GHOST tiebreak compare against a tip that no
- * longer existed. One capture-and-pop, one restore, one local-work fold — and one tie-break
- * ({@link #tipWinsTie}), which both gates and both GHOST votes of both synchronizers call.
+ * popped, so a raced producer block made the tie-break compare against a tip that no longer
+ * existed. One capture-and-pop, one restore, one local-work fold — and one fork choice
+ * ({@link #wins}), which the header gate and the final vote of both synchronizers call.
  *
  * <p>All calls run inside the caller's {@code withConsistentView}, so capture and pop are
  * atomic with each other and restore cannot race a producer/submit add.
@@ -43,6 +43,33 @@ final class ReorgSupport {
     record LocalBranch(BigInteger totalWork, BlockHeader tip, List<Block> blocks, RestoreProof proof) {}
 
     /**
+     * The fork choice, written once (REORG-26): the branch with more own work wins; at equal own work,
+     * the one whose tip has the smaller proof-of-work digest ({@link #tipWinsTie}). Own work is
+     * {@code 2^difficulty} summed over the blocks of the branch, both sides from the same height. The
+     * uncles a branch cites are paid and never counted here: while they counted in one comparison and
+     * not in another, two nodes could each refuse the other's branch for good.
+     *
+     * <p>Every node reads these two facts the same way from the same headers, and of two branches with
+     * different tips exactly one wins, whichever side is asked. So two nodes that see the same two
+     * branches choose the same one.
+     */
+    static boolean wins(NetworkParameters params, BigInteger work, BlockHeader tip,
+                        BigInteger otherWork, BlockHeader otherTip) {
+        int byWork = work.compareTo(otherWork);
+        return byWork > 0 || (byWork == 0 && tipWinsTie(params, tip, otherTip));
+    }
+
+    /**
+     * The header gate of both paths: whether validated headers of a peer's branch, {@code provenWork}
+     * above {@code forkHeight} and ending on {@code branchTip}, win against our own branch above it.
+     * Asked before one body is fetched or one block popped, and only on work the headers proved.
+     */
+    static boolean headersWin(ChainEngine engine, long forkHeight, BigInteger provenWork, BlockHeader branchTip) {
+        return engine.withConsistentView(() -> wins(engine.params(), provenWork, branchTip,
+            localWorkAboveFork(engine, forkHeight), engine.tipHeader()));
+    }
+
+    /**
      * Whether a reorg to {@code forkHeight} must be refused as {@code REORG_TOO_DEEP}: the local
      * branch above it is deeper than the finality window, or its pops could not all be done because
      * the undo data of the lowest of them is gone ({@link ChainEngine#canPop}) — a tip that has
@@ -57,9 +84,9 @@ final class ReorgSupport {
     }
 
     /**
-     * Captures the local branch above {@code forkHeight} — uncle-inclusive total, tip, the blocks
+     * Captures the local branch above {@code forkHeight} — the chain's work, tip, the blocks
      * themselves, and the restore proof (their proven nonces and the bodies of the uncles they cite)
-     * — then pops to the fork. The capture must precede the pop: once the blocks are gone, the total
+     * — then pops to the fork. The capture must precede the pop: once the blocks are gone, the work
      * and tip they carried cannot be re-read, the store has dropped their uncle bodies, and a failed
      * reorg must restore all of it exactly.
      *
@@ -69,11 +96,9 @@ final class ReorgSupport {
      * under {@code maxUncleBodyBytes}, and only for the length of the reorg attempt.
      */
     static LocalBranch captureAndPop(ChainEngine engine, long forkHeight) {
-        // Uncle-inclusive chain weight before we touch anything — the authoritative GHOST metric (§3.7).
+        // Work and tip are what the final vote compares (see wins). Both are captured atomically with
+        // the pop, not read later, when the producer could have raced past them.
         BigInteger total = engine.totalWork();
-        // The tip is captured alongside the total: the GHOST vote breaks an exact-total tie by
-        // comparing tips (see tipWinsTie), and it must compare the state as it was atomically
-        // with the pop, not a tip that the producer raced past.
         BlockHeader tip = engine.tipHeader();
         List<Block> branch = new ArrayList<>();
         Map<SHA256Hash, SHA256Hash> provenNonces = new HashMap<>();
@@ -154,12 +179,9 @@ final class ReorgSupport {
     }
 
     /**
-     * Local PoW above the fork, base work only — the symmetric counterpart of the branch total
-     * {@link HeaderChain#validate} returns (each block's own {@code 2^difficulty}, deliberately NOT
-     * the uncle work, audit M4: committed uncle refs are unverified at this stateless stage, so
-     * counting them would let a cheap branch inflate its claimed work ~3× and force a pop/restore
-     * cycle before the fakes are rejected). Read from HEADERS, not bodies (audit F4), so a pruned
-     * node whose fork sits below the watermark answers the gate instead of throwing.
+     * Our own work above the fork — the counterpart of the branch work {@link HeaderChain#validate}
+     * returns: each block's own {@code 2^difficulty}, no uncle. Read from HEADERS, not bodies (audit
+     * F4), so a pruned node whose fork sits below the watermark answers the gate instead of throwing.
      */
     static BigInteger localWorkAboveFork(ChainEngine engine, long forkHeight) {
         BigInteger work = BigInteger.ZERO;
@@ -170,10 +192,9 @@ final class ReorgSupport {
     }
 
     /**
-     * The fork-choice tie-break for an EXACT tie — equal base work above the fork and equal
-     * uncle-inclusive totals — written once for every place that breaks one: the candidate tip
-     * wins iff its proof-of-work digest {@code H(hash || nonce)} is the smaller, compared as an
-     * unsigned 256-bit value. Equal digests (the same header) never win.
+     * The second step of the fork choice ({@link #wins}), for two branches of equal own work: the
+     * candidate tip wins iff its proof-of-work digest {@code H(hash || nonce)} is the smaller, compared
+     * as an unsigned 256-bit value. Equal digests (the same header) never win.
      *
      * <p>The key is the digest, not {@code hash()}: the hash excludes the nonce, so a miner can
      * vary a free header field (the timestamp), compute the hash of every variant without any

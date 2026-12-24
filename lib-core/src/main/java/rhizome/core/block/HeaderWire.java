@@ -140,8 +140,8 @@ public final class HeaderWire {
     public static UncleRef readUncle(ByteBuffer buffer) {
         SHA256Hash hash = SHA256Hash.of(BinaryIO.getFixed(buffer, SHA256Hash.SIZE));
         int difficulty = buffer.getInt();
-        // Folded into BigInteger.TWO.pow(difficulty) by the uncle work sums, so an unbounded or
-        // negative wire int would OOM or throw there, before any consensus check runs.
+        // Compared and subtracted by the reward scaling, so an unbounded or negative wire int is
+        // refused here, before any consensus check runs.
         if (difficulty < 0 || difficulty > Constants.MAX_DIFFICULTY) {
             throw new IllegalArgumentException("uncleDifficulty out of range: " + difficulty);
         }

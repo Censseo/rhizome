@@ -132,7 +132,6 @@ class DegradedBarrierTest {
         assertEquals(control.height(), torn.height());
         assertEquals(control.tipHash(), torn.tipHash());
         assertEquals(control.totalWork(), torn.totalWork());
-        assertEquals(control.baseWork(), torn.baseWork());
         assertEquals(control.difficulty(), torn.difficulty());
         assertEquals(control.medianTimePastForTest(), torn.medianTimePastForTest());
         assertTrue(torn.isDegraded());

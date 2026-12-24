@@ -533,7 +533,7 @@ public final class Executor {
             try {
                 abort(domains, ledger, applied, BALANCE_OVERFLOW);
             } catch (RuntimeException | Error cleanupFailure) {
-                fatal.addSuppressed(cleanupFailure);
+                Failures.attach(fatal, cleanupFailure);
             }
             throw fatal;
         }

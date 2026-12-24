@@ -34,11 +34,12 @@ import rhizome.crypto.SHA256Hash;
  *
  * <p>The 2014 Eyal &amp; Sirer result does not transfer to this chain unmodified: Rhizome pays
  * GHOST uncle rewards (half a block reward to an orphaned block's own miner), so "an orphaned
- * block is a total loss" — the paper's central assumption — does not hold here, and the branch a
- * withheld block competes on (base-only work) is deliberately not the same quantity uncle rewards
- * are paid from (uncle-inclusive totals). {@link SelfishMiningModel} measures the actual advantage
- * on this chain's real rules directly, through the real consensus code, rather than assuming the
- * paper's numbers apply.
+ * block is a total loss" — the paper's central assumption — does not hold here. Those uncles are
+ * paid and add nothing to the work a branch competes with. {@link SelfishMiningModel} measures the
+ * actual advantage on this chain's real rules directly, through the real consensus code, rather than
+ * assuming the paper's numbers apply. Its attacker is the paper's: it neither reads the digest of the
+ * block it has just found nor cites the public ones, so a size at which it loses here is not a size at
+ * which hiding blocks never pays (REORG-11).
  */
 class SelfishMiningAttackTest {
 
@@ -183,7 +184,7 @@ class SelfishMiningAttackTest {
         assertEquals(first.reorgs(), second.reorgs());
     }
 
-    // ---- REORG-11: the attack, on both sides of its threshold ----
+    // ---- REORG-11: the attack with this one strategy, for a large miner and for a small one ----
 
     private static final long[] SEEDS = {1L, 2L, 3L, 4L, 5L};
     /** The GHOST comparison averages more realisations: its mean shrink is small (about 0.02). */
@@ -219,10 +220,10 @@ class SelfishMiningAttackTest {
     }
 
     /**
-     * REORG-11 — the other side of the boundary: at 10% of the hash rate, withholding blocks
-     * strictly COSTS the attacker revenue rather than earning it. Without this, Test 3 alone could
-     * be satisfied by a model that simply always favours the attacker regardless of alpha, which
-     * would prove nothing about a hash-rate THRESHOLD existing at all.
+     * REORG-11 — the control on the model: at 10% of the hash rate, withholding blocks with this one
+     * strategy strictly COSTS the attacker revenue rather than earning it. Without this, Test 3 alone
+     * could be satisfied by a model that simply always favours the attacker regardless of alpha. It is
+     * not a bound on the attack: a miner that reads its digests can choose a better strategy.
      */
     @Test
     void withholdingBlocksCostsATenPercentMinerMoreThanItEarns() {

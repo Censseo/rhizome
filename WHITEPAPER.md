@@ -25,9 +25,8 @@ Four goals drive the design:
    escape its sandbox (§5).
 3. **Pufferfish2 proof of work** — from genesis, no SHA-256 phase and no algorithm
    switch, ported in pure Java and validated bit-for-bit against a C reference.
-4. **Fast, safe cadence** — a 5-second block target paced by difficulty (§3.4), with a
-   GHOST-style fork choice (§9) that credits and rewards orphaned (uncle) work, making
-   the fast cadence safe against the orphaning a naïve longest chain suffers.
+4. **Fast cadence** — a 5-second block target paced by difficulty (§3.4), slow enough that few
+   blocks are orphaned, with uncle rewards (§9) that repay the miners of those that are.
 
 The node is functional and covered by **531 tests**: consensus, the WASM contract VM
 and its persistence, execution, storage, mempool, HTTP API, block production, P2P
@@ -162,9 +161,10 @@ each block cost real work, so outpacing the chain requires majority hashrate. Th
 side is honest: at a fast average the block-time distribution is Poisson (bursts and
 gaps), and propagation is the binding constraint — see §6.3. **Why 5 s and not 1 s**: at
 ~200 ms real-world propagation, a 1-second target orphans ≈18% of honest blocks
-(`1 − e^(−0.2)`) versus ≈4% at 5 seconds. GHOST (§9) credits orphaned work either way,
-but a high steady orphan rate still favours a selfish miner — whose private chain never
-races itself — and multiplies bandwidth and storage. Five seconds keeps near-instant UX
+(`1 − e^(−0.2)`) versus ≈4% at 5 seconds. Uncle rewards (§9) repay the miners of orphans
+either way, but an orphan adds nothing to the weight of its chain (§3.7): a high steady orphan
+rate favours a selfish miner — whose private chain never races itself — and multiplies
+bandwidth and storage. Five seconds keeps near-instant UX
 with a comfortable margin; one second becomes viable once compact-block relay exists.
 
 The future bound is kept tight (`maxFutureBlockTime = 15 s`, ≈3 blocks) because divided
@@ -212,38 +212,55 @@ content-hash deduplication.
 
 ### 3.7 Fork choice and finality
 
-Fork choice is objective: a peer's chain is adopted **only if its cumulative work is
-strictly greater** (2^difficulty per block, summed as `BigInteger`), with one explicit
-tiebreak for the case "strictly greater" cannot decide. A chain without such a rule
-forks repeatedly.
+Fork choice is objective and reads two things, in this order:
 
-**Deterministic tiebreak on an exact tie.** Strict comparison alone leaves an *exact* tie —
-equal base work above the fork **and** equal uncle-inclusive totals — permanently unresolved,
-because both sides refuse to move. That is not a corner case: two branches at the same height
-and difficulty tie by construction, so every ordinary one-block race between miners is one,
-and with a difficulty floor two equal-rate camps can hold the tie indefinitely (measured in
-the local-testnet campaign: camps split for hours, and past the finality window the loser
-could never rejoin at all). On an exact tie the branch whose **tip has the smaller
-proof-of-work digest** `H(hash ‖ nonce)` — the value the PoW check itself computes, compared as
-an unsigned 256-bit number — wins. Every node computes the same verdict from data both already
-hold, so the camps converge in a single round and the outcome cannot oscillate — the winner is
-canonical everywhere afterwards, and a re-sync is a quiet no-op. The key is the digest and not
-the block hash on purpose: the hash excludes the nonce, so a miner could vary the timestamp,
-preview the hash of every variant for free, keep the smallest and solve a single nonce, choosing
-the outcome of the race for the price of one block. A candidate's digest is known only once its
-nonce is solved, so each look at the key costs a full proof of work against a fair coin — two
-solves for at most half a block reward, which is not worth grinding. The comparison is written
-once (`ReorgSupport.tipWinsTie`) and serves both the header gate and the GHOST vote of both
-synchronisation paths. Two consequences are deliberate:
+1. **Own work.** The branch whose own blocks carry more work wins (`2^difficulty` per block, summed
+   as `BigInteger`). The uncles a branch cites are paid (§9) and count for nothing here.
+2. **The digest of the tip.** At exactly equal work, the branch whose tip has the smaller
+   proof-of-work digest wins.
 
-- The tiebreak is applied at the header gate on the peer's *self-reported* total and again,
-  authoritatively, after the bodies apply, on *validated* work — so it never widens what a
-  lying peer can force. Only a branch that is exactly equal on real PoW reaches it, which is
-  the same bar as the base-work gate itself.
-- It costs a reorg on the losing side of every tie, including one the node itself just mined.
-  That is the price of converging in one round instead of waiting for the next block to break
-  the tie, and it is bounded: a tie is depth-1 in the common case, and the replaced blocks are
-  kept as orphans, so their work is still credited through GHOST (§9).
+Every node computes the verdict from the headers of the two branches alone, so **two nodes that see
+the same two branches always choose the same one**. The rule is written once (`ReorgSupport.wins`)
+and is asked at every step that chooses: the gate on headers and the final vote once the bodies have
+applied, on both synchronisation paths.
+
+**Why uncles do not count.** A rule that also weighs uncles needs the bodies to know which citations
+are genuine, so a gate on headers and a vote on bodies end up ranking by two measures, and nothing
+makes the two agree: a branch longer by one block and a branch that cites three uncles refused each
+other at every round. In 400 random trials the earlier rule, which weighed uncles, left two nodes on
+different branches 85 times; this rule never did. Weighing uncles also hands races to the miner that
+hides its blocks, since it can cite the public block it races against and carry its work. The price of
+leaving them out: orphaned work does not defend the chain, so a private chain needs a little less than
+half of the hash rate to outgrow the public one.
+
+**Why the digest, on an exact tie.** Without a second step an exact tie is never resolved, because
+both sides refuse to move. That is not a corner case: two branches at the same height and difficulty
+tie by construction, so every ordinary one-block race between miners is one, and with a difficulty
+floor two equal-rate camps can hold the tie indefinitely (measured in the local-testnet campaign:
+camps split for hours, and past the finality window the loser could never rejoin at all). The digest
+is `H(hash ‖ nonce)`, the value the PoW check itself computes, compared as an unsigned 256-bit
+number. Both nodes already hold it, so the camps converge in a single round and the outcome cannot
+oscillate — the winner is canonical everywhere afterwards, and a re-sync is a quiet no-op. The key is
+the digest and not the block hash on purpose: the hash excludes the nonce, so a miner could vary the
+timestamp, preview the hash of every variant for free, keep the smallest and solve a single nonce,
+choosing the outcome of the race for the price of one block. A candidate's digest is known only once
+its nonce is solved, so each look at the key costs a full proof of work against a fair coin — two
+solves for at most half a block reward, which is not worth grinding.
+
+The tiebreak costs a reorg on the losing side of every tie, including one the node itself just mined.
+That is the price of converging in one round instead of waiting for the next block to break the tie,
+and it is bounded: a tie is depth-1 in the common case, and the replaced blocks are kept as orphans, so
+their miners can still be paid as uncles (§9).
+
+**What it does not prevent.** A miner can hide the blocks it finds and release them at the right moment
+(selfish mining). The finder of a block reads its digest before anyone else, so it can publish at once a
+block that would probably lose a race at equal height, and hide one that would probably win. Hiding can
+pay, no rule here prevents it, and no size of miner is known below which it never pays. The difficulty
+is checked once per retarget window (60 blocks on mainnet, §3.3), moves only by doubling or halving, and
+does not count uncles: when hidden blocks slow the main chain a little, it can stay where it is or
+halve, depending on where the pace already stood. This paper gives no figure for the gain, because none
+has been confirmed by an independent calculation. What the tests show is in the
+[adversarial protocol](docs/adversarial/spec.md), REORG-11.
 
 One residual is accepted. The verdict is a function of the two headers as each node holds them, and the
 nonce is not part of `hash()`: a miner that solves a second nonce for an already-solved header — one more
@@ -253,9 +270,8 @@ same hash read as one block, so the two groups never reconcile directly; they me
 `C`, and every node ends on the smallest digest. That is transient, depth-1 churn that heals itself, not a
 split, and each extra nonce costs a full proof of work.
 
-The tiebreak only fires when both branches are fully in view — the peer's branch must reach
-its advertised height within the header window (20 000 blocks). A tie deeper than that window
-is left unbroken rather than decided on a truncated view.
+A peer's branch is judged on the part one round reads, at most 20 000 headers above the fork: a
+longer one is adopted in several rounds.
 
 Synchronisation is hardened against hostile peers:
 
@@ -263,19 +279,17 @@ Synchronisation is hardened against hostile peers:
   is refused outright: buried history cannot be rewritten, whatever work is claimed.
 - **No free rollbacks** — before any local mutation, a bounded prefix of the peer's
   branch is fetched and **validated statelessly** (id continuity, hash chaining from the
-  fork point, per-block PoW, and verified work strictly above ours). A peer that merely
+  fork point, per-block PoW, and the fork choice above on the verified work). A peer that merely
   *claims* huge work therefore costs a bounded download, never a pop/restore cycle. The fork
   point is checked too, not taken on the peer's word: a peer whose first header above the claimed
   fork is our own header at that height lied to the locator and is refused before any pop.
-- **One work metric, base-only** — every gate ranks branches by *own-block* PoW
-  (`Σ 2^difficulty`, no uncle term), consistently: the "should I even look?" prefilter
-  and the "should I adopt?" decision use the same quantity. Counting a header's *claimed*
-  uncle work at the gate would let a cheaply-mined branch pad each header with in-range
-  fake uncle references and inflate its apparent work ~3×, forcing an expensive
-  pop/restore; genuine uncle (GHOST) work still decides the final fork choice once the
-  bodies validate its eligibility. A structurally valid branch that is merely *lighter* is
-  a lost fork race, not a protocol violation, so the peer is left connected rather than
-  banned.
+- **One measure of work** — a chain's work is that of its own blocks (`Σ 2^difficulty`), the
+  same number wherever it appears: the "should I even look?" prefilter, the choice itself, the
+  figure a node reports to its peers and to its operator. Headers alone prove it, so a
+  cheaply-mined branch gains nothing by padding its headers with fake uncle references. The figure
+  a peer reports can only turn that peer away, never win. A structurally valid branch that is
+  merely *lighter* is a lost fork race, not a protocol violation, so the peer is left connected
+  rather than banned.
 - **Restore on failure** — if the stateful apply still fails, the local chain is
   restored exactly. "Fails" includes *abandoning*: the body download runs inside the reorg
   window, so a peer that becomes unavailable mid-stream (see below) leaves the chain popped
@@ -1075,7 +1089,7 @@ reorg rate, and favour the best-connected miners (centralisation). The floor is 
 even an optimal relay needs roughly a few hundred milliseconds to a couple of seconds to
 cover a worldwide peer graph. This is precisely why the mainnet target is **5 seconds**
 rather than 1: at ~200 ms propagation the expected orphan rate is ≈4% (versus ≈18% at a
-1-second target), and GHOST (§9) credits what little is orphaned.
+1-second target), and uncle rewards (§9) repay what little is orphaned.
 
 The current relay is deliberately simple — a node **pushes each accepted block in full**
 to its peers over one-shot HTTP, and periodically pulls ranges over `/sync`. Three
@@ -1100,9 +1114,9 @@ propagation is a small fraction of its interval. Its WebSocket block streaming i
 *client-facing* API, not the inter-node mechanism. The lesson is that a robust fast chain
 either keeps the per-chain interval well above propagation time (a few seconds), or
 parallelises (sharding / a GHOST-style fork choice that credits orphaned work), rather
-than pushing a single longest chain below its own propagation latency. Rhizome applies
-that lesson twice over: the 5-second interval keeps propagation a small fraction of the
-cadence, and GHOST (§9) credits and rewards whatever is still orphaned. Dropping toward
+than pushing a single longest chain below its own propagation latency. Rhizome takes
+the first way: the 5-second interval keeps propagation a small fraction of the
+cadence, and uncle rewards (§9) repay whatever is still orphaned. Dropping toward
 1 s remains possible later, contingent on the relay upgrades above.
 
 ### 6.4 Headers-first sync, pruned nodes, and snapshot bootstrap
@@ -1118,17 +1132,13 @@ header versus up to 4 MiB for a full block).
 block-based one) finds the common ancestor on headers, then downloads the contested range's
 headers and validates them **statelessly** (`HeaderChain`): id continuity, hash chaining,
 per-header PoW, the difficulty recomputed from header timestamps, median-time-past, the
-future bound, and structural uncle limits. It returns the branch's **base-only work** —
-each header's `2^difficulty`, deliberately *not* its committed uncle difficulties. The
-uncle references are checked structurally but their claimed work is excluded from the gate:
-a header's uncle *eligibility* (a real, recent, uncredited orphan) cannot be confirmed from
-headers alone, so counting it would let a cheap branch inflate its apparent work with
-in-range fake uncle references and force a pop/restore. Only when the base-only proven work
-strictly exceeds the local branch (measured the same way — §3.7) does it enter body sync:
-fetch bodies in batches, **verify each against its already-validated header** (hash equality)
-before execution, with the same restore-on-failure and orphan-registration a reorg always
-had; genuine uncle (GHOST) work then folds into the authoritative chain weight as each body
-proves its uncles eligible.
+future bound, and structural uncle limits. It returns the branch's **work** — each header's
+`2^difficulty`, and nothing for the uncles it commits (§3.7). Only when that branch wins the fork
+choice does the synchroniser enter body sync: fetch bodies in batches, **verify each against its
+already-validated header** (hash equality) before execution, with the same restore-on-failure and
+orphan-registration a reorg always had, and ask the fork choice once more on the applied chain
+before keeping it. Whether an uncle was eligible is checked body by body, because it decides who is
+paid; it never decides which branch wins.
 
 The payoff is the anti-DoS gate. Previously a peer that merely *claimed* huge total work
 cost us a full-block download before we could refute it; now it costs a bounded **header**
@@ -1137,7 +1147,7 @@ fetched. A peer that predates `/headers` (a 404) transparently falls back to the
 full-block path — the change is additive, no wire format changed.
 
 For this to work the engine had to stop reading historical **bodies** for its derived state.
-Difficulty, median-time, uncle work and vote tallies now read only `headerAt(h)`; account
+Difficulty, median-time, work and vote tallies now read only `headerAt(h)`; account
 nonces — the one piece of derived state at transaction granularity — are **persisted** in a
 `nonces` column family, advanced in lockstep with the chain and watermarked by height, so a
 restart rebuilds derived state in `O(headers)` and never re-reads a body (§6.5).
@@ -1322,8 +1332,8 @@ body is decoded. A read/write inactivity timeout closes a client that drains a r
 byte, and every request body has a total deadline from the start of its read (10 s, 20 s for the JSON
 transaction form, 30 s for `/submit`): a body still incomplete at the deadline is answered 408 and
 its connection dropped, so a trickle that never trips the inactivity timer still ends. Refused bodies
-are dropped with their connection too, and all bodies share one 64 MiB in-flight budget, past which a
-body is answered 429 before it is read. So neither a flood of cheap submissions, nor a pool of
+are dropped with their connection too, and all bodies share one 64 MiB in-flight budget, of which one
+client holds at most 16 MiB; past either, a body is answered 429 before it is read. So neither a flood of cheap submissions, nor a pool of
 stalled sockets or trickled bodies, can occupy the single event-loop thread or pin unbounded memory
 (`docs/node-api/spec.md` A-7).
 
@@ -1392,8 +1402,7 @@ commit, instead of re-checking the churnable pool). A **seventh** pass swept the
 for subtle residuals and closed a **torn multi-store commit** (the ledger could momentarily lead
 the chain height — it now rides the atomic append/pop batch, with a boot reconciliation that
 rewinds any peripheral store left ahead, §6.2), a **fork-choice metric slip** (a reorg now adopts
-by the uncle-inclusive GHOST total and is guarded so it can never lower the chain's total work,
-§3.7), a rollback that threw on an absent wallet mid-reorg, a WASM allocation ceiling that bounded
+by one total and is guarded so it can never lower the chain's total work, §3.7), a rollback that threw on an absent wallet mid-reorg, a WASM allocation ceiling that bounded
 only a growable table's minimum rather than its aggregate maximum, and a handful of smaller
 order/encoding guards (total-order hash comparison, header-id and fixed-length codec checks,
 submit-budget gate ahead of block decode, per-byte `transfer_value` gas). It also **locked the
@@ -1555,24 +1564,22 @@ trust-minimised snap-sync (`RHIZOME_SYNC=snap`) — periodic per-domain snapshot
 `/state/snapshot/*`, and a bootstrap that adopts a peer's state at a buried pivot only when it
 reproduces a PoW-validated header's root. **531 tests, 0 failures.**
 
-**GHOST fork choice.** A fast single longest chain orphans blocks because propagation
-takes a meaningful fraction of the interval (§6.3). A GHOST-style fork choice — the
-heaviest *subtree*, crediting the work of referenced orphan (uncle) blocks — is what
-makes the 5-second target safe (and a future drop toward 1 s possible) without the
-centralisation and reorg churn a naïve longest chain suffers. It is implemented end to
-end:
+**Uncles.** A fast single chain orphans blocks because propagation takes a meaningful
+fraction of the interval (§6.3), and the miner of an orphan would lose everything, which
+favours the best-connected miners. A block therefore cites the orphans it knows and their miners
+are paid. Uncles are a matter of pay only: they add nothing to the weight of the chain that cites
+them (§3.7). It is implemented end to end:
 
 - **Uncle references.** Each block may carry up to `maxUnclesPerBlock` (2) uncle
   references. A reference commits the uncle's hash, difficulty *and* miner address; all
-  three are checked against the real orphan at admission, so difficulty (work) cannot be
-  inflated and the reward cannot be redirected.
+  three are checked against the real orphan at admission, so the reward can neither be
+  inflated nor redirected.
 - **Orphan pool.** A bounded LRU of valid off-chain blocks (PoW-gated), fed from blocks
   that lose a reorg and from siblings submitted to the node.
 - **Validation.** An uncle must be recent (within `uncleMaxDepth`, 7), fork from a recent
   main-chain block, not be the canonical block at its height, and not have been referenced
   already — no double-crediting.
-- **Weighting.** The referenced uncle work (`2^difficulty`) folds into the cumulative
-  chain weight and survives pop and restart from the committed difficulties alone. The
+- **Selection.** The
   block assembler cites eligible orphans automatically when producing a block, the
   heaviest first (descending difficulty, then hash) when more qualify than the cap
   allows — a producer's choice, not a validation rule.

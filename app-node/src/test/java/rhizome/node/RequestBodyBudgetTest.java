@@ -57,5 +57,62 @@ class RequestBodyBudgetTest {
     @Test
     void aNonPositiveCapacityIsRefusedAtConstruction() {
         assertThrows(IllegalArgumentException.class, () -> new RequestBodyBudget(0));
+        assertThrows(IllegalArgumentException.class, () -> new RequestBodyBudget(100, 0));
+    }
+
+    // ---- a client's share ----
+
+    @Test
+    void aClientPastItsShareIsRefusedWhileAnotherClientIsGranted() {
+        var budget = new RequestBodyBudget(100, 40);
+        assertEquals(RequestBodyBudget.Grant.GRANTED, budget.tryAcquire("a", 30));
+
+        assertEquals(RequestBodyBudget.Grant.CLIENT_FULL, budget.tryAcquire("a", 11), "30 + 11 exceeds a's 40");
+        assertEquals(RequestBodyBudget.Grant.GRANTED, budget.tryAcquire("b", 40), "b has a share of its own");
+        assertEquals(70, budget.reserved());
+        assertEquals(30, budget.reservedBy("a"));
+    }
+
+    @Test
+    void theWholeBudgetIsStillTheOuterBound() {
+        var budget = new RequestBodyBudget(100, 40);
+        assertEquals(RequestBodyBudget.Grant.GRANTED, budget.tryAcquire("a", 40));
+        assertEquals(RequestBodyBudget.Grant.GRANTED, budget.tryAcquire("b", 40));
+
+        assertEquals(RequestBodyBudget.Grant.SERVER_FULL, budget.tryAcquire("c", 21));
+        assertEquals(0, budget.reservedBy("c"), "a refused body reserves nothing");
+    }
+
+    /** A body larger than a share still has a route: a client with nothing in flight gets it, within the whole budget. */
+    @Test
+    void aClientWithNothingInFlightIsGrantedOneBodyLargerThanItsShare() {
+        var budget = new RequestBodyBudget(100, 40);
+
+        assertEquals(RequestBodyBudget.Grant.GRANTED, budget.tryAcquire("a", 60));
+        assertEquals(RequestBodyBudget.Grant.CLIENT_FULL, budget.tryAcquire("a", 1));
+    }
+
+    @Test
+    void releasingGivesTheClientItsRoomBackAndForgetsAClientWithNothingInFlight() {
+        var budget = new RequestBodyBudget(100, 40);
+        assertEquals(RequestBodyBudget.Grant.GRANTED, budget.tryAcquire("a", 40));
+        budget.release("a", 40);
+
+        assertEquals(0, budget.clientsHolding(), "no entry is kept for a client with nothing in flight");
+        assertEquals(RequestBodyBudget.Grant.GRANTED, budget.tryAcquire("a", 40));
+        assertThrows(IllegalArgumentException.class, () -> budget.release("a", 41));
+        assertThrows(IllegalArgumentException.class, () -> budget.release("b", 1), "b holds nothing");
+    }
+
+    /** No key (a direct loopback client, this host itself) is held to no share, only to the whole budget. */
+    @Test
+    void aBodyWithoutAClientKeyIsHeldToTheWholeBudgetOnly() {
+        var budget = new RequestBodyBudget(100, 40);
+
+        assertEquals(RequestBodyBudget.Grant.GRANTED, budget.tryAcquire(null, 40));
+        assertEquals(RequestBodyBudget.Grant.GRANTED, budget.tryAcquire(null, 40));
+        assertEquals(RequestBodyBudget.Grant.SERVER_FULL, budget.tryAcquire(null, 40));
+        budget.release(null, 80);
+        assertEquals(0, budget.reserved());
     }
 }

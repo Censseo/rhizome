@@ -142,13 +142,13 @@ that height (it lied to the locator, or adopted our tip since, so its "fork" is 
 popped, and the refusal is a transport fault that feeds the failure count, never ban score), and validates
 statelessly via `HeaderChain`: id continuity, hash
 chaining, per-header PoW, difficulty recomputed from header timestamps, median-time-past, the future
-bound, and structural uncle limits. It returns the branch's **base-only work**
-(`Σ 2^difficulty`, deliberately *excluding* committed uncle difficulties — see
-[consensus](../consensus/spec.md) C-7).
+bound, and structural uncle limits. It returns the branch's **work** (`Σ 2^difficulty` of its own
+headers, nothing for the uncles they commit — see [consensus](../consensus/spec.md) C-7).
 
-Only when base-only proven work strictly exceeds the local branch does it enter **body sync**: fetch
-bodies in batches, **verify each against its already-validated header** (hash equality) before
-execution, with the same restore-on-failure and orphan-registration a reorg always had.
+Only when that branch wins the fork choice (more work, or equal work and the smaller tip digest) does it
+enter **body sync**: fetch bodies in batches, **verify each against its already-validated header** (hash
+equality) before execution, with the same restore-on-failure and orphan-registration a reorg always had.
+The same function is asked again on the applied chain before the branch is kept.
 
 **The payoff**: a peer that merely *claims* huge total work now costs a bounded header download
 (capped per round), after which the work gate refuses it without a single body fetched. A peer
@@ -160,7 +160,7 @@ additive, no wire format changed.
 
 ### P-6 — Pruned nodes *(implemented)*
 
-With the body dependency gone (difficulty, median-time, uncle work and vote tallies read only
+With the body dependency gone (difficulty, median-time, work and vote tallies read only
 `headerAt(h)`; nonces are persisted), a node configured with `RHIZOME_PRUNE=N` keeps only the most
 recent `N` block bodies plus genesis, all headers, and the transaction index — discarding each body
 as it falls out of the window, an amortised O(1) delete in the same write batch as the append
@@ -401,8 +401,8 @@ done here.
 - For `http://` peers the connect target is pinned to a validated IP literal before the dial;
   `https://` peers keep their hostname (P-9). Redirects refused.
 - Ban score is only ever applied to a peer that has answered a well-formed protocol exchange.
-- The work gate ranks branches by **base-only** own-block PoW, consistently at both prefilter and
-  adopt (see [consensus](../consensus/spec.md) C-7).
+- Branches are ranked by the work of their **own blocks**, the same number at the prefilter, the gate and
+  the final vote (see [consensus](../consensus/spec.md) C-7).
 - Block/body application under sync is serial and in-order under the engine lock — never
   parallelised.
 - Sync runs off the event loop, in blocking I/O on its own thread.

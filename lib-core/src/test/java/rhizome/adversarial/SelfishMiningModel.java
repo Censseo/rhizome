@@ -22,7 +22,7 @@ import rhizome.crypto.SHA256Hash;
  *
  * <p>Exists to answer REORG-11 (see {@code docs/adversarial/spec.md}): does withholding blocks
  * and releasing them selectively earn a miner more than its hash-rate share, on THIS chain's
- * rules specifically — base-only fork-choice ranking, a deterministic proof-of-work-digest tie-break instead
+ * rules specifically — branches ranked by their own work, a deterministic proof-of-work-digest tie-break instead
  * of network-timing luck, and GHOST uncle rewards that refund half of an orphaned block back to
  * its own miner. Those rules are not the ones the 2014 paper's numbers were computed for, so this
  * class measures them directly rather than assuming the paper's formula transfers.
