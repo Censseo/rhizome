@@ -323,6 +323,21 @@ class UncleSyncRegressionTest {
 
     @Test
     void syncingNodeHoldingThePersistedUncleItselfCanStillAdoptTheBranch() {
+        aRestartedNodeAdoptsABranchCitingAnUncleOfItsOwn(false);
+    }
+
+    /**
+     * The same restarted node against a peer that serves no {@code /headers} (REORG-25). The
+     * full-block path prefetches the uncle bodies before it pops, and skipped this one as "already
+     * known" from the store; the pop then dropped it with the block that cited it, and the honest
+     * peer was refused as PEER_INVALID every round.
+     */
+    @Test
+    void theFullBlockPathAlsoAdoptsABranchCitingAnUncleTheRestartedNodeHeldItself() {
+        aRestartedNodeAdoptsABranchCitingAnUncleOfItsOwn(true);
+    }
+
+    private static void aRestartedNodeAdoptsABranchCitingAnUncleOfItsOwn(boolean fullBlockPath) {
         // Campaign-2 S7 shape: a node applied the uncle-bearing blocks BEFORE a restart, so its
         // STORE holds the orphan bodies (addBlock persists referenced uncles) while its in-memory
         // pool is empty. Later it must adopt a peer branch that cites the SAME uncle. The sync
@@ -365,7 +380,9 @@ class UncleSyncRegressionTest {
                 PARAMS,
                 TestNodeStores.mixing(ledger, store),
                 snapshot).clock(() -> NOW).build();
-        Result result = new HeaderSynchronizer(restarted).syncFrom(new FullPeer(peer));
+        Result result = fullBlockPath
+            ? new ChainSynchronizer(restarted).syncFrom(new FullPeer(peer))
+            : new HeaderSynchronizer(restarted).syncFrom(new FullPeer(peer));
 
         assertEquals(Result.REORGED, result,
             "the node that itself holds the persisted uncle still adopts the heavier branch");

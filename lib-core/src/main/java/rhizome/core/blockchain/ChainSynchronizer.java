@@ -368,9 +368,12 @@ public final class ChainSynchronizer {
                     ExecutionStatus status = engine.addValidatedBody(block);
                     if (status == ExecutionStatus.INVALID_UNCLES && !block.uncles().isEmpty()) {
                         // Pool the prefetched orphan bodies (registerOrphan re-checks PoW) and retry
-                        // once — the fetch itself happened before the lock was taken.
+                        // once — the fetch itself happened before the lock was taken. A body the
+                        // prefetch skipped because our store held it went with the local block that
+                        // cited it: the capture kept a copy (REORG-25).
                         for (UncleRef ref : block.uncles()) {
-                            Block orphan = branchUncles.get(ref.hash());
+                            Block orphan = branchUncles.getOrDefault(ref.hash(),
+                                local.proof().uncleBodies().get(ref.hash()));
                             if (orphan != null) {
                                 engine.registerOrphan(orphan);
                             }
