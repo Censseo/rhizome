@@ -8,6 +8,7 @@ import rhizome.core.blockchain.ChainEngine;
 import rhizome.core.blockchain.ChainEngineTestAccess;
 import rhizome.core.blockchain.InMemoryChainStore;
 import rhizome.core.blockchain.NetworkParameters;
+import rhizome.core.blockchain.NodeStores;
 import rhizome.core.blockchain.TestNodeStores;
 import rhizome.core.ledger.InMemoryLedger;
 import rhizome.core.ledger.LedgerSnapshot;
@@ -50,18 +51,22 @@ public final class AdversarialChain {
 
     private final NetworkParameters params;
     private final InMemoryLedger ledger;
+    private final NodeStores stores;
+    private final LedgerSnapshot snapshot;
     private final AtomicLong clock;
     private final ChainEngine engine;
     private final PublicAddress miner;
     private final Map<String, Account> accounts;
 
-    private AdversarialChain(NetworkParameters params, InMemoryLedger ledger,
-                             AtomicLong clock, ChainEngine engine,
+    private AdversarialChain(NetworkParameters params, InMemoryLedger ledger, NodeStores stores,
+                             LedgerSnapshot snapshot, AtomicLong clock,
                              PublicAddress miner, Map<String, Account> accounts) {
         this.params = params;
         this.ledger = ledger;
+        this.stores = stores;
+        this.snapshot = snapshot;
         this.clock = clock;
-        this.engine = engine;
+        this.engine = ChainEngine.boot(params, stores, snapshot).clock(clock::get).build();
         this.miner = miner;
         this.accounts = accounts;
     }
@@ -227,6 +232,14 @@ public final class AdversarialChain {
         }
     }
 
+    /**
+     * The same node after a restart: a new engine over the same stores, clock and accounts. What
+     * lived only in memory is gone — above all the orphan pool. Do not use the old one afterwards.
+     */
+    public AdversarialChain restarted() {
+        return new AdversarialChain(params, ledger, stores, snapshot, clock, miner, accounts);
+    }
+
     /** Pops the tip, exactly as a reorg would. */
     public void pop() {
         ChainEngineTestAccess.popBlock(engine);
@@ -276,12 +289,8 @@ public final class AdversarialChain {
                 snapshot.put(PublicAddress.of(pair.publicKey()), new TransactionAmount(entry.getValue()));
             }
 
-            ChainEngine engine = ChainEngine.boot(params, TestNodeStores.mixing(ledger, store), snapshot)
-                .clock(clock::get)
-                .build();
-
-            AdversarialChain chain = new AdversarialChain(params, ledger, clock, engine,
-                miner, new LinkedHashMap<>());
+            AdversarialChain chain = new AdversarialChain(params, ledger,
+                TestNodeStores.mixing(ledger, store), snapshot, clock, miner, new LinkedHashMap<>());
             pairs.forEach((name, pair) ->
                 chain.accounts.put(name, chain.new Account(pair.publicKey(), pair.privateKey())));
             return chain;

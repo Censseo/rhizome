@@ -255,13 +255,36 @@ by the ingest pool's queue while it waits for a worker, so it must count until t
 its reservation until the body's stream is closed (up to one second after its 408 or 400 answer), so a
 timed-out body keeps counting against the budget until it is actually dropped.
 
-The trade-off is availability, not memory: the budget has no per-client share, so sixteen connections
-that announce `/submit` bodies and send none hold the whole budget for up to 30 s each, and can repeat
+One client holds at most **16 MiB** of that budget: three bodies at the 4 MiB block cap, or about 125 at
+the transaction cap. The client is the key of every other per-client share (`NodeApi.clientShareKey`):
+the IPv4 address or the IPv6 /48, read from the right-most `X-Forwarded-For` hop behind a trusted proxy
+(`RHIZOME_TRUST_XFF`, required behind the reference nginx configuration, [operations](../operations/spec.md)
+O-2). A direct loopback client, this host itself, is held to the whole budget only, like every other
+share. A client past its share is answered **429 "too many request bodies in flight from this client"**
+before any of its body is read: a whole answer with its length, and the connection is dropped one second
+later, like any refused body. A response already started is never cut for it. A client with nothing in
+flight is always within its share, so a body larger than the share still has a way in. Its share comes
+back on the same events as the reservation: the handler's answer, or the close of a failed read.
+
+What ordinary clients hold, measured on two nodes of this build (a miner pushing a block every 20 ms,
+then every 500 ms, to a node that has it as its only peer; an explorer and a wallet against a third
+node): the miner held at most two block bodies at once at the other node (8 MiB, each reserved at the
+block cap) and one small announcement; the wallet, which sends one transaction after the other, one
+transaction body (130 KiB); the explorer, which only reads, none. Several nodes behind one address share one share: three full block
+bodies fit at once, and a fourth is answered 429, which a gossip sender reads as pacing (NET-12); the
+block still arrives through the pushes to other nodes, or at the next sync with a miner that others can
+dial. The price of a share per address is paid behind a shared address (a router, an operator's address
+translation, an IPv6 /48 cut between subscribers): one client there that announces three `/submit`
+bodies and sends none keeps its neighbours' blocks out of this node for about 30 s, and can repeat it. A
+miner that others cannot dial, so whose blocks leave by push only, needs peers in more than one place.
+
+The trade-off is availability, not memory: five clients (five IPv4 addresses, or five IPv6 /48) that
+announce `/submit` bodies and send none still hold the whole budget for up to 30 s each, and can repeat
 that, refusing honest gossip (429) for as long as they do. Memory held by request bodies stays bounded
 at 64 MiB in total, queued bodies included.
 
 The constants and the reasoning sit in `NodeApi` (`BODY_DEADLINE`, `JSON_TX_BODY_DEADLINE`,
-`BLOCK_BODY_DEADLINE`, `IN_FLIGHT_BODY_BYTES`). Proofs: catalogue row API-22.
+`BLOCK_BODY_DEADLINE`, `IN_FLIGHT_BODY_BYTES`, `CLIENT_IN_FLIGHT_BODY_BYTES`). Proofs: catalogue row API-22.
 
 ### A-8 — Feature flags *(implemented)*
 
@@ -433,8 +456,8 @@ and peer pruning probes read them by name).
 
 **`/info` chain identity.** `/info` also carries `genesisHash` (hex hash of block 1), `minFee`
 (base units) and `rulesetVersion` (hex SHA-256 over `NetworkParameters.canonicalRuleset()`, the one
-canonical encoding of every consensus constant — adding a consensus field means adding it there, a
-reflective test enforces it). Peers read `chainId` and `genesisHash` before admitting a candidate
+canonical encoding of every consensus constant and of the fork-choice rule — adding a consensus field
+means adding it there, a reflective test enforces it). Peers read `chainId` and `genesisHash` before admitting a candidate
 and refuse a mismatch; a `rulesetVersion` mismatch only logs a warning. A field absent from an
 older node's `/info` is treated as unknown and allowed (every pre-launch node is upgraded anyway).
 
@@ -496,7 +519,7 @@ rather than fabricated as `0` or `-1` (the text exposition format has no null). 
 |---|---|
 | `rhizome_height` | tip block count |
 | `rhizome_difficulty` | current difficulty |
-| `rhizome_total_work` | cumulative chain work, as a float (the exact `BigInteger` detail stays `/stats`-only) |
+| `rhizome_total_work` | cumulative work of the chain's own blocks, uncles not counted, as a float (the exact `BigInteger` detail stays `/stats`-only) |
 | `rhizome_peers` | known-peer count |
 | `rhizome_mempool_size` | mempool transaction count |
 | `rhizome_avg_block_interval_ms` | average interval over the stats window |

@@ -30,7 +30,7 @@ public interface ChainStore {
 
     /**
      * The logical header at a height. The engine's derived state (difficulty,
-     * median-time, uncle work, votes) depends only on headers, so it reads
+     * median-time, work, votes) depends only on headers, so it reads
      * through here — a store that has pruned the body can still serve the
      * header. The default derives it from the full block; persistent stores
      * override it to read a dedicated header column family.

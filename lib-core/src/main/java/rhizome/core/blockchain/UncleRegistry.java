@@ -1,6 +1,5 @@
 package rhizome.core.blockchain;
 
-import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -130,50 +129,30 @@ final class UncleRegistry {
     }
 
     /**
-     * The uncle work committed by {@code block}'s references, summed as {@code Σ 2^difficulty} — the
-     * same total {@link #validateUncles} returns, but read straight from the (already-validated)
-     * references without consulting the orphan pool. Used only by the engine's trusted-restore
-     * path.
-     *
-     * <p>Even on the trusted path the pool-free structural bounds are enforced from the refs alone
-     * (audit F2): at most {@code maxUnclesPerBlock} references, distinct hashes, and
-     * {@code minDifficulty <= ref.difficulty() <= block.difficulty()} — the SAME range
-     * {@link #uncleEligible} and {@code HeaderChain.uncleWork} enforce (nephewDifficulty = the
-     * including block's own difficulty), so every path agrees on the bound. Returns {@code null}
-     * when a bound fails, exactly like {@link #validateUncles}.
-     */
-    BigInteger uncleWorkFromRefs(Block block) {
-        return UncleWeight.structuralWork(block.uncles(), block.difficulty(), params);
-    }
-
-    /**
-     * Full uncle validation (GHOST): bounded count and distinct; each uncle must be a
+     * Full uncle validation: bounded count and distinct; each uncle must be a
      * known orphan with valid PoW, recent (its id strictly below this block and within
      * {@code uncleMaxDepth}), forked from a main-chain block (its parent is on our
      * chain), not itself the canonical block at its height, and not already referenced
-     * by a recent block. Returns the summed uncle work (2^difficulty over the
-     * referenced uncles) to fold into the chain weight, or {@code null} if any
-     * check fails.
+     * by a recent block.
      */
-    BigInteger validateUncles(Block block, ChainStore store) {
+    boolean validateUncles(Block block, ChainStore store) {
         List<UncleRef> uncles = block.uncles();
         if (uncles.isEmpty()) {
-            return BigInteger.ZERO;
+            return true;
         }
         if (uncles.size() > params.maxUnclesPerBlock()) {
-            return null;
+            return false;
         }
         int h = block.id();
         int depth = params.uncleMaxDepth();
         long tipHeight = store.height();
         UncleContext ctx = uncleContext(h, depth, tipHeight, store);
 
-        BigInteger uncleWork = BigInteger.ZERO;
         Set<SHA256Hash> seen = new HashSet<>();
         for (UncleRef ref : uncles) {
             SHA256Hash u = ref.hash();
             if (!seen.add(u)) {
-                return null; // distinct
+                return false; // distinct
             }
             Block uncle = orphans.get(u);
             if (uncle == null) {
@@ -189,24 +168,23 @@ final class UncleRegistry {
                 uncle = store.uncleAt(u);
             }
             if (uncle == null) {
-                return null; // unknown orphan
+                return false; // unknown orphan
             }
             if (uncle.difficulty() != ref.difficulty()) {
-                return null; // committed difficulty must match the real orphan (no work inflation)
+                return false; // committed difficulty must match the real orphan (no work inflation)
             }
             PublicAddress uncleMiner = blockMiner(uncle);
             if (uncleMiner == null || !uncleMiner.equals(ref.miner())) {
-                return null; // committed miner must match the real orphan (no reward redirection)
+                return false; // committed miner must match the real orphan (no reward redirection)
             }
             // The nephew's difficulty caps how much work any uncle it references can claim,
             // and minDifficulty floors it — see uncleEligible. block.difficulty() is the
             // including block's own difficulty.
             if (!uncleEligible(uncle, h, depth, tipHeight, ctx, block.difficulty(), store)) {
-                return null;
+                return false;
             }
-            uncleWork = uncleWork.add(BlockWork.of(ref.difficulty()));
         }
-        return uncleWork;
+        return true;
     }
 
     /**
@@ -286,7 +264,7 @@ final class UncleRegistry {
      * difficulty is {@code nephewDifficulty}. The uncle's difficulty must lie in
      * {@code [minDifficulty, nephewDifficulty]}: no zero-/sub-minimum-work uncle earns a
      * reward, and none can be credited more work than the contemporaneous chain difficulty.
-     * The same bound is enforced in HeaderChain.uncleWork so mining, block validation and
+     * {@link UncleBounds} enforces the same range on headers alone, so mining, block validation and
      * headers-first sync all agree.
      */
     private boolean uncleEligible(Block uncle, int h, int depth, long tipHeight, UncleContext ctx,

@@ -1047,9 +1047,9 @@ class NetworkParametersTest {
 
     // --- Ruleset fingerprint (/info rulesetVersion) ---
 
-    /** Staging's published ruleset version; re-pin deliberately whenever a consensus constant moves. */
+    /** Staging's published ruleset version; re-pin deliberately whenever a consensus constant or the fork choice moves. */
     private static final String STAGING_RULESET_VERSION =
-        "A00FA37D289E0F9662FC52FAED36C055318AB3A4786BDEB2878D3AF8B6EC220D";
+        "2AB8CA89D5EBF1A835C4DBA5D6E060BA9A91D241091A8638071D2D8A240E02C7";
 
     @Test
     void stagingRulesetVersionIsPinned() {
@@ -1061,6 +1061,8 @@ class NetworkParametersTest {
         NetworkParameters staging = NetworkParameters.staging();
         assertNotEquals(NetworkParameters.cleanMainnet().rulesetVersion(), staging.rulesetVersion());
         assertNotEquals(staging.rulesetVersion(), staging.toBuilder().minFee(11).build().rulesetVersion());
+        // The fork choice is a rule, not a constant: named, so a node that chooses otherwise shows another version.
+        assertTrue(staging.canonicalRuleset().endsWith("\nforkChoice=ownWork,tipDigest\n"));
         // Non-consensus metadata must not move it.
         assertEquals(staging.rulesetVersion(),
             staging.toBuilder().networkName("renamed").genesisSnapshotResource(null).build().rulesetVersion());

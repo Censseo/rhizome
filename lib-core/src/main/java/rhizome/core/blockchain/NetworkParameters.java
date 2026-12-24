@@ -176,7 +176,7 @@ public final class NetworkParameters {
 
     /**
      * Maximum uncle references a block may carry (GHOST). Bounds header growth and
-     * the extra work a single block can credit. 0 disables uncles.
+     * the rewards a single block can pay to uncles. 0 disables uncles.
      */
     private final int maxUnclesPerBlock;
 
@@ -836,6 +836,9 @@ public final class NetworkParameters {
         f.accept("minValuePerByteMin", minValuePerByteMin);
         f.accept("minValuePerByteMax", minValuePerByteMax);
         f.accept("genesisSupply", genesisSupply);
+        // Not a constant but a rule (ReorgSupport.wins): stated so that two nodes that choose between
+        // branches differently show it here, before a network cut shows it as a split.
+        f.accept("forkChoice", "ownWork,tipDigest");
         return b.toString();
     }
 
@@ -1063,9 +1066,10 @@ public final class NetworkParameters {
             //
             // Why 5 s and not 1 s: propagation is the binding constraint. At ~200 ms
             // network propagation, a 1 s target orphans ~18% of honest blocks
-            // (1 - e^(-0.2)); at 5 s it is ~4%. GHOST absorbs orphaned work either
-            // way, but a high steady orphan rate still favours a selfish miner (whose
-            // private chain never races itself) and multiplies bandwidth and storage.
+            // (1 - e^(-0.2)); at 5 s it is ~4%. Uncle rewards repay the miner of an
+            // orphan either way, but orphaned work does not secure the chain, and a high
+            // steady orphan rate favours a selfish miner (whose private chain never races
+            // itself) and multiplies bandwidth and storage.
             // 5 s keeps near-instant UX with a comfortable margin; 1 s becomes viable
             // once compact-block propagation exists.
             .desiredBlockTimeSec(5)

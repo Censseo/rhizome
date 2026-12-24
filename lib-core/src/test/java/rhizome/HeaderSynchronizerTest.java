@@ -404,10 +404,10 @@ class HeaderSynchronizerTest {
 
         ChainSynchronizer.Result r = new HeaderSynchronizer(local).syncFrom(liar);
 
-        // The peer served structurally VALID headers that simply prove less base work — it loses the
+        // The peer served structurally VALID headers that simply prove less work — it loses the
         // fork race but committed no protocol violation, so it is left alone (NO_CHANGE), not banned as
-        // PEER_INVALID (audit 5th-pass, reorg-gate metric: don't ban honest total-heavier/base-lighter
-        // peers). Local is still untouched and no body was downloaded.
+        // PEER_INVALID (audit 5th-pass, reorg-gate metric: don't ban a peer that merely claims more than it
+        // proves). Local is still untouched and no body was downloaded.
         assertEquals(ChainSynchronizer.Result.NO_CHANGE, r);
         assertEquals(6, local.height(), "local chain untouched");
         assertEquals(0, liar.blockFetches, "gate rejected on headers alone — no body downloaded");
@@ -555,22 +555,15 @@ class HeaderSynchronizerTest {
 
     // ---- metastable-split regression (testnet campaign S7) ----
     //
-    // Two branches with EXACTLY equal base work above the fork (same heights, constant
-    // difficulty) can differ only in genuine uncle work. The reorg gate used to treat the
-    // base-work tie as a loss for the peer (validated.work() <= local -> NO_CHANGE), so the
-    // GHOST vote — the one place validated uncle work is authoritative — was never reached
-    // and the heavier-subtree branch could never win: a healed partition stayed silently
-    // split for as long as the miners kept heights equal (measured: 6+ minutes, constant
-    // work gap of exactly 2^difficulty). Fix 4 descends to phase 3 on a base-work TIE when
-    // the peer's self-reported total could actually win; the GHOST vote then decides on
-    // validated data.
+    // Two branches of EXACTLY equal own work above the fork (same heights, constant difficulty). The
+    // reorg gate used to treat the tie as a loss for the peer, so a healed partition stayed split for
+    // as long as the miners kept heights equal (measured: 6+ minutes). The digest of the tip decides,
+    // whatever uncles either branch cites.
 
     /** Local and peer fork at height 2 (different miners), then both mine blocks up to height 4:
      *  h2, h3, and an h4 that either carries one of their own orphans as an uncle
-     *  ({@code localGetsAnUncleToo}) or is plain. The peer ALWAYS cites one uncle, so
-     *  {@code false} gives "equal base, peer heavier total" and {@code true} gives "equal base,
-     *  equal total" — the two S7 tie shapes. */
-    private static ChainEngine[] equalBaseFork(boolean localGetsAnUncleToo) {
+     *  ({@code localGetsAnUncleToo}) or is plain. The peer ALWAYS cites one uncle. */
+    private static ChainEngine[] equalWorkFork(boolean localGetsAnUncleToo) {
         AtomicLong clock = new AtomicLong(1000);
         PublicAddress minerA = PublicAddress.random();
         PublicAddress minerB = PublicAddress.random();
@@ -593,37 +586,42 @@ class HeaderSynchronizerTest {
     }
 
     @Test
-    void equalBaseWorkWithHeavierUncleSubtreeWinsViaGhost() {
-        // S7: the peer's branch has the same base work but one more validated uncle — it must
-        // win the fork race, breaking the metastable split, instead of being stuck at NO_CHANGE.
-        ChainEngine[] engines = equalBaseFork(false);
-        ChainEngine local = engines[0], peer = engines[1];
-        // Sanity: this really is the S7 shape — equal heights, equal base work, heavier total.
+    void equalWorkIsDecidedByTheDigestEvenAgainstTheBranchThatCitesAnUncle() {
+        // S7: equal heights, equal own work, and only the peer's branch cites an uncle. While uncle
+        // work broke the tie the peer always won; now the uncle is paid and decides nothing. Search
+        // for a pair where the plain branch has the smaller digest, so the two rules disagree.
+        ChainEngine local;
+        ChainEngine peer;
+        do {
+            ChainEngine[] engines = equalWorkFork(false);
+            local = engines[0];
+            peer = engines[1];
+        } while (digest(local).compareTo(digest(peer)) > 0);
         assertEquals(peer.height(), local.height());
-        assertEquals(local.baseWork(), peer.baseWork());
-        assertTrue(peer.totalWork().compareTo(local.totalWork()) > 0,
-            "the peer's uncle must make its subtree heavier");
+        SHA256Hash plain = local.tipHash();
 
-        ChainSynchronizer.Result r = new HeaderSynchronizer(local).syncFrom(new EnginePeer(peer));
+        assertEquals(ChainSynchronizer.Result.NO_CHANGE, new HeaderSynchronizer(local).syncFrom(new EnginePeer(peer)),
+            "the uncle does not move the branch with the smaller digest");
+        assertEquals(ChainSynchronizer.Result.REORGED, new HeaderSynchronizer(peer).syncFrom(new EnginePeer(local)),
+            "and the branch that cites it leaves");
+        assertEquals(plain, local.tipHash());
+        assertEquals(plain, peer.tipHash());
+    }
 
-        assertEquals(ChainSynchronizer.Result.REORGED, r,
-            "a base-work tie with a heavier uncle subtree must resolve via the GHOST vote");
-        assertEquals(peer.height(), local.height());
-        assertTrue(local.tipHash().equals(peer.tipHash()), "the heavier subtree is adopted");
-        assertEquals(peer.totalWork(), local.totalWork());
+    private static BigInteger digest(ChainEngine engine) {
+        BlockHeader tip = engine.tipHeader();
+        return new BigInteger(1, tip.powDigest(engine.params().powAlgorithm(), engine.params().powCostsAt(tip.id())).raw());
     }
 
     @Test
-    void equalBaseWorkAndEqualTotalResolvesDeterministically() {
+    void equalWorkResolvesDeterministically() {
         // Anti-thrash + convergence (testnet campaign S5/S7 replay): two equal-rate camps hold
-        // EXACTLY equal base work AND equal totals (one uncle each). The asymmetric total-only
-        // gate leaves this forever unbroken; the deterministic tiebreak (smaller PoW digest wins)
+        // EXACTLY equal work, each with one uncle. The deterministic tiebreak (smaller PoW digest wins)
         // must converge both sides in one round — each side reaches the same verdict — and a
         // re-sync afterwards must be a quiet NO_CHANGE (no pop/restore oscillation).
-        ChainEngine[] engines = equalBaseFork(true);
+        ChainEngine[] engines = equalWorkFork(true);
         ChainEngine a = engines[0], b = engines[1];
-        assertEquals(a.baseWork(), b.baseWork(), "the S7 shape: equal base work");
-        assertEquals(b.totalWork(), a.totalWork(), "the S7 shape: equal totals (one uncle each)");
+        assertEquals(b.totalWork(), a.totalWork(), "the S7 shape: equal work");
 
         EnginePeer bView = new EnginePeer(b);
         ChainSynchronizer.Result r = new HeaderSynchronizer(a).syncFrom(bView);
@@ -648,13 +646,13 @@ class HeaderSynchronizerTest {
     }
 
     @Test
-    void equalTotalTiebreakAlsoConvergesViaTheLegacyBlockFallback() {
+    void theTiebreakAlsoConvergesViaTheLegacyBlockFallback() {
         // The ChainSynchronizer fallback (legacy peers without /headers) applies the same
-        // deterministic tiebreak: through the fallback path, the equal-base/equal-total camps
+        // deterministic tiebreak: through the fallback path, the equal-work camps
         // must also converge on one tip instead of staying split.
-        ChainEngine[] engines = equalBaseFork(true);
+        ChainEngine[] engines = equalWorkFork(true);
         ChainEngine a = engines[0], b = engines[1];
-        assertEquals(a.baseWork(), b.baseWork());
+        assertEquals(a.totalWork(), b.totalWork());
 
         EnginePeer legacyB = new EnginePeer(b) {
             @Override public List<BlockHeader> headers(long start, long end) {
@@ -680,7 +678,7 @@ class HeaderSynchronizerTest {
         // the synchronizer's frame. applyBodies re-throws a transport failure (rather than
         // returning false) so it is never read as PEER_INVALID — but that re-throw skipped the
         // restore on its way out, leaving the node truncated at the fork with a PARTIAL peer
-        // branch that never faced the GHOST vote, and its own blocks — including any it mined
+        // branch that never faced the final vote, and its own blocks — including any it mined
         // that no peer holds — silently gone. The failure must propagate AND the chain must be
         // exactly what it was.
         //
@@ -891,10 +889,34 @@ class HeaderSynchronizerTest {
 
         assertTrue(sync.provenBaseWork(honestPeer, FOREVER).compareTo(sync.provenBaseWork(liar, FOREVER)) > 0,
             "the claim is free, the proof is not: the honest chain must outrank the liar");
-        assertEquals(local.baseWork(), sync.provenBaseWork(new EnginePeer(local), FOREVER),
+        assertEquals(local.totalWork(), sync.provenBaseWork(new EnginePeer(local), FOREVER),
             "a peer on our own chain proves exactly our work");
         assertEquals(1, local.height(), "probing is read-only");
         assertEquals(0, honestPeer.blockFetches + liar.blockFetches, "probing never fetches a body");
+    }
+
+    /**
+     * The proof of a seed's work counts the chain below the common ancestor, not our own branch above
+     * it. A node that has a branch of its own then reads, for a seed that forks below that branch,
+     * exactly the work of the seed's chain, and ranks it under a seed on our own chain when its branch
+     * is the shorter. Every other test of the ranking starts from a fresh node, whose branch above
+     * any ancestor is empty, so they cannot tell a subtraction of that branch from an addition.
+     */
+    @Test
+    void theProvenWorkOfASeedThatForksBelowOurOwnBranchIsTheWorkOfItsChain() {
+        ChainEngine shared = newEngine();
+        AtomicLong clock = new AtomicLong(0);
+        mine(shared, PublicAddress.random(), clock, 6);
+        ChainEngine local = prefixOf(shared, shared.height(), new InMemoryChainStore());
+        ChainEngine fork = prefixOf(shared, shared.height(), new InMemoryChainStore());
+        mine(local, PublicAddress.random(), new AtomicLong(clock.get()), 4); // our own branch
+        mine(fork, PublicAddress.random(), new AtomicLong(clock.get() + 1), 3); // the seed's, shorter
+        HeaderSynchronizer sync = new HeaderSynchronizer(local);
+
+        BigInteger forkProven = sync.provenBaseWork(new EnginePeer(fork), FOREVER);
+        assertEquals(fork.totalWork(), forkProven, "the seed proves what its own chain carries");
+        assertTrue(sync.provenBaseWork(new EnginePeer(local), FOREVER).compareTo(forkProven) > 0,
+            "a seed on our own, longer chain ranks first");
     }
 
     @Test
@@ -1245,7 +1267,7 @@ class HeaderSynchronizerTest {
 
     /**
      * REORG-17 — refusal is free on the cheap bound too: a deep-fork peer that cannot even claim
-     * more than our base work is turned away before the limiter is charged, so it cannot use up the
+     * more than our work is turned away before the limiter is charged, so it cannot use up the
      * interval a stranded-node assessment needs.
      */
     @Test
@@ -1255,7 +1277,7 @@ class HeaderSynchronizerTest {
         ChainEngine light = newShallowEngine(new InMemoryChainStore());
         mine(light, PublicAddress.random(), new AtomicLong(0), 5);
         EnginePeer tooLightToMatter = new EnginePeer(light) {
-            @Override public BigInteger totalWork() { return victim.baseWork(); }
+            @Override public BigInteger totalWork() { return victim.totalWork(); }
         };
         ChainEngine heavy = newShallowEngine(new InMemoryChainStore());
         mine(heavy, PublicAddress.random(), new AtomicLong(0), 80); // far past twice our work
@@ -1271,7 +1293,7 @@ class HeaderSynchronizerTest {
 
     /**
      * REORG-17 — the other side of the cheap bound, pinned as the intended trade: the walk that
-     * learns the margin needs the limiter first, so a claim even one unit above our base work (under
+     * learns the margin needs the limiter first, so a claim even one unit above our work (under
      * the margin, so it earns no flag) uses up the interval, and a heavy peer asking in the same
      * interval waits for the next one.
      */
@@ -1282,7 +1304,7 @@ class HeaderSynchronizerTest {
         ChainEngine light = newShallowEngine(new InMemoryChainStore());
         mine(light, PublicAddress.random(), new AtomicLong(0), 5);
         EnginePeer barelyAbove = new EnginePeer(light) {
-            @Override public BigInteger totalWork() { return victim.baseWork().add(BigInteger.ONE); }
+            @Override public BigInteger totalWork() { return victim.totalWork().add(BigInteger.ONE); }
         };
         ChainEngine heavy = newShallowEngine(new InMemoryChainStore());
         mine(heavy, PublicAddress.random(), new AtomicLong(0), 80);

@@ -84,11 +84,19 @@ public final class NodeApi {
     // Request-body bytes reserved at once across this node's API (per servlet): 64 MiB. Each body
     // reserves its route's full cap, not its declared length: fifteen /submit bodies at the 4 MiB
     // block cap, or ~8 000 small bodies. A body past it is 429 "server busy", the shed answer that
-    // gossip senders already treat as pacing. There is no per-client share: sixteen connections that
-    // announce bodies and send none hold the whole budget for up to one deadline each, and can
-    // repeat that, refusing honest /submit gossip for as long as they do (availability trade-off,
-    // A-7 in docs/node-api/spec.md).
+    // gossip senders already treat as pacing. One client holds at most CLIENT_IN_FLIGHT_BODY_BYTES of
+    // it, so five clients that announce bodies and send none still hold the whole budget for up to
+    // one deadline each, and can repeat that, refusing honest /submit gossip for as long as they do
+    // (availability trade-off, A-7 in docs/node-api/spec.md).
     static final int IN_FLIGHT_BODY_BYTES = 64 * 1024 * 1024;
+    // One client's share of that budget: 16 MiB, three bodies at the 4 MiB block cap or about 125 at
+    // the transaction cap. The client is the key of every other per-client share (clientShareKey: the
+    // IPv4 address or the IPv6 /48, the right-most X-Forwarded-For hop behind a trusted proxy); a
+    // direct loopback client, this host itself, is held to the whole budget only. Measured on two
+    // nodes (A-7 in docs/node-api/spec.md): a mining peer held at most two block bodies at once at the
+    // node it pushes to, half of the share; a wallet one transaction body; an explorer none. Past it
+    // the body is answered 429 before any of it is read, as past the whole budget.
+    static final int CLIENT_IN_FLIGHT_BODY_BYTES = 16 * 1024 * 1024;
 
     // Well-known ActiveJ header tokens: the HTTP parser interns incoming Origin/Host under these, and
     // a custom HttpHeaders.of("Origin"/"Host") token no longer matches them (it did in 6.0-beta2, but
@@ -319,7 +327,7 @@ public final class NodeApi {
                                        java.util.concurrent.Executor sync,
                                        boolean protectReads, boolean trustXff) {
         int maxBlockBody = node.params().maxBlockSizeBytes() + 1024;
-        RequestBodyBudget bodies = new RequestBodyBudget(IN_FLIGHT_BODY_BYTES);
+        RequestBodyBudget bodies = new RequestBodyBudget(IN_FLIGHT_BODY_BYTES, CLIENT_IN_FLIGHT_BODY_BYTES);
         DashboardAssets dashboard = DashboardAssets.load();
         DocsAssets docs = DocsAssets.load();
 
@@ -376,7 +384,7 @@ public final class NodeApi {
             .with(GET, "/info", req -> offload(blocking, () -> infoResponse(node)))
             // ---- peer registry ----
             .with(GET, "/peers", req -> ok(peersResponse(node)))
-            .with(POST, "/add_peer", req -> withBody(req, SMALL_BODY, BODY_DEADLINE, bodies, body -> Promise.of(guardedResponse(() -> {
+            .with(POST, "/add_peer", req -> withBody(req, clientShareKey(req, trustXff), SMALL_BODY, BODY_DEADLINE, bodies, body -> Promise.of(guardedResponse(() -> {
                 String url = parseJson(body.getString(StandardCharsets.UTF_8)).getString("url");
                 node.addPeer(url);
                 return statusOkResponse();
@@ -384,12 +392,12 @@ public final class NodeApi {
             // ---- boxes / scans ----
             .with(GET, "/box", req -> offload(blocking, () -> BoxApi.box(node, req)))
             .with(GET, "/boxes", req -> offload(blocking, () -> BoxApi.boxes(node, req)))
-            .with(POST, "/scan/register", req -> withBody(req, SMALL_BODY, BODY_DEADLINE, bodies, body -> Promise.of(guardedResponse(() -> {
+            .with(POST, "/scan/register", req -> withBody(req, clientShareKey(req, trustXff), SMALL_BODY, BODY_DEADLINE, bodies, body -> Promise.of(guardedResponse(() -> {
                 int id = node.registerScan(scanOwner(req, trustXff), rhizome.core.box.ScanPredicate.fromJson(
                     parseJson(body.getString(StandardCharsets.UTF_8))));
                 return scanIdResponse(id);
             }))))
-            .with(POST, "/scan/deregister", req -> withBody(req, SMALL_BODY, BODY_DEADLINE, bodies, body -> Promise.of(guardedResponse(() -> {
+            .with(POST, "/scan/deregister", req -> withBody(req, clientShareKey(req, trustXff), SMALL_BODY, BODY_DEADLINE, bodies, body -> Promise.of(guardedResponse(() -> {
                 int id = parseJson(body.getString(StandardCharsets.UTF_8)).getInt("scanId");
                 return removedResponse(node.deregisterScan(scanOwner(req, trustXff), id));
             }))))
@@ -408,7 +416,7 @@ public final class NodeApi {
             // ---- contract logs / dry run ----
             .with(GET, "/logs", req -> offload(blocking, () -> ContractApi.logs(node, req)))
             .with(GET, "/logs/stream", req -> guarded(() -> ContractApi.logStream(sse, clientKey(req, trustXff), clientSubnetKey(req, trustXff))))
-            .with(POST, "/call_readonly", req -> withBody(req, TX_BODY, BODY_DEADLINE, bodies, body -> offload(blocking, () ->
+            .with(POST, "/call_readonly", req -> withBody(req, clientShareKey(req, trustXff), TX_BODY, BODY_DEADLINE, bodies, body -> offload(blocking, () ->
                 ContractApi.callReadonly(node, parseJson(body.getString(StandardCharsets.UTF_8))))))
             // ---- peer sync / gossip ingest ----
             .with(GET, "/sync", req -> guardedAsync(() -> SyncApi.sync(node, req, sync)))
@@ -418,7 +426,7 @@ public final class NodeApi {
             .with(POST, "/add_transaction_json", req -> {
                 String client = clientKey(req, trustXff);
                 boolean tracked = replayTracked(req, trustXff);
-                return withBody(req, JSON_TX_BODY, JSON_TX_BODY_DEADLINE, bodies, body -> offload(ingest, () -> {
+                return withBody(req, clientShareKey(req, trustXff), JSON_TX_BODY, JSON_TX_BODY_DEADLINE, bodies, body -> offload(ingest, () -> {
                     Transaction t = decodeOrStrike(node, client,
                         () -> Transaction.of(parseJson(body.getString(StandardCharsets.UTF_8))));
                     return admitTransaction(node, t, client, tracked);
@@ -427,7 +435,7 @@ public final class NodeApi {
             .with(POST, "/add_transaction", req -> {
                 String client = clientKey(req, trustXff);
                 boolean tracked = replayTracked(req, trustXff);
-                return withBody(req, TX_BODY, BODY_DEADLINE, bodies, body -> offload(ingest, () -> {
+                return withBody(req, clientShareKey(req, trustXff), TX_BODY, BODY_DEADLINE, bodies, body -> offload(ingest, () -> {
                     Transaction t = decodeOrStrike(node, client,
                         () -> Transaction.of(TransactionDto.fromBuffer(body.getArray())));
                     return admitTransaction(node, t, client, tracked);
@@ -436,7 +444,7 @@ public final class NodeApi {
             .with(POST, "/submit", req -> {
                 String client = clientKey(req, trustXff);
                 boolean tracked = replayTracked(req, trustXff);
-                return withBody(req, maxBlockBody, BLOCK_BODY_DEADLINE, bodies, body -> offload(ingest, () -> {
+                return withBody(req, clientShareKey(req, trustXff), maxBlockBody, BLOCK_BODY_DEADLINE, bodies, body -> offload(ingest, () -> {
                     Block block = decodeOrStrike(node, client, () -> BlockCodec.decode(body.getArray()));
                     if (tracked && node.isReplayedPush(client, block.hash())) {
                         return replayRefused();
@@ -669,7 +677,7 @@ public final class NodeApi {
     /**
      * Reads a request body of at most {@code cap} bytes within {@code deadline} of the read's start,
      * then hands it to {@code handler}. The {@code budget} is reserved for {@code cap}, the most the
-     * body can buffer. The reservation ends when the handler's answer settles, not when the read does:
+     * body can buffer, in total and in the share of {@code client} ({@code null}: this host, no share). The reservation ends when the handler's answer settles, not when the read does:
      * the finished body stays referenced by the handler, and by the ingest pool's queue while it waits
      * for a worker, so releasing it at the end of the read would let the queue hold bodies outside the
      * budget. When the read itself fails, the reservation ends when its stream is closed: a timed-out
@@ -685,15 +693,19 @@ public final class NodeApi {
      * 415 before any route runs, because {@code takeBodyStream} inflates a gzip body, each buffered
      * input buffer whole, before this cap sees any of it.
      */
-    private static Promise<HttpResponse> withBody(HttpRequest req, int cap, java.time.Duration deadline,
-                                                  RequestBodyBudget budget,
+    private static Promise<HttpResponse> withBody(HttpRequest req, String client, int cap,
+                                                  java.time.Duration deadline, RequestBodyBudget budget,
                                                   io.activej.async.function.AsyncFunctionEx<ByteBuf, HttpResponse> handler) {
         // A body that is refused or fails is closed, not left unread: an unread body keeps buffering
         // in the connection up to the server's own body ceiling, outside this budget.
         ChannelSupplier<ByteBuf> stream = req.takeBodyStream();
-        if (!budget.tryAcquire(cap)) {
-            dropAfterResponse(stream, new MalformedHttpException("server busy"));
-            return errorJson(429, "server busy").toPromise();
+        RequestBodyBudget.Grant grant = budget.tryAcquire(client, cap);
+        if (grant != RequestBodyBudget.Grant.GRANTED) {
+            // A whole answer before any byte of the body is read; the connection goes one grace later.
+            String why = grant == RequestBodyBudget.Grant.CLIENT_FULL
+                ? "too many request bodies in flight from this client" : "server busy";
+            dropAfterResponse(stream, new MalformedHttpException(why));
+            return errorJson(429, why).toPromise();
         }
         Promise<ByteBuf> body = ChannelSupplier.collect(stream, new ByteBufs(), (bufs, buf) -> {
             if (bufs.remainingBytes() + buf.readRemaining() > cap) {
@@ -704,16 +716,16 @@ public final class NodeApi {
             bufs.add(buf);
         }, ByteBufs::takeRemaining);
         Promise<ByteBuf> read = Promises.timeout(deadline, body);
-        read.whenException(e -> dropAfterResponse(stream, e, () -> budget.release(cap)));
+        read.whenException(e -> dropAfterResponse(stream, e, () -> budget.release(client, cap)));
         return read.then(buf -> {
             Promise<HttpResponse> answer;
             try {
                 answer = handler.apply(buf);
             } catch (Exception e) {
-                budget.release(cap);
+                budget.release(client, cap);
                 throw e;
             }
-            return answer.whenComplete(() -> budget.release(cap));
+            return answer.whenComplete(() -> budget.release(client, cap));
         }, e -> e instanceof AsyncTimeoutException
             ? errorJson(408, "request body timeout").toPromise()
             : Promise.ofException(e));

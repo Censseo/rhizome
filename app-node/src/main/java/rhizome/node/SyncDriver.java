@@ -65,6 +65,16 @@ final class SyncDriver {
      */
     private static final long PROGRESS_WARN_ROUNDS = 6;
 
+    /**
+     * A peer past the reorg horizon is refused every round for as long as the split lasts, and the
+     * operator of a node on the losing side must hear of it: the first refusal of a peer is a warning
+     * that names the runbook, its repeats within this period stay at debug level.
+     */
+    static final long REORG_HORIZON_WARN_PERIOD_MS = 60 * 60 * 1000L;
+
+    /** Peers whose horizon warning was given in the last period; bounded well above the peer table. */
+    private final OncePerPeriod horizonWarnings = new OncePerPeriod(REORG_HORIZON_WARN_PERIOD_MS, 1024);
+
     private final ChainEngine engine;
     // One for the driver's lifetime: its DifficultyMemo is synchronized and self-invalidating, and
     // a fresh synchronizer per round threw the memo away, re-folding difficulty from genesis.
@@ -248,13 +258,24 @@ final class SyncDriver {
                         catchingUp |= holding && engine.height() - heightBefore >= fullWindow;
                     }
                     case PEER_INVALID -> penalize(peerUrl, dialled, PENALTY_INVALID, "served an invalid chain");
-                    case REORG_TOO_DEEP ->
+                    case REORG_TOO_DEEP -> {
                         // Deliberately NO ban score: a branch past the reorg horizon is not
                         // misbehaviour (the peer cannot help how deep its fork is), and scoring
                         // it locked forked camps into a mutual 1 h ban, renewed hourly — the
-                        // permanent split the replay measured (see the constant comment).
-                        log.debug("Peer {} is past the reorg horizon (finality); nothing to adopt",
-                            peerUrl);
+                        // permanent split the replay measured (see the constant comment). But it is
+                        // a split this node cannot heal alone, so it must reach the operator: a
+                        // warning per peer and per hour, the repeats at debug level.
+                        if (horizonWarnings.allow(peerUrl, engine.nowMillis())) {
+                            log.warn("Peer {} is past the reorg horizon (finality); nothing to adopt. Its branch "
+                                + "forks too far below this node's tip to be followed (finality window: {} "
+                                + "blocks), and the peer will not follow this node either: see RB-01 in "
+                                + "docs/operations/runbooks.md (said once an hour per peer)",
+                                ApiResponses.sanitizeForLog(peerUrl, 256), engine.params().maxReorgDepth());
+                        } else {
+                            log.debug("Peer {} is past the reorg horizon (finality); nothing to adopt",
+                                peerUrl);
+                        }
+                    }
                     case INCOMPATIBLE -> penalize(peerUrl, dialled, PENALTY_INCOMPATIBLE, "wrong network / genesis");
                     case PEER_PRUNED ->
                         log.debug("Peer {} pruned the bodies we need; trying another source", peerUrl);

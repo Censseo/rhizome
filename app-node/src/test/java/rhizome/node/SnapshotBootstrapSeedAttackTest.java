@@ -39,7 +39,7 @@ class SnapshotBootstrapSeedAttackTest {
      * cheaply-mined, structurally valid header chain: the joiner adopted the first snapshot that
      * verified, with no comparison against any other seed. The joiner now requires the candidate's
      * HeaderChain-proven work, validated to its TIP, to reach the work the other reachable seeds
-     * report (within a stated tolerance for uncle work and tip skew), and refuses before spooling
+     * report (within a stated tolerance for tip skew), and refuses before spooling
      * a single chunk or touching a store; a chain the peer advertises but cannot serve to its tip
      * is refused too.
      */
@@ -61,6 +61,25 @@ class SnapshotBootstrapSeedAttackTest {
         // Advertising a tip it cannot serve headers for: validated to the TIP, so refused.
         var phantom = new SnapTestFixture.Peer(50, f.info(), f.chain(5), f.chunk, BigInteger.TEN);
         assertFalse(run(SnapTestFixture.PARAMS, f, new SnapTestFixture.Target(), phantom, BigInteger.ZERO));
+    }
+
+    /**
+     * NET-16 — The tolerance is one eighth of the work the other seeds report, checked on both sides of the
+     * bound: a candidate that proves exactly seven eighths of it is adopted, one unit of work less is
+     * refused before any store is touched. The test above sits far from the bound on both sides, so a
+     * tolerance of one half passed it too.
+     */
+    @Test
+    void theToleranceIsOneEighthOfTheOtherSeedsWorkAndNoMore() {
+        SnapTestFixture f = new SnapTestFixture();
+        List<BlockHeader> chain = f.chain(5);
+        // Proven work 80 (genesis + heights 2..5 at difficulty 4). Floor = required - required / 8, in integers.
+        assertTrue(run(SnapTestFixture.PARAMS, f, new SnapTestFixture.Target(), honest(f, chain),
+            BigInteger.valueOf(91)), "91 - 11 = 80, the proven work exactly: adopted");
+        var refused = new SnapTestFixture.Target();
+        assertFalse(run(SnapTestFixture.PARAMS, f, refused, honest(f, chain), BigInteger.valueOf(92)),
+            "92 - 11 = 81, one unit above the proven work: refused");
+        assertFalse(refused.bootstrapping, "refused before any store was touched");
     }
 
     /**

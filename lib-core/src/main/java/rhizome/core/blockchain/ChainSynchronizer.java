@@ -71,14 +71,9 @@ public final class ChainSynchronizer {
     }
 
     private Result syncFromOrThrow(PeerSource peer) {
-        // Prefilter against BASE work (not the uncle-inclusive total), matching the base-only adoption
-        // gate below — see HeaderSynchronizer.syncFrom for the full rationale (audit 5th-pass,
-        // reorg-gate metric). peer.totalWork() bounds the peer's base work from above, so this never
-        // skips a peer the adoption gate would accept, and over-reporting still can't force a reorg.
-        // STRICT skip: a peer at exactly our base work may still win the gate's deterministic
-        // tiebreak (equal base, equal total, smaller PoW digest), so it must reach the gate.
-        BigInteger peerTotal = peer.totalWork();
-        if (peerTotal.compareTo(engine.baseWork()) < 0) {
+        // Prefilter: a peer that does not even claim our work cannot win. STRICTLY less: at exactly our
+        // work the digest of its tip may win. See HeaderSynchronizer.syncFrom.
+        if (peer.totalWork().compareTo(engine.totalWork()) < 0) {
             return Result.NO_CHANGE;
         }
 
@@ -118,7 +113,7 @@ public final class ChainSynchronizer {
             // Gossip or the local producer landing this height first is a race, not misbehaviour.
             return isApplyRace(rejected[0]) ? Result.NO_CHANGE : Result.PEER_INVALID;
         }
-        return reorg(peer, forkHeight, localHeightAtProbe, peerTotal);
+        return reorg(peer, forkHeight, localHeightAtProbe);
     }
 
     /**
@@ -261,7 +256,7 @@ public final class ChainSynchronizer {
         }
     }
 
-    private Result reorg(PeerSource peer, long forkHeight, long localHeightAtProbe, BigInteger peerTotal) {
+    private Result reorg(PeerSource peer, long forkHeight, long localHeightAtProbe) {
         long depth = engine.height() - forkHeight;
         if (ReorgSupport.tooDeep(engine, forkHeight)) {
             return Result.REORG_TOO_DEEP;
@@ -280,7 +275,7 @@ public final class ChainSynchronizer {
         // addBlock rejects, buying the attacker a pop/restore cycle per round. HeaderChain.validate
         // recomputes the expected difficulty from header timestamps, enforces MTP, the
         // min-block-time and future bounds, the checkpoint and the structural uncle limits BEFORE
-        // any local mutation, and returns the branch's base-only work in the same pass.
+        // any local mutation, and returns the branch's own work in the same pass.
         List<BlockHeader> branchHeaders = new ArrayList<>(branch.size());
         for (Block block : branch) {
             branchHeaders.add(BlockHeader.of(block));
@@ -293,29 +288,10 @@ public final class ChainSynchronizer {
         if (!validated.valid()) {
             return Result.PEER_INVALID;
         }
-        int cmp = validated.work().compareTo(ReorgSupport.localWorkAboveFork(engine, forkHeight));
-        if (cmp < 0) {
-            // Claimed heavy, proved light: a structurally valid branch that merely loses the fork race
-            // is not a protocol violation — return NO_CHANGE so an honest total-heavier/base-lighter
-            // peer is not banned on the first strike (audit 5th-pass, reorg-gate metric).
+        if (!ReorgSupport.headersWin(engine, forkHeight, validated.work(), branchHeaders.get(branchHeaders.size() - 1))) {
+            // A structurally valid branch that loses the fork race is not a protocol violation:
+            // NO_CHANGE, so an honest peer is not banned on the first strike (audit 5th-pass).
             return Result.NO_CHANGE;
-        }
-        if (cmp == 0) {
-            // Base-work tie: descend to the GHOST vote only when there is an arbitration worth
-            // rendering (see HeaderSynchronizer for the full rationale — the S7 metastable-split
-            // fix, extended with the deterministic proof-of-work-digest tiebreak for EXACT total ties
-            // so two equal-rate mining camps cannot stay split forever).
-            int totalCmp = peerTotal.compareTo(engine.totalWork());
-            if (totalCmp < 0) {
-                return Result.NO_CHANGE;
-            }
-            if (totalCmp == 0) {
-                BlockHeader branchTip = branchHeaders.get(branchHeaders.size() - 1);
-                if (branchTip.id() != peer.height()
-                        || !ReorgSupport.tipWinsTie(engine.params(), branchTip, engine.tipHeader())) {
-                    return Result.NO_CHANGE;
-                }
-            }
         }
 
         // --- Stateful apply, with exact restore on failure ---
@@ -385,22 +361,15 @@ public final class ChainSynchronizer {
                         return Result.PEER_INVALID;
                     }
                 }
-                // GHOST fork choice (§3.7, audit S4): the base-only gate above is the anti-DoS prefilter;
-                // the authoritative choice, now that the bodies applied and addBlock validated every uncle
-                // ref, weights genuine uncle work via engine.totalWork(). Adopt the peer branch only if its
-                // uncle-inclusive total strictly exceeds ours — a base-heavier but subtree-lighter branch must
-                // not displace our heavier GHOST subtree. Validated uncle work only, so no M4 inflation lever.
-                // An EXACT total tie is decided by the same deterministic tiebreak the gate applied
-                // (ReorgSupport.tipWinsTie: smaller proof-of-work digest wins) — the equal-rate-camp case
-                // that would otherwise stay split forever (testnet campaign S5/S7 replay).
-                int totalCmp = engine.totalWork().compareTo(local.totalWork());
-                if (totalCmp < 0 || (totalCmp == 0
-                        && !ReorgSupport.tipWinsTie(engine.params(), engine.tipHeader(), local.tip()))) {
+                // The fork choice once more, against the branch as it was popped: our own could have
+                // grown between the gate and this lock. The same function the gate asked.
+                if (!ReorgSupport.wins(engine.params(), engine.totalWork(), engine.tipHeader(),
+                        local.totalWork(), local.tip())) {
                     ReorgSupport.restore(engine, forkHeight, local);
                     return Result.NO_CHANGE;
                 }
                 // The branch we just replaced is valid work that lost the fork race; keep its
-                // blocks as orphans so a later block can reference them as uncles (GHOST).
+                // blocks as orphans so a later block can cite them as uncles and pay their miners.
                 for (Block block : local.blocks()) {
                     engine.registerOrphan(block);
                 }

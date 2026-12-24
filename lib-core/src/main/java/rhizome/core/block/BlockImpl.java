@@ -70,7 +70,7 @@ public final class BlockImpl implements Block {
 
     /**
      * Hashes of referenced uncle blocks (valid orphans sharing a recent ancestor).
-     * Empty for a plain block; the basis of the GHOST fork choice. Committed in the
+     * Empty for a plain block; the basis of the GHOST uncle rewards. Committed in the
      * header hash only when non-empty, so an uncle-less block hashes exactly as it
      * did before uncles existed.
      */

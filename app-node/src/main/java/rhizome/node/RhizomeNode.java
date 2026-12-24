@@ -362,6 +362,9 @@ public final class RhizomeNode implements AutoCloseable {
         log.info("Rhizome node started: build={} network={} height={} apiPort={} mining={} seedPeers={}",
             buildIdentity(), config.params().networkName(), components.engine().height(), config.apiPort(),
             config.miner().isPresent(), config.peers().size());
+        // The configured seeds never went through the check an announced peer gets: probe each one once,
+        // off this thread, so a seed on another ruleset is a warning in the journal, not a silent split.
+        components.service().checkConfiguredSeeds();
         // The open-bind posture is only reachable through the RHIZOME_ALLOW_OPEN_API override
         // (assemble() refuses it otherwise) — surface it loudly (audit H-2). A loopback bind behind a
         // proxy is warned about once, in assemble(), with the proxy wording; this banner names the bind.

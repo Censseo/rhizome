@@ -157,8 +157,8 @@ rendering of the **same** per-tip cache `/stats` reads (`DashboardApi.metrics`) 
 poll costs the read budget nothing beyond what `/stats` already costs, no new instrumentation,
 no new lock. Same cost/guard classification as `/stats`
 (`STATS_WINDOW` cost, `READ_BUDGET` gate, [node-api](../node-api/spec.md) A-14's reorg-window
-503). Exported gauges: `rhizome_height`, `rhizome_difficulty`, `rhizome_total_work` (a `double`
-— the exact `BigInteger` detail stays JSON-only on `/stats`), `rhizome_peers`,
+503). Exported gauges: `rhizome_height`, `rhizome_difficulty`, `rhizome_total_work` (own
+blocks, uncles not counted; a `double` — the exact `BigInteger` detail stays JSON-only on `/stats`), `rhizome_peers`,
 `rhizome_mempool_size`, `rhizome_avg_block_interval_ms`, `rhizome_last_block_timestamp_seconds`,
 `rhizome_reorg_in_progress` (0/1), `rhizome_degraded` (0/1 — the *string* is `/stats`-only;
 `/metrics` collapses it to a boolean gauge, since OpenMetrics gauges carry no string payload),

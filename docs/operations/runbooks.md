@@ -18,9 +18,13 @@
   Field nuance (2026-09-28 campaign-11 partition): a node that keeps **mining** through the
   split shows this counter staying `0` — its own blocks count as height progress. The reliable
   symptom is the horizon line below plus a persistently divergent tip, not this counter.
-- The node's logs contain `"is past the reorg horizon (finality); nothing to adopt"` — the exact
-  message `SyncDriver` logs for a peer whose chain the engine judged `REORG_TOO_DEEP`
-  ([consensus](spec.md) C-7's finality window, `maxReorgDepth`).
+- The node's logs contain the warning `"is past the reorg horizon (finality); nothing to adopt"`,
+  which names the peer and this runbook — the exact message `SyncDriver` logs for a peer whose chain
+  the engine judged `REORG_TOO_DEEP` ([consensus](spec.md) C-7's finality window, `maxReorgDepth`).
+  It is a warning once an hour per peer, and the repeats in between are at debug level: a journal
+  that stays quiet for the next hour does not mean the split has healed. It is printed
+  for a peer that claims at least as much work as this node has, and the claim is not proved: one
+  unknown peer in this line proves nothing. Go through **Confirm** before any action.
 - Crucially: **`syncPeersBanned` (`/stats`) / `rhizome_sync_peers_banned` (`/metrics`) stays
   `0`.** This is deliberate, not a bug to chase — `REORG_TOO_DEEP` carries **no** ban score by
   design (`SyncDriver.PENALTY_INVALID`'s own comment: a branch past the reorg horizon is not
@@ -54,8 +58,8 @@
    `degraded` is non-null, this is RB-02, not RB-01 — a `REORG_TOO_DEEP` peer response is a
    perfectly healthy outcome for a node whose own state is sound.
 3. Determine which side of the split this node is on by **cumulative work**
-   ([consensus](spec.md) C-7: work is compared base-only, no uncle term, strictly-greater to
-   adopt) — not by height alone, and not by asking the node itself, which cannot see the other
+   ([consensus](../consensus/spec.md) C-7: `/total_work` counts the chain's own blocks and no
+   uncles, and it is the number the nodes choose by) — not by height alone, and not by asking the node itself, which cannot see the other
    branch's true weight past its own reorg window. Corroborate with multiple independent peers,
    not just one.
 
@@ -107,10 +111,11 @@ string.
   to revert during a pop, or a store refused a write. This is a **hard barrier**, not a hint — the
   node refuses every new-tip block (including a direct extension of its own chain) and pauses
   production, so it stops progressing entirely until addressed.
-- If the string starts with "a store refused a write", check the disk first (`df` on the
-  `RHIZOME_DATA` volume, then the kernel log for I/O errors): a restart on a disk that is still
-  full brings the same mark back at the next block. Free space or enlarge the volume (RB-04),
-  then restart.
+- If the string names a store that failed ("a store refused a write (…)", or a commit, a dry run or
+  a rollback that failed with "box store … failed", "state node batch write failed" and the like),
+  check the disk first (`df` on the `RHIZOME_DATA` volume, then the kernel log for I/O errors): a
+  restart on a disk that is still full brings the same mark back at the next block. Free space or
+  enlarge the volume (RB-04), then restart: the boot recovery finds the state exact.
 - Distinguish this from `reorgInProgress == true` (RB-01-adjacent): a reorg window simply being
   *open* is normal and self-clears; `degraded` non-null means a reorg **failed partway through**.
 
@@ -379,6 +384,53 @@ The gate is `./gradlew releaseCheck`; the pipeline that runs it and publishes is
    (`ReleaseSmokeTest`: mining, sync, a payment relayed through a non-mining node, a contract, a
    token, a box, a clean restart, a from-genesis resync).
 
+**Upgrading a node that runs an older binary**
+
+A node running a binary without this fix must not be restarted once its chain is long; deploying
+this build recovers it. The fix is the bound on range deletions in each store: the older binary
+replays all of them from its log at boot, with a memory cost in their count squared, and a node with
+a long chain is killed for memory at every start. So replace the binary first and restart once, onto
+this build; do not restart the old one, not even to change a setting.
+
+**A release that changes how nodes choose between two branches**
+
+The line `forkChoice=` of the ruleset names that rule. When a release changes it, every node of the
+network must change together: miners, seeds and plain relays.
+
+An old node and a new one still accept each other, exchange blocks and agree as long as there is one
+chain. When there are two branches, they can choose differently: the earlier rule also counted the work
+of the uncles a branch cites, this one counts only the branch's own blocks.
+
+- After an ordinary race (two blocks at the same height), each can stay on its own block until the next
+  one arrives. That settles itself.
+- After a network cut, the old node can stay on the branch with more uncles and the new one on the
+  longer branch. Neither bans the other and neither shows an error: each believes it is right. They
+  agree again only when one branch leads under both rules. If that takes more than `maxReorgDepth`
+  blocks, they never agree again, and the losing side must be wiped and synced afresh (RB-01).
+
+What to do:
+
+1. Announce one time to every operator. Stop **all** the nodes, miners first.
+2. Install the new binary everywhere, then start the seeds, then the others, the miners last.
+3. On each node, check the first log line (`build=<version>+<commit>`) and `/info` `rulesetVersion`: all
+   the values must be equal. A node checks the seeds of its own configuration once when it starts, and a
+   peer that announces itself when it arrives, and names one on another release in a warning
+   (`runs a different consensus ruleset`). Do not wait for that line to find a forgotten node: it comes
+   only from a node that lists the forgotten one as a seed, or that the forgotten one announces itself
+   to, and a seed is checked only when the node that lists it starts.
+4. Check that `tipHash` is the same on all nodes before you start the miners.
+
+The data on disk needs no conversion: the total is computed from the headers at each start. The figure
+`rhizome_total_work` (and `/stats` `totalWork`) drops once, at the upgrade, by the work of the uncles it
+used to count. That is not a loss of blocks: `height` does not move. An alert on a falling total must be
+silenced for the upgrade. Going back to the earlier binary needs no conversion either: it counts the
+uncles again, and the figure rises by the same amount.
+
+Do not start a node from a snapshot (`RHIZOME_SYNC=snap`) while the seeds run different builds. The new
+node checks the work its seed proves against the figures the other seeds report; an older seed reports
+the work of the uncles its blocks cite on top of their own, and when that is more than about a seventh
+of the work, an honest seed is refused.
+
 **Build and certify the artifacts**
 
 ```bash
@@ -468,3 +520,25 @@ shows the real certificates, the real binary path and the real `/etc/nginx/nginx
    ```bash
    python3 -I -m unittest discover -s scripts/local-testnet/deploy -p 'test_*.py'
    ```
+
+## RB-09 — Opening a public test network
+
+Not an incident. A new network has little hash power, and anyone can rent much more than it has.
+
+**Before the announcement**: keep two or three reserve miners ready, installed, synced and stopped,
+on machines other than the seeds. Why: a rented burst raises the difficulty by up to 4 bits per
+window of 60 blocks, and once it leaves, the difficulty falls only after the remaining miners have
+found 60 more blocks at the high price (POW-10). Nothing is lost but the pace, and only hash power
+brings it back. Simulated with 160 H/s of honest hash power, about three small nodes:
+
+| Rented hash power | Then one block every | Normal pace returns after |
+|---|---|---|
+| 10 times the honest one, for 13 min | 51 s | 0.8 h |
+| 50 times, for 10 min | 205 s | 3.6 h |
+| 200 times, for 8 min | 819 s | 14 h |
+
+**Symptom**: the height advances, but blocks arrive minutes apart while every node is healthy and in
+sync. **Confirm**: `difficulty` on `/info` is several bits above its usual value. **Act**: start the
+reserve miners, and leave them on until the difficulty is back; twice the hash power halves the wait.
+Do not wipe or restart the nodes: the chain is sound. **Verify**: the difficulty falls at the next
+multiple of 60 blocks.

@@ -191,8 +191,8 @@ class CodecBoundsTest {
     @Test
     void blockCodecRejectsOutOfRangeUncleDifficulty() {
         // The full-block codec now bounds uncle difficulty like HeaderCodec (codec parity): a valid
-        // difficulty round-trips, an out-of-range one is rejected at decode before it could reach
-        // BigInteger.TWO.pow in validateUncles.
+        // difficulty round-trips, an out-of-range one is rejected at decode, before any consensus rule
+        // reads it.
         assertDoesNotThrow(() -> BlockCodec.decode(BlockCodec.encode(blockWithUncleDifficulty(5))));
         assertThrows(IllegalArgumentException.class,
             () -> BlockCodec.decode(BlockCodec.encode(blockWithUncleDifficulty(Integer.MAX_VALUE))));

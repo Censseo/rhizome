@@ -127,18 +127,9 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
     /** Next expected account nonce per sender; persisted, updated incrementally on add/pop. */
     private final NonceStore nonceStore;
 
+    /** {@code Σ 2^difficulty} over the chain's own blocks — see {@link #totalWork()}. */
     private BigInteger totalWork = BigInteger.ZERO;
-    // Base-only cumulative work (Σ 2^difficulty, no uncle/GHOST term) — the same metric the reorg
-    // ADOPTION gate uses (HeaderChain / *Synchronizer.localWorkAboveFork). totalWork adds validated
-    // uncle work on top; keeping the base total lets the sync PREFILTER compare like-with-like so an
-    // uncle-inflated local total can't make a node refuse to even look at a base-heavier peer, while a
-    // peer's self-reported totalWork (an upper bound on its base work) still can't trick it into a
-    // pop/restore — that stays gated on validated base work (audit 5th-pass, reorg-gate metric).
-    private BigInteger baseWork = BigInteger.ZERO;
     private int currentDifficulty;
-
-    /** Uncle work credited per block height, so a pop subtracts exactly what an add added. */
-    private final Map<Long, BigInteger> uncleWorkByHeight = new HashMap<>();
 
     /**
      * The highest height the stores no longer promise to hold the undo data of — journals,
@@ -614,10 +605,10 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
      * reorg. It is validated exactly like {@link #addBlock} EXCEPT that its uncle references are
      * trusted rather than re-checked against the orphan pool: those uncles passed full validation
      * when the block was first accepted, but the pool is a bounded LRU that a hostile peer can churn
-     * (spraying cheap orphans) so a referenced uncle may have been evicted meanwhile. Re-deriving the
-     * uncle work from the block's own committed references — instead of failing the restore and
-     * throwing "a full resync is required" — lets an honest node recover its own suffix without the
-     * orphan pool being a remote liveness lever (audit V5). Uncle rewards come from the same committed
+     * (spraying cheap orphans) so a referenced uncle may have been evicted meanwhile. Trusting the
+     * block's own committed references — instead of failing the restore and throwing "a full resync is
+     * required" — lets an honest node recover its own suffix without the orphan pool being a remote
+     * liveness lever (audit V5). Uncle rewards come from the same committed
      * references (via the Executor), so they are applied identically with or without the pool.
      *
      * <p>The block's own PoW is ALSO not re-verified when the block's header is identical to one
@@ -630,8 +621,8 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
      *
      * <p>Package-private (audit F2): only the in-package synchronizers may drive the trusted path,
      * and even they get the pool-free STRUCTURAL bounds on the committed refs (count cap,
-     * distinctness, difficulty range — see {@link #uncleWorkFromRefs}), so a fabricated block can
-     * never mint uncle work a normal {@link #addBlock} would have rejected.
+     * distinctness, difficulty range — see {@link UncleBounds}), so a fabricated block can never mint
+     * an uncle reward a normal {@link #addBlock} would have rejected.
      */
     ExecutionStatus restoreBlock(Block block, RestoreProof proof) {
         return addBlock(block, proof, false);
@@ -774,30 +765,23 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
             }
 
             // Structural uncle checks (GHOST): bounded count, distinct, none is the parent, and each
-            // referenced orphan is PoW-verified (memory-hard) for its work weight. Deliberately AFTER
+            // referenced orphan is PoW-verified (memory-hard) for its reward. Deliberately AFTER
             // the block's OWN PoW: a submitted block triggers up to maxUnclesPerBlock memory-hard uncle
             // hashes, and running them before line-277 let a PoW-free /submit force ~3x the hashing the
             // submitPowGate budgets (one own hash) — an event-loop DoS under the consensus lock. Gating
             // uncle verification behind the block's proven work means an attacker must do real PoW
             // before any uncle hashing runs, so it is no longer a cheap amplifier (audit 5th-pass,
             // consensus/crypto Finding: uncle-PoW-before-block-PoW).
-            BigInteger uncleWork;
-            if (trustedRestore) {
-                // Trust our own previously-validated block's uncle refs (the pool may have been
-                // churned since, audit V5) — but still enforce the pool-free STRUCTURAL bounds the
-                // committed refs carry on their own (audit F2): count cap, distinct hashes and
-                // minDifficulty <= ref.difficulty() <= block.difficulty(). A fabricated block passed
-                // to this trusted path can then never inflate uncle work/rewards beyond what a
-                // normal addBlock would accept.
-                uncleWork = uncles.uncleWorkFromRefs(b);
-                if (uncleWork == null) {
-                    return INVALID_UNCLES;
-                }
-            } else {
-                uncleWork = uncles.validateUncles(b, store);
-                if (uncleWork == null) {
-                    return INVALID_UNCLES;
-                }
+            // On a restore, trust our own previously-validated block's uncle refs (the pool may have been
+            // churned since, audit V5) — but still enforce the pool-free STRUCTURAL bounds the committed
+            // refs carry on their own (audit F2): count cap, distinct hashes and
+            // minDifficulty <= ref.difficulty() <= block.difficulty(). A fabricated block passed to this
+            // trusted path can then never inflate rewards beyond what a normal addBlock would accept.
+            boolean unclesValid = trustedRestore
+                ? UncleBounds.hold(b.uncles(), b.difficulty(), params)
+                : uncles.validateUncles(b, store);
+            if (!unclesValid) {
+                return INVALID_UNCLES;
             }
 
             java.util.Set<PublicAddress> touched = stateAccumulator == null ? null : new java.util.HashSet<>();
@@ -877,9 +861,7 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
                 if (mtpWindow.size() > params.medianTimeWindow()) {
                     mtpWindow.removeFirst();
                 }
-                totalWork = totalWork.add(BlockWork.of(b.difficulty())).add(uncleWork);
-                baseWork = baseWork.add(BlockWork.of(b.difficulty()));
-                uncleWorkByHeight.put((long) b.id(), uncleWork);
+                totalWork = totalWork.add(BlockWork.of(b.difficulty()));
                 currentDifficulty = computeDifficultyFromChain();
                 applyVotingAt(b.id()); // tally this epoch's votes if a boundary; effective next block
                 // Every retention prune below is tip-indexed: it drops what lies deeper than
@@ -983,7 +965,7 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
             revertAccountNonces(block);
             nonceStore.markSyncedThrough(height - 1);
         } catch (RuntimeException | Error revertFailure) {
-            cause.addSuppressed(revertFailure);
+            Failures.attach(cause, revertFailure);
             markDegraded("commit of block " + height + " failed (" + cause.getMessage() + ") and its"
                 + " rollback failed too (" + revertFailure.getMessage() + ") — a peripheral store is"
                 + " ahead of the chain height; new-tip blocks are refused until the node restarts"
@@ -1018,7 +1000,7 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
         try {
             revertStateDomains(height);
         } catch (RuntimeException | Error revertFailure) {
-            cause.addSuppressed(revertFailure);
+            Failures.attach(cause, revertFailure);
             markDegraded("execution of block " + height + " failed (" + cause.getMessage() + ") and the"
                 + " rollback of its committed state domains failed too (" + revertFailure.getMessage()
                 + ") — a state domain is ahead of the chain height; new-tip blocks are refused until"
@@ -1050,7 +1032,7 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
                 revertStateDomains(height);
                 return;
             } catch (RuntimeException | Error revertFailure) {
-                cause.addSuppressed(revertFailure);
+                Failures.attach(cause, revertFailure);
             }
         }
         markDegraded("dry run of block " + height + " failed (" + cause.getMessage() + ") and its state could"
@@ -1145,12 +1127,7 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
             if (voteParamsByBoundary.remove(height) != null) {
                 syncVoteableHolder();
             }
-            BigInteger uncleWork = uncleWorkByHeight.remove(height);
             totalWork = totalWork.subtract(BlockWork.of(tip.difficulty()));
-            baseWork = baseWork.subtract(BlockWork.of(tip.difficulty()));
-            if (uncleWork != null) {
-                totalWork = totalWork.subtract(uncleWork);
-            }
             currentDifficulty = computeDifficultyFromChain();
             // THEN revert the peripheral stores (each restores from its own journal and drops
             // journal + receipts in one atomic unit). A failure here is a recoverable tear: the
@@ -1459,20 +1436,15 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
         }
     }
 
+    /**
+     * The work of the chain: {@code Σ 2^difficulty} over its own blocks above genesis. It is the
+     * quantity the fork choice compares ({@link ReorgSupport#wins}) and the one a node serves; the
+     * uncles the blocks cite are paid and not counted.
+     */
     public BigInteger totalWork() {
         lock.lock();
         try {
             return totalWork;
-        } finally {
-            lock.unlock();
-        }
-    }
-
-    /** Base-only cumulative work (Σ 2^difficulty, no uncle term) — the reorg adoption-gate metric. */
-    public BigInteger baseWork() {
-        lock.lock();
-        try {
-            return baseWork;
         } finally {
             lock.unlock();
         }
@@ -1800,13 +1772,6 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
         if (ledgerCutoff > 0) {
             ledger.pruneJournals(ledgerCutoff);
         }
-        // A legal reorg pops at most maxReorgDepth blocks, so uncle-work for heights older
-        // than that is never subtracted again — evict it instead of retaining one BigInteger
-        // per height for the life of the process (audit: unbounded derived-state growth).
-        long uncleWorkFloor = tip - params.maxReorgDepth();
-        if (uncleWorkFloor > 0) {
-            uncleWorkByHeight.keySet().removeIf(h -> h < uncleWorkFloor);
-        }
         pruneDerivedStateCaches(tip); // bound vote/difficulty memo growth (audit)
         // Domain retention prunes ONLY here, on a block that stands: the stampStateRoot
         // dry run and the state-root rejections in addBlock commit domains at this height and
@@ -2037,12 +2002,10 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
         assert lock.isHeldByCurrentThread() : LOCK_REQUIRED;
 
         totalWork = BigInteger.ZERO;
-        baseWork = BigInteger.ZERO;
-        uncleWorkByHeight.clear();
         voteParamsByBoundary.clear();
         difficultyByBoundary.clear(); // recomputed from headers by computeDifficultyFromChain (P1)
         long height = store.height();
-        // Work, uncle weight and votes are recomputed from headers alone. Account nonces are
+        // Work and votes are recomputed from headers alone. Account nonces are
         // persisted and maintained incrementally, so they are reconstructed from the bodies
         // only for the heights the nonce store has not yet synced — a fresh column family
         // (one-time migration from a full archive) or a transient in-memory store at boot. A
@@ -2067,24 +2030,11 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
             if (h >= backfillFrom) {
                 commitAccountNonces(store.blockAt(h));
             }
-            // Uncle work is recomputed from the committed uncle difficulties, so the
-            // cumulative weight is restored exactly even with an empty orphan pool.
-            BigInteger uncleWork = uncleWorkOf(header);
-            uncleWorkByHeight.put(h, uncleWork);
-            totalWork = totalWork.add(BlockWork.of(header.difficulty())).add(uncleWork);
-            baseWork = baseWork.add(BlockWork.of(header.difficulty()));
+            totalWork = totalWork.add(BlockWork.of(header.difficulty()));
             applyVotingAt(h); // replay epoch tallies so the votable params are restored
         }
         if (height > nonceSynced) {
             nonceStore.markSyncedThrough(height); // persist the catch-up so the next restart skips it
-        }
-        // Evict uncle-work below the reorg horizon, mirroring the addBlock path: the rebuild loop above
-        // populated one BigInteger per height genesis->tip, but a legal reorg pops at most maxReorgDepth
-        // blocks, so older entries are never subtracted again. Without this a fresh boot at height H
-        // holds O(H) BigIntegers until the next addBlock prunes them (audit S10, benign but unbounded).
-        long uncleWorkFloor = height - params.maxReorgDepth();
-        if (uncleWorkFloor > 0) {
-            uncleWorkByHeight.keySet().removeIf(h -> h < uncleWorkFloor);
         }
         // A restarted node can only promise what its stores still hold (reconcilePeripheralStores has
         // just rewound any store left ahead of the chain). That is NOT the last maxReorgDepth heights
@@ -2099,15 +2049,6 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
         rebuildMtpWindow(); // repopulate the median-time ring from headers (P6)
         syncVoteableHolder();
         pruneDerivedStateCaches(height); // the boot replay repopulated one entry per boundary
-    }
-
-    /** Sum of 2^difficulty over a header's referenced uncles (from committed difficulties). */
-    private static BigInteger uncleWorkOf(BlockHeader header) {
-        BigInteger work = BigInteger.ZERO;
-        for (rhizome.core.block.UncleRef uncle : header.uncles()) {
-            work = work.add(BlockWork.of(uncle.difficulty()));
-        }
-        return work;
     }
 
     /**

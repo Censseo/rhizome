@@ -132,7 +132,7 @@ public final class BlockForge {
      * Commits {@code uncles} into the header — exactly what {@code BlockAssembler} does with
      * {@code engine.selectUncles()}. No fixture could otherwise construct a valid, PoW-eligible
      * {@code UncleRef} by hand, so this exists for scenarios that need a real uncle commitment
-     * (GHOST weighting, uncle-reward attribution) rather than a forged one.
+     * (fork choice, uncle-reward attribution) rather than a forged one.
      */
     public BlockForge uncles(List<UncleRef> uncles) {
         block.uncles(uncles);

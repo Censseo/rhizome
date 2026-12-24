@@ -218,6 +218,120 @@ class NodeApiSlowBodyTest {
     }
 
     /**
+     * One client holds at most {@code CLIENT_IN_FLIGHT_BODY_BYTES} of request bodies at once, its
+     * address read the way every per-client limit reads it (here the right-most X-Forwarded-For hop
+     * behind a trusted proxy). Three /submit bodies at the block cap fit; the fourth from the same
+     * client is answered 429 at once, a whole answer that names the client's limit, before any of its
+     * body is sent, while another client is still admitted. Once the first client's bodies end, it is
+     * admitted again: the share is released on every way out of a read, a dropped connection included,
+     * and after each answer: more bodies than the share holds, sent one after the other, are all admitted.
+     */
+    @Test
+    void aClientPastItsShareOfTheBodyBudgetIsRefusedWholeWhileAnotherClientIsAdmitted() throws Exception {
+        // The client's share of the push rate (API-14) lets a client start a few pushes a second; it is
+        // widened here so that the bound under test is the body share, not the rate.
+        NodeService proxiedNode = nodeWith(AdmissionControl.builder()
+            .submitShare(new RateLimiter(1000, 1000, 8192)).build());
+        var servlet = NodeApi.servlet(eventloop, proxiedNode,
+            new RateLimiter(1000, 1000, 8192), null, null, TOKEN, null, queuedIngest::add, null, false, true);
+        int proxiedPort = freePort();
+        HttpServer proxied = serve(servlet, proxiedPort);
+        eventloop.submit(() -> proxied.listen()).get();
+        int cap = params.maxBlockSizeBytes() + 1024;
+        int admitted = NodeApi.CLIENT_IN_FLIGHT_BODY_BYTES / cap;
+        List<Socket> held = new ArrayList<>();
+        try {
+            for (int i = 0; i < admitted; i++) {
+                held.add(announce(proxiedPort, "203.0.113.7"));
+            }
+            Thread.sleep(300);
+            for (Socket socket : held) {
+                assertEquals(0, socket.getInputStream().available(), "a body within the share is waited for");
+            }
+
+            Socket refused = announce(proxiedPort, "203.0.113.7");
+            held.add(refused);
+            refused.setSoTimeout(5_000);
+            String answer = new String(refused.getInputStream().readAllBytes(), StandardCharsets.ISO_8859_1);
+            assertTrue(answer.startsWith("HTTP/1.1 429 "), "past the share: " + answer);
+            int lengthAt = answer.indexOf("Content-Length: ") + "Content-Length: ".length();
+            int length = Integer.parseInt(answer.substring(lengthAt, answer.indexOf("\r\n", lengthAt)));
+            int bodyAt = answer.indexOf("\r\n\r\n") + 4;
+            String body = answer.substring(bodyAt, Math.min(answer.length(), bodyAt + length));
+            assertEquals(length, body.length(), "the whole answer arrives before the connection goes: " + answer);
+            assertTrue(body.contains("in flight from this client"), "the answer names the client's limit: " + body);
+
+            Socket other = completeSubmit(proxiedPort, "203.0.113.8");
+            held.add(other);
+            awaitQueued(1);
+            drainIngest();
+
+            for (int i = 0; i < admitted; i++) {
+                held.get(i).close(); // the client goes away: its reads fail and their reservations end
+            }
+            long deadline = System.nanoTime() + 5_000_000_000L;
+            boolean readmitted = false;
+            while (!readmitted && System.nanoTime() < deadline) {
+                Socket again = completeSubmit(proxiedPort, "203.0.113.7");
+                held.add(again);
+                Thread.sleep(100);
+                readmitted = queuedIngest.size() == 1;
+                if (!readmitted) {
+                    assertTrue(statusLine(again).startsWith("HTTP/1.1 429 "), "refused while the share is held");
+                }
+            }
+            assertTrue(readmitted, "the client is admitted again once its bodies have ended");
+
+            drainIngest();
+            for (int i = 0; i <= admitted; i++) {
+                Socket next = completeSubmit(proxiedPort, "203.0.113.7");
+                held.add(next);
+                awaitQueued(1);
+                drainIngest();
+                assertTrue(statusLine(next).startsWith("HTTP/1.1 400 "), "an answered body gives its share back");
+            }
+        } finally {
+            for (Socket socket : held) {
+                socket.close();
+            }
+            drainIngest();
+            eventloop.submit(() -> proxied.close()).get();
+            proxiedNode.close();
+        }
+    }
+
+    /** A node like the one of {@link #setUp}, under the given admission budgets. */
+    private NodeService nodeWith(AdmissionControl admission) {
+        LedgerSnapshot snapshot = new LedgerSnapshot("test", 0, params.chainId());
+        var verifier = new SignatureVerifier();
+        ChainEngine engine = ChainEngine.boot(params, TestNodeStores.inMemory(), snapshot).verifier(verifier).build();
+        return new NodeService(engine, new MemPool(params, verifier, engine, 1000), admission);
+    }
+
+    /** Opens a connection through the trusted proxy for {@code client} and announces a 1 KiB /submit body it never sends. */
+    private static Socket announce(int toPort, String client) throws IOException {
+        Socket socket = new Socket();
+        socket.connect(new InetSocketAddress("127.0.0.1", toPort), 5_000);
+        String head = head("POST /submit", 1024);
+        head = head.substring(0, head.length() - 2) + "X-Forwarded-For: " + client + "\r\n\r\n";
+        socket.getOutputStream().write(head.getBytes(StandardCharsets.ISO_8859_1));
+        socket.getOutputStream().flush();
+        return socket;
+    }
+
+    /** As {@link #completeSubmit()}, through the trusted proxy for {@code client}. */
+    private static Socket completeSubmit(int toPort, String client) throws IOException {
+        Socket socket = new Socket();
+        socket.connect(new InetSocketAddress("127.0.0.1", toPort), 5_000);
+        socket.setSoTimeout(5_000);
+        String head = head("POST /submit", 1);
+        head = head.substring(0, head.length() - 2) + "X-Forwarded-For: " + client + "\r\n\r\n";
+        socket.getOutputStream().write((head + "x").getBytes(StandardCharsets.ISO_8859_1));
+        socket.getOutputStream().flush();
+        return socket;
+    }
+
+    /**
      * A /submit body that is read in full is handed to the ingest pool, which holds it queued, and
      * its reservation must last until its handler answers: a queued body still occupies memory. With
      * the budget released at the end of the read, the sixteenth complete body would be admitted and

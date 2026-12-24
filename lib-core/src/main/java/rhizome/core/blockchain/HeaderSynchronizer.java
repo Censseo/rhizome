@@ -143,7 +143,7 @@ public final class HeaderSynchronizer {
     }
 
     /**
-     * The cumulative base work {@code peer} PROVES, without touching local state: the work of our
+     * The cumulative work {@code peer} PROVES, without touching local state: the work of our
      * own chain up to the common ancestor plus the work its header window above the ancestor
      * validates to ({@link HeaderChain}: PoW, continuity and retargeted difficulty all checked).
      * Never the peer's self-reported {@code total_work}, which costs a lie nothing — this is what
@@ -173,7 +173,7 @@ public final class HeaderSynchronizer {
                 return BigInteger.ZERO;
             }
             long fork = forkLong;
-            BigInteger work = engine.baseWork().subtract(ReorgSupport.localWorkAboveFork(engine, fork));
+            BigInteger work = engine.totalWork().subtract(ReorgSupport.localWorkAboveFork(engine, fork));
             long windowEnd = Math.min(peer.height(), fork + maxHeaderWindow);
             long chunk = PROOF_CHUNK_DEPTHS * (long) engine.params().maxReorgDepth();
             List<BlockHeader> proven = new ArrayList<>();
@@ -207,25 +207,18 @@ public final class HeaderSynchronizer {
     }
 
     private ChainSynchronizer.Result syncFromOrThrow(PeerSource peer) {
-        // Prefilter against our BASE work, not our uncle-inclusive total. The adoption gate below
-        // ranks branches by base-only work (localWorkAboveFork, the M4 rule); ranking this early-out
-        // by the uncle-inflated total instead let a node with heavy local uncle work refuse to even
-        // look at a peer whose base work would win adoption — the two gates disagreeing produced a
-        // stable partition after a healed split (audit 5th-pass, reorg-gate metric). peer.totalWork()
-        // is self-reported but is an upper bound on the peer's base work, so skipping only when it
-        // cannot beat our base work never skips a peer the adoption gate would accept — and a peer
-        // that over-reports still can't force a pop/restore, which stays gated on validated base
-        // work. A STRICT skip (peerTotal < baseWork): a peer at exactly our base work may still win
-        // the adoption gate's deterministic tiebreak (equal base, equal total, smaller PoW digest),
-        // so it must reach the gate, which re-checks everything cheaply on downloaded headers.
+        // Prefilter: a peer that does not even claim our work cannot win the fork choice, whatever its
+        // headers say. The claim costs a lie nothing, so it only ever turns a peer away; what adopts a
+        // branch is the work its headers prove. A node that still counts uncles claims more than its own
+        // work, never less, so it is not skipped by mistake. STRICTLY less: a peer at exactly our work
+        // may still win on the digest of its tip.
         BigInteger peerTotal = peer.totalWork();
-        if (peerTotal.compareTo(engine.baseWork()) < 0) {
+        if (peerTotal.compareTo(engine.totalWork()) < 0) {
             return ChainSynchronizer.Result.NO_CHANGE;
         }
         try {
-            // peerTotal is read ONCE per round and carried down: the tiebreak below compares it
-            // against our total, and a second HTTP read here could race our own chain advancing
-            // between the two calls. One read, one consistent decision (and no extra round-trip).
+            // peerTotal is read ONCE per round and carried down to the deep-fork assessment: no extra
+            // round-trip, and no second answer that could contradict the first.
             ChainSynchronizer.Result result = headersFirstSync(peer, peerTotal);
             if (result == null) {
                 // Older peer without /headers: fall back to the full-block path.
@@ -300,40 +293,16 @@ public final class HeaderSynchronizer {
         if (!validated.valid()) {
             return ChainSynchronizer.Result.PEER_INVALID;
         }
-        int cmp = validated.work().compareTo(ReorgSupport.localWorkAboveFork(engine, forkHeight));
-        if (cmp < 0) {
-            // Claimed heavy, proved light: the branch is structurally valid (PoW/continuity/difficulty
-            // all held) but not base-heavier, so it simply loses the fork race — NOT a protocol
-            // violation. Returning PEER_INVALID here banned honest total-heavier/base-lighter peers on
-            // the first strike, entrenching a split; NO_CHANGE leaves the peer connected (audit 5th-pass).
+        if (!ReorgSupport.headersWin(engine, forkHeight, validated.work(), branch.get(branch.size() - 1))) {
+            // A structurally valid branch (PoW, continuity and difficulty all held) that loses the fork
+            // race: NOT a protocol violation, whatever total the peer claimed. PEER_INVALID here banned
+            // honest peers on the first strike and entrenched a split; NO_CHANGE keeps the peer (audit
+            // 5th-pass). An equal-work branch lands here or below by the digest of its tip, the same
+            // verdict on both sides, so two mining camps of equal rate meet in one round (campaign S7).
             return ChainSynchronizer.Result.NO_CHANGE;
         }
-        if (cmp == 0) {
-            // A base-work TIE (the metastable-split scenario, testnet campaign S7): descend to phase 3
-            // only when there is an arbitration worth rendering. With a difficulty floor and
-            // synchronized miners, two branches can hold EXACTLY equal base work above the fork while
-            // differing only in real uncle work (2^difficulty per uncle, genuine PoW); the GHOST vote
-            // in phase 3 — the one place validated uncle work is authoritative — is the arbiter. So:
-            //  - unequal totals: descend when the peer's self-reported total (uncles included, an
-            //    upper bound) could win — the GHOST vote then confirms or restores on validated data;
-            //  - EQUAL totals: the asymmetry alone would leave the tie forever unbroken — measured in
-            //    the replay as two equal-rate mining camps stuck for hours, and once past finality the
-            //    loser could never rejoin at all. Break exact ties DETERMINISTICALLY instead: adopt the
-            //    branch whose tip has the smaller proof-of-work digest (ReorgSupport.tipWinsTie, the one
-            //    home of the rule). Every node computes the same verdict, so the camps converge in one
-            //    round; the outcome cannot oscillate (the winner is canonical everywhere afterwards), and
-            //    only an exactly-equal branch — real PoW at base parity — can force even this
-            //    pop/restore, so M4's bar is unchanged.
-            int totalCmp = peerTotal.compareTo(engine.totalWork());
-            if (totalCmp < 0) {
-                return ChainSynchronizer.Result.NO_CHANGE;
-            }
-            if (totalCmp == 0 && !peerTipWinsTiebreak(branch, peer)) {
-                return ChainSynchronizer.Result.NO_CHANGE;
-            }
-        }
 
-        // The headers prove the peer is heavier, but if it has pruned the bodies we need there
+        // The headers prove the peer wins, but if it has pruned the bodies we need there
         // is nothing to download here — leave it for an archive peer rather than banning it.
         if (forkHeight + 1 < peer.prunedBelow()) {
             return ChainSynchronizer.Result.PEER_PRUNED;
@@ -358,7 +327,7 @@ public final class HeaderSynchronizer {
      * when they prove more than {@link #DEEP_FORK_WORK_MARGIN}x our work above the fork, marks the
      * node degraded with an operator-readable reason (surfaced on /stats) and logs at ERROR.
      * Never reorgs and never penalises the peer. Cheap gates first: skipped when already degraded,
-     * skipped unless the peer's self-reported total could even beat our base work, then
+     * skipped unless the peer's self-reported total could even beat our work, then
      * rate-limited — and only a request the limiter admits walks our own chain above the fork to
      * learn whether that total could permit the margin.
      * A failed download or invalid headers is silent here: the caller's verdict is unchanged.
@@ -367,9 +336,9 @@ public final class HeaderSynchronizer {
         if (engine.degradedState() != null) {
             return;
         }
-        // The bar below is never under our base work, so a peer that cannot even claim that much is
+        // The bar below is never under our own work, so a peer that cannot even claim that much is
         // turned away before it spends the interval or earns a walk of our own chain.
-        if (peerTotal.compareTo(engine.baseWork()) <= 0) {
+        if (peerTotal.compareTo(engine.totalWork()) <= 0) {
             return;
         }
         long now = engine.nowMillis();
@@ -381,7 +350,7 @@ public final class HeaderSynchronizer {
         // localWorkAboveFork reads one header per height above it.
         BigInteger localAbove = ReorgSupport.localWorkAboveFork(engine, forkHeight);
         // peerTotal >= shared + peerAbove, so peerAbove > margin * localAbove implies this bound.
-        BigInteger bar = engine.baseWork().add(localAbove.multiply(BigInteger.valueOf(DEEP_FORK_WORK_MARGIN - 1)));
+        BigInteger bar = engine.totalWork().add(localAbove.multiply(BigInteger.valueOf(DEEP_FORK_WORK_MARGIN - 1)));
         if (peerTotal.compareTo(bar) <= 0) {
             return;
         }
@@ -645,7 +614,7 @@ public final class HeaderSynchronizer {
                 }
                 opened[0] = true;
                 // The capture-and-pop shared with the full-block path — one sequence, one order:
-                // the captured tip is what the phase-3 GHOST tiebreak must compare against, and
+                // the captured work and tip are what the final vote compares against, and
                 // it must be the state as it was atomically with the pop, not a raced tip.
                 captured[0] = ReorgSupport.captureAndPop(engine, forkHeight);
                 return null; // phase 1 complete, window open — phases 2/3 run outside this view
@@ -682,7 +651,7 @@ public final class HeaderSynchronizer {
             // transport saturation, and (since the reorg-window 503) a peer that goes mid-reorg
             // while we stream its bodies. Those escape phase 2 with the chain already popped to
             // the fork and the local branch held only in this frame: without the restore below
-            // the node would keep a PARTIAL peer branch that never faced the phase-3 GHOST vote,
+            // the node would keep a PARTIAL peer branch that never faced the phase-3 vote,
             // and would silently drop its own branch — locally mined blocks no peer holds
             // included — with no degraded marker to show for it. Put the chain back exactly as
             // phase 1 found it, then let the failure propagate (retried next round, never a ban).
@@ -694,7 +663,7 @@ public final class HeaderSynchronizer {
             } catch (RuntimeException | Error restoreFailure) {
                 // restore() already marked the engine degraded and logged; keep the original
                 // cause as the thrown one so the round still reads "unavailable, retry".
-                abandoned.addSuppressed(restoreFailure);
+                Failures.attach(abandoned, restoreFailure);
             }
             throw abandoned;
         }
@@ -705,48 +674,20 @@ public final class HeaderSynchronizer {
                 ReorgSupport.restore(engine, forkHeight, local);
                 return ChainSynchronizer.Result.PEER_INVALID;
             }
-            // GHOST fork choice (§3.7, audit S4). The base-only header gate is the anti-DoS PREFILTER —
-            // base-only because a header's claimed uncle work is unverifiable and could otherwise be
-            // inflated with fake in-range refs to force a pop/restore (M4). The AUTHORITATIVE choice, made
-            // here after the bodies applied, weights genuine uncle work: engine.totalWork() now folds in
-            // each uncle addBlock proved eligible. Adopt only if the peer's uncle-inclusive total strictly
-            // exceeds ours — a branch with more BASE work but a lighter subtree must not displace the
-            // heavier subtree. The uncle work counted here is validated, not the gate's claim, so no M4
-            // lever. An EXACT total tie — the metastable-camp case the gate already recognised — is
-            // decided by the same deterministic tiebreak the gate applied (ReorgSupport.tipWinsTie:
-            // smaller proof-of-work digest wins), so the adopted side is the one every node agrees on;
-            // a liar whose validated total came out equal but whose tip loses is restored exactly as
-            // before.
-            int totalCmp = engine.totalWork().compareTo(local.totalWork());
-            if (totalCmp < 0
-                    || (totalCmp == 0 && !ReorgSupport.tipWinsTie(engine.params(), engine.tipHeader(), local.tip()))) {
+            // The fork choice once more, now that the bodies applied, against the branch as it was popped:
+            // our own could have grown between the gate and phase 1. The same function on the same kind
+            // of facts, so a branch the gate let in is only refused here when ours changed since.
+            if (!ReorgSupport.wins(engine.params(), engine.totalWork(), engine.tipHeader(),
+                    local.totalWork(), local.tip())) {
                 ReorgSupport.restore(engine, forkHeight, local);
                 return ChainSynchronizer.Result.NO_CHANGE;
             }
             // The branch we replaced is valid work that lost the fork race; keep its blocks as
-            // orphans so a later block can reference them as uncles (GHOST).
+            // orphans so a later block can cite them as uncles and pay their miners.
             for (Block block : local.blocks()) {
                 engine.registerOrphan(block);
             }
             return ChainSynchronizer.Result.REORGED;
         });
-    }
-
-    /**
-     * The deterministic tiebreak for an EXACT tie — equal base work above the fork AND equal
-     * uncle-inclusive totals: the branch whose tip has the smaller proof-of-work digest wins, the
-     * rule written once in {@link ReorgSupport#tipWinsTie} (testnet campaign S5/S7 replay:
-     * equal-rate mining camps held equal base AND equal totals
-     * for hours; the asymmetric total-only tiebreak never fired, and once past finality the
-     * loser could never rejoin). Every node computes the same verdict, so the camps converge in
-     * one round and the outcome cannot oscillate — the winner is canonical everywhere afterwards.
-     * Only applied when both branches reach the same height (the tie's own shape: equal base work
-     * above a constant-difficulty fork implies equal heights); otherwise the peer loses, keeping
-     * the gate's decision cheap and the comparison meaningful.
-     */
-    private boolean peerTipWinsTiebreak(List<BlockHeader> branch, PeerSource peer) {
-        BlockHeader branchTip = branch.get(branch.size() - 1);
-        return branchTip.id() == peer.height()
-            && ReorgSupport.tipWinsTie(engine.params(), branchTip, engine.tipHeader());
     }
 }

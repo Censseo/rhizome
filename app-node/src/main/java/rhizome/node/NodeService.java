@@ -435,6 +435,16 @@ public final class NodeService {
      * filter, not the authority.
      */
     private boolean peerIdentityAcceptable(String candidate) {
+        return identityAcceptable(candidate, false);
+    }
+
+    /**
+     * The identity check of {@link #peerIdentityAcceptable}, for an announced candidate or, with
+     * {@code seed}, for a seed of the node's own configuration. A seed is kept whatever it answers,
+     * since the operator chose it, so each of its mismatches is a warning; the return value only
+     * matters to admission.
+     */
+    private boolean identityAcceptable(String candidate, boolean seed) {
         var probe = sources.peerProbe();
         if (probe == null) {
             return true;
@@ -449,21 +459,71 @@ public final class NodeService {
             return true;
         }
         if (peer.chainId() != null && peer.chainId() != chainId()) {
-            log.info("refusing peer {}: chainId {} != ours {}", candidate, peer.chainId(), chainId());
+            if (seed) {
+                log.warn("configured seed {} is on another network: chainId {} != ours {}; nothing it serves "
+                    + "will be accepted", candidate, peer.chainId(), chainId());
+            } else {
+                log.info("refusing peer {}: chainId {} != ours {}", candidate, peer.chainId(), chainId());
+            }
             return false;
         }
         if (peer.genesisHash() != null && !peer.genesisHash().equalsIgnoreCase(genesisHash())) {
-            log.info("refusing peer {}: genesisHash differs from ours", candidate);
+            if (seed) {
+                log.warn("configured seed {} is on another network: its genesisHash differs from ours; nothing "
+                    + "it serves will be accepted", candidate);
+            } else {
+                log.info("refusing peer {}: genesisHash differs from ours", candidate);
+            }
             return false;
         }
         if (peer.rulesetVersion() != null && !peer.rulesetVersion().equalsIgnoreCase(rulesetVersion())) {
             // Free text from the peer's /info: printed raw, it could forge lines in the journal (NET-20).
-            log.warn("peer {} runs a different consensus ruleset ({} vs ours {}); admitting, but expect "
-                + "blocks it serves to be refused", candidate,
-                ApiResponses.sanitizeForLog(peer.rulesetVersion(), MAX_LOGGED_RULESET_CHARS), rulesetVersion());
+            String theirs = ApiResponses.sanitizeForLog(peer.rulesetVersion(), MAX_LOGGED_RULESET_CHARS);
+            if (seed) {
+                log.warn("configured seed {} runs a different consensus ruleset ({} vs ours {}); expect blocks it "
+                    + "serves to be refused, and check that every node of the network runs the same release "
+                    + "(RB-07 in docs/operations/runbooks.md)", candidate, theirs, rulesetVersion());
+            } else {
+                log.warn("peer {} runs a different consensus ruleset ({} vs ours {}); admitting, but expect "
+                    + "blocks it serves to be refused", candidate, theirs, rulesetVersion());
+            }
         }
         return true;
     }
+
+    /**
+     * Puts every seed of the node's own configuration through the identity check that an announced
+     * peer gets at admission, once, at start. The seeds enter the peer table before this service
+     * exists and never went through it, so a seed left on another release (a forgotten node during an
+     * upgrade that changes how nodes choose between branches) was never named, and the two rules
+     * could split the network in silence. A seed is kept whatever it answers: a mismatch is a
+     * warning. The probes run on a thread of their own, one seed after the other, each bounded by the
+     * probe's own deadline, so a seed that is down or silent delays neither the start nor the
+     * admission of announced peers.
+     */
+    public void checkConfiguredSeeds() {
+        PeerRegistry peers = sources.peers();
+        if (peers == null || sources.peerProbe() == null) {
+            return;
+        }
+        List<String> seeds = peers.snapshot().stream().filter(peers::isSeed).toList();
+        if (seeds.isEmpty()) {
+            return;
+        }
+        try {
+            seedChecks.execute(() -> seeds.forEach(seed -> identityAcceptable(seed, true)));
+        } catch (java.util.concurrent.RejectedExecutionException closed) {
+            // the service closed before the node finished starting: nothing to check any more
+        }
+    }
+
+    /** The one thread of {@link #checkConfiguredSeeds}, created on its first use and stopped by {@link #close}. */
+    private final java.util.concurrent.ExecutorService seedChecks =
+        java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "rhizome-seed-check");
+            t.setDaemon(true);
+            return t;
+        });
 
     public NetworkParameters params() {
         return engine.params();
@@ -563,6 +623,7 @@ public final class NodeService {
     public void close() {
         snapshots.close();
         admissions.close();
+        seedChecks.shutdownNow();
     }
 
     /** Degraded-mode reason (e.g. a failed reorg restore), or {@code null} when healthy. */

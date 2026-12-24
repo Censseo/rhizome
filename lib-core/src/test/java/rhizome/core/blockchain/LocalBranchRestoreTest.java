@@ -3,15 +3,23 @@ package rhizome.core.blockchain;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.math.BigInteger;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.LongStream;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import rhizome.adversarial.AdversarialChain;
+import rhizome.core.block.Block;
+import rhizome.core.block.BlockHeader;
 import rhizome.core.block.BlockImpl;
 import rhizome.core.block.UncleRef;
 import rhizome.core.ledger.InMemoryLedger;
@@ -184,5 +192,50 @@ class LocalBranchRestoreTest {
         assertEquals(localTip, engine.tipHash());
         assertEquals(unmined.nonce(), engine.blockAt(2).nonce(), "the very block that was popped is back");
         assertNull(engine.degradedState(), "the restore did not need a full resync");
+    }
+
+    /**
+     * Once memory is short the JVM throws one preallocated error object again and again: the apply of
+     * the peer's bodies and the restore then fail with the SAME object. Attaching it to itself throws,
+     * and the round saw an {@code IllegalArgumentException}, a fault it blames on the peer.
+     */
+    @Test
+    void oneErrorObjectInTheApplyAndInTheRestoreReachesTheRoundAsItIs() {
+        var peer = AdversarialChain.on(params).build();
+        peer.extendBy(3);
+        var error = new OutOfMemoryError("Java heap space");
+        boolean[] full = {false};
+        ChainStore failing = (ChainStore) Proxy.newProxyInstance(ChainStore.class.getClassLoader(),
+            new Class<?>[] {ChainStore.class}, (proxy, m, args) -> {
+                if (full[0] && m.getName().equals("append")) {
+                    throw error;
+                }
+                try {
+                    return m.invoke(store, args);
+                } catch (InvocationTargetException e) {
+                    throw e.getCause();
+                }
+            });
+        clock.set(peer.now());
+        engine = ChainEngine.boot(params, TestNodeStores.mixing(new InMemoryLedger(), failing),
+            new LedgerSnapshot("t", 0, params.chainId())).clock(clock::get).build();
+        extend(List.of());
+        full[0] = true;
+
+        assertSame(error, assertThrows(Throwable.class,
+            () -> new HeaderSynchronizer(engine).syncFrom(new HeadersPeer(peer.engine()))));
+    }
+
+    /** A peer that serves its headers too, so the headers-first path runs. */
+    private record HeadersPeer(ChainEngine chain) implements PeerSource {
+        @Override public long height() { return chain.height(); }
+        @Override public BigInteger totalWork() { return chain.totalWork(); }
+        @Override public SHA256Hash blockHash(long height) { return chain.headerAt(height).hash(); }
+        @Override public List<Block> blocks(long start, long end) {
+            return LongStream.rangeClosed(start, Math.min(end, chain.height())).mapToObj(chain::blockAt).toList();
+        }
+        @Override public List<BlockHeader> headers(long start, long end) {
+            return LongStream.rangeClosed(start, Math.min(end, chain.height())).mapToObj(chain::headerAt).toList();
+        }
     }
 }

@@ -174,9 +174,9 @@ class BurnReversalTest {
 
     @Test
     void aReorgAcrossBurningBlocksRestoresSupplyAndLedgerExactly() {
-        // SC-003: swept across depths 1..maxReorgDepth (120). Each depth: two branches of the
-        // SAME length from a common fork, the local suffix coinbase-only, the peer suffix
-        // fee-carrying (and therefore burning) and heavier via one included uncle — the local
+        // SC-003: swept across depths 1..maxReorgDepth (120). Each depth: two branches from a common
+        // fork, the local suffix coinbase-only, the peer suffix fee-carrying (and therefore
+        // burning), paying one included uncle and one block longer — the local
         // node adopts the burning branch, and its ledger must end byte-identical to the engine
         // that applied that branch natively (the peer itself).
         int maxDepth = params.maxReorgDepth();
@@ -200,8 +200,7 @@ class BurnReversalTest {
 
             // An orphan sibling of the prefix block itself (height forkHeight, parent genesis),
             // registered on BOTH engines — the peer's first suffix block (height forkHeight+1)
-            // references it, making that branch heavier at equal length (the same-shape setup
-            // SupplyCommitmentTest's uncle round-trip uses).
+            // references it (the same-shape setup SupplyCommitmentTest's uncle round-trip uses).
             var orphan = (BlockImpl) BlockImpl.builder()
                 .id((int) forkHeight)
                 .timestamp(clock.addAndGet(params.desiredBlockTimeSec() * 1000L))
@@ -225,8 +224,8 @@ class BurnReversalTest {
                 assertEquals(ExecutionStatus.SUCCESS, local.addBlock(mineCoinbaseOnly(local, miner)));
             }
 
-            // Branch B — peer: `depth` fee-carrying (burning) blocks, the first with the uncle.
-            for (int i = 0; i < depth; i++) {
+            // Branch B — peer: one more block, all fee-carrying (burning), the first with the uncle.
+            for (int i = 0; i <= depth; i++) {
                 Block burning = mineBurning(peer, miner, 500, i == 0 ? ref : null);
                 assertEquals(ExecutionStatus.SUCCESS, peer.addBlock(burning));
             }

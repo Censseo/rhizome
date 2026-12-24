@@ -228,58 +228,25 @@ class BlockUnclesTest {
     }
 
     @Test
-    void uncleWorkIsAddedToTheChainWeight() {
-        engine.addBlock(mineNext(List.of())); // height 2
-        BlockImpl plain = mineNext(List.of()); // height 3, no uncle
-        BigInteger before = engine.totalWork();
-        BlockImpl orphan = registerOrphanSiblingOfTip(); // orphan at height 2
-        assertEquals(ExecutionStatus.SUCCESS, engine.addBlock(mineNext(List.of(ref(orphan))))); // height 3 w/ uncle
-
-        // The uncle-bearing tip weighs its own block work plus the uncle's 2^difficulty.
-        BigInteger blockWork = BigInteger.TWO.pow(plain.difficulty());
-        BigInteger uncleWork = BigInteger.TWO.pow(orphan.difficulty());
-        assertEquals(before.add(blockWork).add(uncleWork), engine.totalWork());
-    }
-
-    @Test
-    void baseWorkExcludesUncleWorkThatTotalWorkIncludes() {
-        // The reorg PREFILTER now ranks branches by baseWork() (Σ 2^difficulty, no uncle term), the
-        // same metric as the base-only ADOPTION gate — so heavy local uncle work can no longer make a
-        // node refuse to even look at a base-heavier peer, the deadlock the two-metric mismatch caused
-        // (audit 5th-pass, reorg-gate metric). baseWork must count only own-block work; totalWork adds
-        // the validated uncle weight on top; both must revert exactly on pop.
+    void theWorkOfTheChainIsItsOwnBlocksAndNothingForTheUnclesTheyCite() {
+        // The number the fork choice compares, a node serves and a joiner requires of a snapshot seed:
+        // own blocks only, so it is exactly what the headers prove (REORG-26, UNCLE-05). While it
+        // counted uncles, a chain citing many of them reported work no header chain could prove.
         engine.addBlock(mineNext(List.of())); // height 2
         BlockImpl orphan = registerOrphanSiblingOfTip();
-        BigInteger baseBefore = engine.baseWork();
-        BigInteger totalBefore = engine.totalWork();
-        assertEquals(baseBefore, totalBefore, "no uncles yet -> base == total");
+        BigInteger before = engine.totalWork();
 
-        BlockImpl tip = mineNext(List.of(ref(orphan))); // height 3 with an uncle
-        assertEquals(ExecutionStatus.SUCCESS, engine.addBlock(tip));
-        BigInteger blockWork = BigInteger.TWO.pow(tip.difficulty());
-        BigInteger uncleWork = BigInteger.TWO.pow(orphan.difficulty());
-        assertEquals(baseBefore.add(blockWork), engine.baseWork(), "base gains only own-block work");
-        assertEquals(totalBefore.add(blockWork).add(uncleWork), engine.totalWork(), "total adds uncle work");
-        assertTrue(engine.baseWork().compareTo(engine.totalWork()) < 0, "uncle work lives only in total");
+        BlockImpl nephew = mineNext(List.of(ref(orphan))); // height 3 with an uncle
+        assertEquals(ExecutionStatus.SUCCESS, engine.addBlock(nephew));
+        BigInteger after = before.add(BigInteger.TWO.pow(nephew.difficulty()));
+        assertEquals(after, engine.totalWork(), "the uncle adds nothing");
+        HeaderChain.Result proven = HeaderChain.validate(params, engine::headerAt, 1,
+            List.of(engine.headerAt(2), engine.headerAt(3)), engine.nowMillis());
+        assertTrue(proven.valid());
+        assertEquals(proven.work(), engine.totalWork(), "what a node reports is what its headers prove");
 
         engine.popBlock();
-        assertEquals(baseBefore, engine.baseWork(), "base work reverts on pop");
-        assertEquals(totalBefore, engine.totalWork(), "total work reverts on pop");
-    }
-
-    @Test
-    void uncleWorkSurvivesPopAndRebuild() {
-        engine.addBlock(mineNext(List.of())); // height 2
-        BlockImpl orphan = registerOrphanSiblingOfTip();
-        engine.addBlock(mineNext(List.of(ref(orphan)))); // height 3 with uncle
-        BigInteger withUncle = engine.totalWork();
-
-        engine.popBlock(); // drop height 3
-        assertEquals(2, engine.height());
-        // Re-add the same shape; the uncle work must return identically.
-        engine.registerOrphan(orphan);
-        engine.addBlock(mineNext(List.of(ref(orphan))));
-        assertEquals(withUncle, engine.totalWork());
+        assertEquals(before, engine.totalWork(), "and a pop takes back exactly what the block added");
     }
 
     @Test

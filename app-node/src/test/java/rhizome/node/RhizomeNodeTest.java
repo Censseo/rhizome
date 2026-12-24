@@ -211,15 +211,16 @@ class RhizomeNodeTest {
         // 270 the production 120-block window would need — at a twentieth of the wall clock.
         NetworkParameters shallowFinality = FAST.toBuilder().maxReorgDepth(8).build();
         int portA = freePort();
+        // Loopback peers are refused unless allowed: without it, B's sync failed before it reached A's branch.
         NodeConfig configA = NodeConfig.defaults(shallowFinality, tempDir.resolve("deepfork-a").toString(), portA)
-            .withMiner(PublicAddress.random()).withBlockIntervalMs(30);
+            .withAllowPrivatePeers(true).withMiner(PublicAddress.random()).withBlockIntervalMs(30);
         try (RhizomeNode nodeA = new RhizomeNode(configA)) {
             nodeA.start();
             awaitHeight(nodeA, 14, 30_000);
 
             int portB = freePort();
             NodeConfig configB = NodeConfig.defaults(shallowFinality, tempDir.resolve("deepfork-b").toString(), portB)
-                .withMiner(PublicAddress.random()).withBlockIntervalMs(30);
+                .withAllowPrivatePeers(true).withMiner(PublicAddress.random()).withBlockIntervalMs(30);
             // B first mines its branch on its own: a node with no configured peer has nothing to wait for,
             // whereas one WITH a peer holds its first-sync gate and would not mine at all. Then the operator
             // restarts it with A configured, on the data it already wrote.

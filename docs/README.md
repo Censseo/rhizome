@@ -12,7 +12,7 @@ truth: what each area does, what it owns, and which invariants must never regres
 
 | Domain | Description | Modules | Status |
 |---|---|---|---|
-| [consensus](consensus/spec.md) | Block validation order, difficulty, cadence, GHOST fork choice, finality, supply-targeted emission curve (scheduled on mainnet and devnet) against a height-decaying target, miner revenue floor, revenue-share coin burn, pinned genesis supply | `lib-core/blockchain`, `lib-core/block` | Draft |
+| [consensus](consensus/spec.md) | Block validation order, difficulty, cadence, fork choice (own work, then the tip digest), uncle rewards, finality, supply-targeted emission curve (scheduled on mainnet and devnet) against a height-decaying target, miner revenue floor, revenue-share coin burn, pinned genesis supply | `lib-core/blockchain`, `lib-core/block` | Draft |
 | [transactions](transactions/spec.md) | Transaction envelope, nonces, ledger arithmetic, execution, mempool & fee market | `lib-core/transaction`, `ledger`, `mempool` | Draft |
 | [contracts](contracts/spec.md) | WASM VM determinism, host ABI, gas, sessions & undo journals, reference contracts | `lib-vm` | Draft |
 | [boxes](boxes/spec.md) | Data boxes — typed registers, anti-dust deposit, storage rent, scans | `lib-core/box` | Draft |
@@ -52,7 +52,7 @@ These span domains and are restated in each spec that carries part of them:
   disagrees fails a test instead of forking the chain. See [consensus](consensus/spec.md) C-10.
 - **Derived, never cached.** Difficulty and the voted economic parameters are recomputed from
   header history after every add *and* pop.
-- **Header-only derived state.** Difficulty, median-time, uncle work, vote tallies and the block
+- **Header-only derived state.** Difficulty, median-time, work, vote tallies and the block
   subsidy read only `headerAt(h)` — this is what makes pruning and snap-sync possible, and it is
   why a supply-driven reward needs no accumulator and no rollback journal: the parent header
   already carries its only chain-state input, and the decaying target adds only the block's own

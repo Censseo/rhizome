@@ -73,11 +73,10 @@ final class SnapshotBootstrap {
 
     /**
      * The candidate's proven work may fall short of the best other seed's REPORTED work by this
-     * fraction (1/8) before it is refused. Two honest causes of a shortfall exist and neither is an
-     * attack: the reported figure includes uncle work that header validation deliberately does not
-     * count (HeaderChain proves base work only), and seeds sit a few blocks apart at the tip. A
-     * fabricated chain must still carry within 12.5 % of the honest chain's real work — roughly the
-     * honest network's own hashpower — so the tolerance buys the attacker nothing cheap.
+     * fraction (1/8) before it is refused. The honest cause of a shortfall is that seeds sit a few
+     * blocks apart at the tip. A fabricated chain must still carry within 12.5 % of the honest chain's
+     * real work — roughly the honest network's own hashpower — so the tolerance buys the attacker
+     * nothing cheap.
      */
     static final int WORK_TOLERANCE_DIVISOR = 8;
 

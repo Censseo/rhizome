@@ -15,6 +15,8 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
@@ -46,11 +48,13 @@ import rhizome.node.RhizomeNode;
 final class HostilePeer implements AutoCloseable {
 
     private final HttpServer server;
+    private final ExecutorService handlers;
     private final String url;
     private final Builder builder;
 
-    private HostilePeer(HttpServer server, Builder builder) {
+    private HostilePeer(HttpServer server, ExecutorService handlers, Builder builder) {
         this.server = server;
+        this.handlers = handlers;
         this.builder = builder;
         this.url = "http://127.0.0.1:" + server.getAddress().getPort();
     }
@@ -95,6 +99,7 @@ final class HostilePeer implements AutoCloseable {
     @Override
     public void close() {
         server.stop(0);
+        handlers.shutdownNow();
         if (builder.upstreamClient != null) {
             builder.upstreamClient.close();
         }
@@ -278,8 +283,17 @@ final class HostilePeer implements AutoCloseable {
             try {
                 HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
                 server.createContext("/", exchange -> handle(exchange));
+                // Without an executor the JDK server runs one exchange at a time: a dripped answer to a
+                // pushed block then held every later request unread, and the route under test was never
+                // seen to be asked (a red E2E-15 whenever a block was mined between admission and round).
+                ExecutorService handlers = Executors.newCachedThreadPool(r -> {
+                    Thread t = new Thread(r, "hostile-peer");
+                    t.setDaemon(true);
+                    return t;
+                });
+                server.setExecutor(handlers);
                 server.start();
-                return new HostilePeer(server, this);
+                return new HostilePeer(server, handlers, this);
             } catch (IOException e) {
                 throw new UncheckedIOException("could not start the hostile peer", e);
             }
@@ -324,6 +338,9 @@ final class HostilePeer implements AutoCloseable {
                         }
                     }
                     case "/peers" -> respond(exchange, 200, "[]".getBytes(StandardCharsets.UTF_8));
+                    // Gossip the victim pushes: refused as a real node refuses an item. A 404 is a failed
+                    // send, and three blocks mined between two rounds then evicted this peer mid-scenario.
+                    case "/submit", "/add_transaction" -> respond(exchange, 400, new byte[0]);
                     default -> respond(exchange, 404, new byte[0]);
                 }
             } finally {
