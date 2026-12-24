@@ -1447,15 +1447,28 @@ public final class NodeApi {
      * that header (the one our own proxy appended; everything left of it is client-supplied), resolved by {@link #resolveXffHop} as an IP LITERAL only (never a hostname,
      * so no DNS lookup can be triggered on the event loop by a spoofed header). An absent or
      * unparsable hop falls back to the socket address: a client can then only miskey itself.
+     *
+     * <p>So do SEVERAL {@code X-Forwarded-For} lines, which a proxy produces when it adds its own
+     * instead of overwriting the client's (HAProxy's {@code option forwardfor}). ActiveJ's header
+     * table does not keep their order — {@code getHeader} answers the first, and the request's other
+     * headers can swap them when the table grows — so nothing here tells the proxy's line from a
+     * forged one, and believing either would let a client choose its own identity (API-24).
      */
     static java.net.InetAddress clientAddress(HttpRequest request, boolean trustXff) { // package-private for tests
         java.net.InetAddress socket = request.getRemoteAddress();
         if (!trustXff) {
             return socket;
         }
-        String xff;
+        String xff = null;
         try {
-            xff = request.getHeader(H_X_FORWARDED_FOR);
+            for (var header : request.getHeaders()) {
+                if (H_X_FORWARDED_FOR.equals(header.getKey())) {
+                    if (xff != null) {
+                        return socket;
+                    }
+                    xff = header.getValue().toString();
+                }
+            }
         } catch (RuntimeException e) {
             return socket;
         }

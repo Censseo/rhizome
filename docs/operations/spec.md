@@ -83,7 +83,9 @@ why the node's own port must be reachable only from the proxy: anything the clie
 the left and is ignored. The reference config overwrites the header with `$remote_addr`. nginx's
 shorthand `$proxy_add_x_forwarded_for` also ends with the real client address, so it would be read
 correctly, but it still forwards the client's own text to the node; overwriting keeps that text out
-entirely. Never configure the node to read the *left-most* hop: that is the one value a client can
+entirely. A proxy that adds its hop as a second header line (HAProxy's `option forwardfor`) is not
+read at all when the client sent a line of its own: the HTTP library does not keep the order of the
+two, so the node keys such a request on the proxy's address (API-24). Never configure the node to read the *left-most* hop: that is the one value a client can
 forge, defeating `RHIZOME_TRUST_XFF` while looking safe. `RHIZOME_ALLOWED_HOSTS` must additionally
 list the proxy's advertised hostname, or the DNS-rebinding `Host` allowlist
 ([node-api](../node-api/spec.md) A-3) refuses traffic the proxy itself forwards legitimately.
