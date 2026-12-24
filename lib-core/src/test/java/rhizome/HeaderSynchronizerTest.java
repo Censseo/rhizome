@@ -413,6 +413,63 @@ class HeaderSynchronizerTest {
         assertEquals(0, liar.blockFetches, "gate rejected on headers alone — no body downloaded");
     }
 
+    /**
+     * REORG-23 — a peer that answers the locator's probes with our own headers up to {@code agreeUpTo},
+     * claims a taller chain, then serves an empty list for the header window above the fork.
+     */
+    private static PeerSource emptyWindowPeer(ChainEngine ours, long agreeUpTo, BigInteger claimedWork) {
+        return new EnginePeer(ours) {
+            @Override public long height() { return ours.height() + 3; }
+            @Override public BigInteger totalWork() { return claimedWork; }
+            @Override public List<BlockHeader> headers(long start, long end) {
+                return start == end && start <= agreeUpTo ? List.of(ours.headerAt(start)) : List.of();
+            }
+        };
+    }
+
+    /** The empty window is refused as an invalid chain, for free: no body asked for, nothing moved. */
+    private static void assertEmptyWindowIsRefused(ChainEngine ours, long agreeUpTo, BigInteger claimedWork) {
+        long height = ours.height();
+        SHA256Hash tip = ours.tipHash();
+        EnginePeer peer = (EnginePeer) emptyWindowPeer(ours, agreeUpTo, claimedWork);
+
+        assertEquals(ChainSynchronizer.Result.PEER_INVALID, new HeaderSynchronizer(ours).syncFrom(peer));
+
+        assertEquals(0, peer.blockFetches, "no body may be requested for a branch of no headers");
+        assertEquals(height, ours.height());
+        assertEquals(tip, ours.tipHash());
+    }
+
+    private static ChainEngine chainOfSix() {
+        ChainEngine engine = newEngine();
+        mine(engine, PublicAddress.random(), new AtomicLong(0), 5);
+        return engine;
+    }
+
+    /**
+     * REORG-23 — more work claimed than ours, fork at our tip: the slices validated an empty branch as
+     * "valid, work 0", so the round read {@code EXTENDED} at an unchanged height and counted as progress.
+     */
+    @Test
+    void anEmptyHeaderWindowFromAPeerClaimingMoreWorkIsNotProgress() {
+        ChainEngine ours = chainOfSix();
+        assertEmptyWindowIsRefused(ours, ours.height(), ours.totalWork().add(BigInteger.TEN));
+    }
+
+    /** REORG-23 — exactly our work claimed: the tie-break then read the last header of an empty branch and threw. */
+    @Test
+    void anEmptyHeaderWindowFromAPeerClaimingOurExactWorkIsRefusedNotThrown() {
+        ChainEngine ours = chainOfSix();
+        assertEmptyWindowIsRefused(ours, ours.height(), ours.totalWork());
+    }
+
+    /** REORG-23 — fork claimed below our tip: refused too, and nothing is popped. */
+    @Test
+    void anEmptyHeaderWindowAboveAForkBelowOurTipIsRefused() {
+        ChainEngine ours = chainOfSix();
+        assertEmptyWindowIsRefused(ours, ours.height() - 2, ours.totalWork().add(BigInteger.TEN));
+    }
+
     @Test
     void skipsPeerThatHasPrunedTheNeededBodies() {
         ChainEngine peer = newEngine();

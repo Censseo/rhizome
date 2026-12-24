@@ -470,9 +470,14 @@ public final class HeaderSynchronizer {
      * {@link DifficultyMemo#validate} over {@code branch} in slices of {@link #progressChunk}
      * headers, each validated slice standing as trusted history for the next (the {@link
      * #provenBaseWork} pattern), with a progress report between slices. Same checks in the same
-     * order against one clock reading, same total work, the first rejection unchanged.
+     * order against one clock reading, same total work, the first rejection unchanged. An empty
+     * branch is refused here as {@link HeaderChain#validate} refuses it: no slice would run, and "no
+     * header rejected" is not a proven branch (REORG-23).
      */
     private HeaderChain.Result validateReporting(PeerSource peer, long forkHeight, List<BlockHeader> branch) {
+        if (branch.isEmpty()) {
+            return HeaderChain.Result.reject(HeaderChain.Rejection.DISCONTINUOUS_ID, forkHeight + 1);
+        }
         long now = engine.nowMillis();
         long target = forkHeight + branch.size();
         LongFunction<BlockHeader> trusted =
