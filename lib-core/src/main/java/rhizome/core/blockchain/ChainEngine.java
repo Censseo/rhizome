@@ -15,6 +15,7 @@ import rhizome.core.block.Block;
 import rhizome.core.block.BlockHeader;
 import rhizome.core.block.BlockImpl;
 import rhizome.core.block.UncleRef;
+import rhizome.core.common.StoreWriteException;
 import rhizome.crypto.SHA256Hash;
 import rhizome.core.ledger.Ledger;
 import rhizome.core.ledger.LedgerSnapshot;
@@ -30,25 +31,31 @@ import static rhizome.core.mempool.ExecutionStatus.*;
  * cumulative work and difficulty, and can pop blocks for reorgs.
  *
  * <p>Validation order for {@link #addBlock} (cheap and structural first, the
- * expensive proof-of-work last so invalid blocks cannot burn CPU — a Pandanite
- * DoS lesson):
+ * expensive proof-of-work after them so invalid blocks cannot burn CPU — a known
+ * DoS lesson). The degraded barrier and the reorg-window guard come first: the degraded
+ * barrier is skipped only by the restore path, the reorg-window guard by the restore and
+ * trusted-PoW paths:
  * <ol>
- *   <li>id continuity, transaction count</li>
- *   <li>lastBlockHash chains to the tip (checked from block 2 — Pandanite
- *       skipped this for its first ~8000 blocks; issue #2's fork disaster)</li>
- *   <li>timestamp above median-time-past, not too far past the local clock</li>
+ *   <li>id continuity, transaction count, vote bound, serialized size, static checkpoint</li>
+ *   <li>lastBlockHash chains to the tip (checked from block 2 — a naive
+ *       design that skips this check forks repeatedly)</li>
+ *   <li>timestamp above median-time-past, the minimum spacing after the parent, and
+ *       not too far past the local clock</li>
  *   <li>difficulty equals the value recomputed from chain history (never a
  *       stored field that can go stale after a pop)</li>
+ *   <li>supply header commitment (header-only arithmetic)</li>
  *   <li>merkle root matches the transactions</li>
+ *   <li>proof-of-work under the network's algorithm (skipped only where the caller
+ *       has already proven it)</li>
  *   <li>account nonces strictly sequential per sender</li>
- *   <li>proof-of-work under the network's algorithm</li>
- *   <li>{@link Executor} applies transactions transactionally</li>
+ *   <li>uncle references (after the block's own proof of work)</li>
+ *   <li>{@link Executor} applies transactions transactionally, then the state root is checked</li>
  * </ol>
  *
  * <h2>Concurrency: three tiers, not one</h2>
  *
  * <p>This javadoc used to say "all public methods are serialised on a single lock". That is the
- * doctrine — Pandanite's unlocked getters produced torn reads of its BigInteger total work — but it
+ * doctrine — unlocked getters produce torn reads of a BigInteger total work — but it
  * was not true of about a dozen methods, and a blanket claim that is false in places is worse than
  * an accurate one, because it stops anyone from asking which places. There are three tiers:
  *
@@ -132,6 +139,20 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
 
     /** Uncle work credited per block height, so a pop subtracts exactly what an add added. */
     private final Map<Long, BigInteger> uncleWorkByHeight = new HashMap<>();
+
+    /**
+     * The highest height the stores no longer promise to hold the undo data of — journals,
+     * receipts, state root: {@code popBlock} refuses to pop at or below it, so the lowest block it
+     * can still pop is {@code undoPrunedThrough + 1}. A prune runs with a cutoff and drops what is
+     * below it; the cutoff itself may survive, but nothing promises it, so the cutoff is recorded
+     * as it stands. Raised only by {@link #pruneTipIndexedRetention} (so it stands still while a
+     * reorg window suspends the prunes, which is what lets a window pop past {@code maxReorgDepth}
+     * blocks) and set at boot to the higher of {@code height - maxReorgDepth} and the highest
+     * cutoff the ledger recorded for its journal prune ({@link Ledger#journalsPrunedBelow}), which
+     * survives a tip that shrank.
+     * Guarded by the engine lock.
+     */
+    private long undoPrunedThrough;
     private volatile java.util.function.LongConsumer onBlockApplied;
 
     /**
@@ -164,48 +185,46 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
     /**
      * Open while a synchronizer runs a NON-atomic reorg (HeaderSynchronizer's pop → body-apply →
      * restore/adopt sequence, which streams up to MAX_HEADER_WINDOW bodies with interleaved
-     * network I/O and so cannot hold the engine lock across it). During that window the chain sits
-     * truncated at the fork height: a gossiped, submitted or locally-produced block accepted at
-     * forkHeight+1 would be destroyed by the restore (honest PoW lost), and readers would be served
-     * the truncated tip. New-tip {@link #addBlock} therefore fails fast with IS_SYNCING while the
-     * window is open; the synchronizer's own paths (restoreBlock / addValidatedBody) bypass the
-     * guard. The window is opened UNDER the engine lock (inside the synchronizer's capture+pop
-     * {@link #withConsistentView}) and closed in try/finally after the restore/adopt — never
-     * held across downloads.
+     * network I/O and so cannot hold the engine lock across it). ChainSynchronizer's full-block
+     * fallback opens it too, but inside one engine-lock hold that covers its whole sequence, so
+     * there the window never spans a download; readers that check {@code isReorgInProgress} get
+     * their quick 503 (or stand down) instead of queuing on the lock meanwhile. During that
+     * window the chain sits truncated at the fork height: a gossiped, submitted or
+     * locally-produced block accepted at forkHeight+1 would be destroyed by the restore (honest
+     * PoW lost), and readers would be served the truncated tip. New-tip {@link #addBlock}
+     * therefore fails fast with IS_SYNCING while the window is open; the synchronizer's own paths
+     * (restoreBlock / addValidatedBody) bypass the guard. The window is opened UNDER the engine
+     * lock (inside the synchronizer's capture+pop {@link #withConsistentView}) and closed in
+     * try/finally after the restore/adopt — never held across downloads.
      */
     private final java.util.concurrent.atomic.AtomicBoolean reorgWindowOpen =
         new java.util.concurrent.atomic.AtomicBoolean();
 
     /**
-     * Recently popped canonical blocks (bounded), mapped block-hash → proven PoW nonce, so
-     * {@link #restoreBlock} skips the memory-hard PoW re-verification ONLY for a block whose
-     * header is identical to one this node popped — the hash commits every header field except
-     * the nonce, which is stored alongside so the exact proven (hash, nonce) pair is required.
-     * That pair passed PoW when first accepted, and PoW validity is tip-independent, so
-     * re-hashing it on restore is pure waste (up to maxReorgDepth Pufferfish2 hashes per
-     * rejected reorg, under the lock). Membership is the safety condition: a restore of any
-     * other block (mutated, fabricated) misses the set and falls back to the full check.
+     * What {@link #restoreBlock} may rely on to put back blocks this node itself held canonical,
+     * captured by the reorg that popped them and OWNED by that capture — never by the engine. The
+     * engine used to keep both maps in LRUs fed by every pop, so the peer blocks a window applies
+     * and pops again evicted the local branch's entries before its restore ran: past
+     * {@code 2 x maxReorgDepth} peer pops the restore re-hashed every block's PoW under the lock
+     * and no longer persisted their uncle bodies (lot L49). A capture lives exactly as long as its
+     * reorg attempt, so nothing here outlives it or is shared with the peer branch.
+     *
+     * @param provenNonces block hash to the nonce that proved its work when it was first accepted:
+     *                     the restore skips the memory-hard PoW ONLY for a block whose header is
+     *                     identical to a captured one — the hash commits every header field except
+     *                     the nonce, so the exact proven (hash, nonce) pair is required, and a
+     *                     restore of any other block (mutated, fabricated) falls back to the full
+     *                     check. PoW validity is tip-independent, so re-hashing is pure waste (up
+     *                     to maxReorgDepth Pufferfish2 hashes per rejected reorg, under the lock).
+     * @param uncleBodies  the bodies of the uncles the captured blocks cite, which the store drops
+     *                     with each popped block and a hostile peer may have churned out of the
+     *                     orphan pool (audit V5): offered again when the restore re-appends them
      */
-    private final java.util.LinkedHashMap<SHA256Hash, SHA256Hash> recentlyPoppedBlocks =
-        new java.util.LinkedHashMap<>(64, 0.75f, false) {
-            @Override
-            protected boolean removeEldestEntry(Map.Entry<SHA256Hash, SHA256Hash> eldest) {
-                return size() > 2L * Math.max(1, params.maxReorgDepth());
-            }
-        };
+    record RestoreProof(Map<SHA256Hash, SHA256Hash> provenNonces, Map<SHA256Hash, Block> uncleBodies) {
 
-    /**
-     * Uncle bodies of recently popped canonical blocks (bounded), keyed by uncle hash. The store
-     * drops them with the block on pop; keeping them here lets a restore of the same block (whose
-     * orphan-pool copy a hostile peer may have churned away, audit V5) persist them again.
-     */
-    private final java.util.LinkedHashMap<SHA256Hash, Block> poppedUncleBodies =
-        new java.util.LinkedHashMap<>(64, 0.75f, false) {
-            @Override
-            protected boolean removeEldestEntry(Map.Entry<SHA256Hash, Block> eldest) {
-                return size() > 2L * Math.max(1, params.maxReorgDepth()) * Math.max(1, params.maxUnclesPerBlock());
-            }
-        };
+        /** No proof: the block gets every check, PoW included, and its uncle bodies come from the pool alone. */
+        static final RestoreProof NONE = new RestoreProof(Map.of(), Map.of());
+    }
 
     /**
      * Observable degraded-state marker (audit: silent restore failure). Set when a post-reorg
@@ -587,7 +606,7 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
     }
 
     public ExecutionStatus addBlock(Block block) {
-        return addBlock(block, false);
+        return addBlock(block, null, false);
     }
 
     /**
@@ -602,19 +621,20 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
      * references (via the Executor), so they are applied identically with or without the pool.
      *
      * <p>The block's own PoW is ALSO not re-verified when the block's header is identical to one
-     * this node just popped (audit: restore re-hashes): that exact (hash, nonce) pair proved its
-     * work when first accepted, and PoW validity is tip-independent. {@link #recentlyPoppedBlocks}
-     * membership is the gate — any other block (mutated or fabricated) misses it and gets the full
-     * memory-hard check. Only the PoW is skipped: id continuity, timestamps, difficulty, merkle
-     * root, nonces, the uncle structural bounds and the full state re-application all still run.
+     * the reorg captured before popping it (audit: restore re-hashes): that exact (hash, nonce)
+     * pair proved its work when first accepted, and PoW validity is tip-independent.
+     * {@link RestoreProof#provenNonces} membership is the gate — any other block (mutated or
+     * fabricated) misses it and gets the full memory-hard check. Only the PoW is skipped: id
+     * continuity, timestamps, difficulty, merkle root, nonces, the uncle structural bounds and the
+     * full state re-application all still run.
      *
      * <p>Package-private (audit F2): only the in-package synchronizers may drive the trusted path,
      * and even they get the pool-free STRUCTURAL bounds on the committed refs (count cap,
      * distinctness, difficulty range — see {@link #uncleWorkFromRefs}), so a fabricated block can
      * never mint uncle work a normal {@link #addBlock} would have rejected.
      */
-    ExecutionStatus restoreBlock(Block block) {
-        return addBlock(block, true, false);
+    ExecutionStatus restoreBlock(Block block, RestoreProof proof) {
+        return addBlock(block, proof, false);
     }
 
     /**
@@ -631,14 +651,15 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
      * external caller can reach the PoW-skipping path.
      */
     ExecutionStatus addValidatedBody(Block block) {
-        return addBlock(block, false, true);
+        return addBlock(block, null, true);
     }
 
-    private ExecutionStatus addBlock(Block block, boolean trustedRestore) {
-        return addBlock(block, trustedRestore, false);
-    }
-
-    private ExecutionStatus addBlock(Block block, boolean trustedRestore, boolean trustedPow) {
+    /**
+     * @param restore the proof of a trusted restore (see {@link #restoreBlock}), or {@code null}
+     *                for a block that arrives like any other
+     */
+    private ExecutionStatus addBlock(Block block, RestoreProof restore, boolean trustedPow) {
+        boolean trustedRestore = restore != null;
         lock.lock();
         try {
             // Degraded barrier (audit 17th pass): after a failed post-pop peripheral revert or a
@@ -709,7 +730,12 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
             if (b.timestamp() < parent.timestamp() + params.minBlockTimeSec() * 1000L) {
                 return BLOCK_TIMESTAMP_TOO_CLOSE;
             }
-            if (b.timestamp() > nowMillis.getAsLong() + params.maxFutureBlockTimeSec() * 1000L) {
+            // Not on a trusted restore: this block was canonical here a moment ago, so it met the bound
+            // when it arrived. The wall clock is the one input of this method that can move backwards
+            // (a time server's correction), and refusing our own branch over it left the node
+            // truncated and degraded (REORG-24).
+            if (!trustedRestore
+                    && b.timestamp() > nowMillis.getAsLong() + params.maxFutureBlockTimeSec() * 1000L) {
                 return BLOCK_TIMESTAMP_IN_FUTURE;
             }
             if (b.difficulty() != currentDifficulty) {
@@ -726,15 +752,16 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
             if (!computeMerkleRoot(block).equals(b.merkleRoot())) {
                 return INVALID_MERKLE_ROOT;
             }
-            // Proof of work, verified last so an invalid block can't burn CPU (Pandanite lesson) — unless
+            // Proof of work, verified last so an invalid block can't burn CPU (a known DoS lesson) — unless
             // the caller already proved it: a headers-first-synced body whose hash equals a header
             // HeaderChain.validate PoW-verified carries the same memory-hard proof, so re-hashing it is
             // pure waste (audit P4). trustedPow is reachable only via addValidatedBody, whose contract
             // pins that hash-equality guarantee. On the trusted-restore path the same skip applies when
-            // the block's header is identical to a block this node just popped — hash match PLUS the
-            // proven nonce (the hash preimage does not commit the nonce). Anything else re-checks in full.
+            // the block's header is identical to a block the reorg captured before popping it — hash
+            // match PLUS the proven nonce (the hash preimage does not commit the nonce). Anything else
+            // re-checks in full.
             boolean powAlreadyProven = trustedPow
-                || (trustedRestore && b.nonce().equals(recentlyPoppedBlocks.get(block.hash())));
+                || (trustedRestore && b.nonce().equals(restore.provenNonces().get(block.hash())));
             if (!powAlreadyProven && !block.verifyNonce(params.powAlgorithm(), params.powCostsAt(b.id()))) {
                 return INVALID_NONCE;
             }
@@ -781,9 +808,15 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
             store.beginBlockCommit();
             boolean appended = false;
             try {
-                ExecutionStatus status = Executor.executeBlock(
-                    block, ledger, store::hasTransaction, params, verifier,
-                    contractProcessor, boxProcessor, tokenProcessor, touched, parent.supply()).status();
+                ExecutionStatus status;
+                try {
+                    status = Executor.executeBlock(
+                        block, ledger, store::hasTransaction, params, verifier,
+                        contractProcessor, boxProcessor, tokenProcessor, touched, parent.supply()).status();
+                } catch (RuntimeException | Error e) {
+                    unwindFailedExecution(b.id(), e);
+                    throw e;
+                }
                 if (status != SUCCESS) {
                     return status;
                 }
@@ -796,8 +829,9 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
                     byte[] newRoot;
                     try {
                         newRoot = stateAccumulator.applyBlock(height2, collectStateChanges(block, touched, height2));
-                    } catch (RuntimeException e) {
-                        throw unwindFailedCommit(block, height2, parent.supply(), e);
+                    } catch (RuntimeException | Error e) {
+                        unwindFailedCommit(block, height2, parent.supply(), e);
+                        throw e;
                     }
                     if (!java.util.Arrays.equals(newRoot, b.stateRoot().toBytes())) {
                         stateAccumulator.revertBlock(height2);
@@ -830,11 +864,12 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
                     // bodies in one batch. Bodies are persisted BEFORE the bounded orphan pool's LRU
                     // can evict them (audit: uncle-sync blocker): a block carries only UncleRefs, so
                     // peers syncing past this height fetch the bodies from us (PeerSource.orphan →
-                    // orphanBlock). On a trusted restore the pool may have lost the body, so a
-                    // popped block's bodies are kept aside (popBlock) and re-offered here.
-                    store.append(block, uncleBodiesFor(block));
-                } catch (RuntimeException e) {
-                    throw unwindFailedCommit(block, b.id(), parent.supply(), e);
+                    // orphanBlock). On a trusted restore the pool may have lost the body, so the
+                    // bodies the reorg captured with the block are re-offered here.
+                    store.append(block, uncleBodiesFor(block, restore));
+                } catch (RuntimeException | Error e) {
+                    unwindFailedCommit(block, b.id(), parent.supply(), e);
+                    throw e;
                 }
                 appended = true;
                 // Slide the median-time window forward: the new tip enters, the oldest leaves (P6).
@@ -845,33 +880,19 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
                 totalWork = totalWork.add(BlockWork.of(b.difficulty())).add(uncleWork);
                 baseWork = baseWork.add(BlockWork.of(b.difficulty()));
                 uncleWorkByHeight.put((long) b.id(), uncleWork);
-                // A legal reorg pops at most maxReorgDepth blocks, so uncle-work for heights older
-                // than that is never subtracted again — evict it instead of retaining one BigInteger
-                // per height for the life of the process (audit: unbounded derived-state growth).
-                long uncleWorkFloor = b.id() - params.maxReorgDepth();
-                if (uncleWorkFloor > 0) {
-                    uncleWorkByHeight.keySet().removeIf(h -> h < uncleWorkFloor);
-                }
                 currentDifficulty = computeDifficultyFromChain();
                 applyVotingAt(b.id()); // tally this epoch's votes if a boundary; effective next block
-                pruneDerivedStateCaches(b.id()); // bound vote/difficulty memo growth (audit)
-                // Domain retention prunes ONLY here, on a block that stands: the stampStateRoot
-                // dry run and the state-root rejections above commit domains at this height and
-                // then revert them, so a commit-time prune would key retention to a commit
-                // attempt rather than the chain tip and delete the oldest in-window receipts a
-                // max-depth reorg still needs (see BlockStateProcessor.pruneToChainTip).
-                for (BlockStateProcessor domain : stateDomains) {
-                    domain.pruneToChainTip(b.id());
-                }
-                if (stateAccumulator != null) {
-                    stateAccumulator.pruneToChainTip(b.id()); // same rule: roots prune only for a standing tip
-                }
-                // The ledger's undo journal prunes on the same height schedule as the box/token/
-                // contract journals: retained at least maxReorgDepth deep, dropped below (audit:
-                // one undo protocol). A ledger without a journal is a no-op.
-                long ledgerCutoff = b.id() - params.maxReorgDepth();
-                if (ledgerCutoff > 0) {
-                    ledger.pruneJournals(ledgerCutoff);
+                // Every retention prune below is tip-indexed: it drops what lies deeper than
+                // maxReorgDepth behind this block. While a reorg window is open that is exactly
+                // wrong — the synchronizer has applied up to MAX_HEADER_WINDOW peer blocks above
+                // the fork before it decides adoption, and a failed exchange must pop every one of
+                // them again (ReorgSupport.restore), which needs the undo data of all of them, not
+                // of the last maxReorgDepth. So the prunes wait: at most MAX_HEADER_WINDOW heights
+                // of undo data stay retained during a window. Each prune takes a cutoff height, so
+                // the first block applied with the window closed drops everything past the
+                // retention in one go and the node is back to keeping maxReorgDepth.
+                if (!reorgWindowOpen.get()) {
+                    pruneRetentionOf(b.id());
                 }
                 if (onBlockApplied != null) {
                     onBlockApplied.accept(b.id()); // fast/non-blocking by contract (see setter)
@@ -882,18 +903,57 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
                     store.discardBlockCommit(); // drop the staged (and possibly rolled-back) ledger writes
                 }
             }
+        } catch (RuntimeException | Error e) {
+            degradeIfAStoreRefusedAWrite(e);
+            throw e;
         } finally {
             lock.unlock();
         }
     }
 
-    /** The bodies of {@code block}'s uncles that this node holds: the live pool, else a just-popped copy. */
-    private Map<SHA256Hash, Block> uncleBodiesFor(Block block) {
+    /**
+     * The retention prune of a block that already stands: its failure is logged, not thrown, because
+     * {@code addBlock} would then report as failed a block the chain holds. Nothing is lost: each
+     * prune takes a cutoff height, so a later one drops what this one left (PERS-15).
+     */
+    private void pruneRetentionOf(long tip) {
+        try {
+            pruneTipIndexedRetention(tip);
+        } catch (RuntimeException e) {
+            log.error("retention prune after block {} failed; the block stands and a later prune covers it", tip, e);
+            degradeIfAStoreRefusedAWrite(e);
+        }
+    }
+
+    /**
+     * Marks the node degraded, restart required, when {@code failure} comes from a store that refused
+     * a write ({@link StoreWriteException}: a full disk, an I/O error). The unwind may well have
+     * succeeded and the chain be exact, but the store takes no further write in this process, so
+     * every later block would fail on a node that looks healthy. A restart-required mark already set
+     * by a failed unwind keeps its own, more precise reason.
+     */
+    private void degradeIfAStoreRefusedAWrite(Throwable failure) {
+        assert lock.isHeldByCurrentThread() : LOCK_REQUIRED;
+
+        for (Throwable t = failure; t != null; t = t.getCause()) {
+            if (t instanceof StoreWriteException) {
+                if (!(isDegraded() && degradedRestartRequired.get())) {
+                    markDegraded("a store refused a write (" + t.getMessage() + ") — restart required, once the"
+                        + " disk is checked; new-tip blocks are refused until then", true);
+                }
+                log.error("node degraded: {}", degradedState.get(), failure);
+                return;
+            }
+        }
+    }
+
+    /** The bodies of {@code block}'s uncles that this node holds: the live pool, else the restore's captured copy. */
+    private Map<SHA256Hash, Block> uncleBodiesFor(Block block, RestoreProof restore) {
         Map<SHA256Hash, Block> bodies = new HashMap<>();
         for (UncleRef ref : block.uncles()) {
             Block body = uncles.pooled(ref.hash());
-            if (body == null) {
-                body = poppedUncleBodies.get(ref.hash());
+            if (body == null && restore != null) {
+                body = restore.uncleBodies().get(ref.hash());
             }
             if (body != null) {
                 bodies.put(ref.hash(), body);
@@ -908,10 +968,10 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
      * their journals while the chain is at height-1, and the next block at {@code height} would
      * die on "already has a journal" forever. Undo them exactly as the state-root rejection does.
      * If the undo itself fails the peripherals are ahead of the chain for good, so mark the node
-     * degraded restart-required (boot reconciliation rewinds them), as a torn pop does. Returns
-     * the original failure for the caller to rethrow.
+     * degraded restart-required (boot reconciliation rewinds them), as a torn pop does. The caller
+     * rethrows {@code cause}.
      */
-    private RuntimeException unwindFailedCommit(Block block, long height, long parentSupply, RuntimeException cause) {
+    private void unwindFailedCommit(Block block, long height, long parentSupply, Throwable cause) {
         try {
             if (stateAccumulator != null && stateAccumulator.committedHeight() >= height) {
                 stateAccumulator.revertBlock(height);
@@ -922,14 +982,80 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
             // commitAccountNonces got that far; a staged (RocksDB) nonce write is discarded anyway.
             revertAccountNonces(block);
             nonceStore.markSyncedThrough(height - 1);
-        } catch (RuntimeException revertFailure) {
+        } catch (RuntimeException | Error revertFailure) {
             cause.addSuppressed(revertFailure);
             markDegraded("commit of block " + height + " failed (" + cause.getMessage() + ") and its"
                 + " rollback failed too (" + revertFailure.getMessage() + ") — a peripheral store is"
                 + " ahead of the chain height; new-tip blocks are refused until the node restarts"
                 + " into boot recovery", true);
         }
-        return cause;
+    }
+
+    /**
+     * {@code Executor.executeBlock} threw. It has already undone its own ledger ops and dropped
+     * every open session, but a domain whose commit had already succeeded stands AT {@code height}
+     * with its journal while the chain is at height-1 — the next block at that height would die on
+     * "already has a journal" forever. This is the executor-side twin of {@link #unwindFailedCommit},
+     * which covers a failure AFTER the executor returned.
+     *
+     * <p>{@code revertBlock} of a height a domain never committed is a no-op, so the walk needs no
+     * record of how far the commit loop got, and it also cleans up the domain whose own commit
+     * threw halfway. The ledger is deliberately left alone: the executor reverted exactly the ops
+     * it applied, and replaying {@code Executor.rollbackBlock} would revert them a second time.
+     * If the revert itself fails a domain is ahead of the chain for good, so mark the node degraded
+     * restart-required (boot reconciliation rewinds it). The caller rethrows {@code cause}.
+     *
+     * <p>Every caller runs under the lock with {@code height == store.height() + 1}. A height at or
+     * below the tip belongs to a standing block, whose journals this walk would consume, so it is
+     * never reverted here.
+     */
+    private void unwindFailedExecution(long height, Throwable cause) {
+        assert lock.isHeldByCurrentThread() : LOCK_REQUIRED;
+
+        if (height <= store.height()) {
+            return;
+        }
+        try {
+            revertStateDomains(height);
+        } catch (RuntimeException | Error revertFailure) {
+            cause.addSuppressed(revertFailure);
+            markDegraded("execution of block " + height + " failed (" + cause.getMessage() + ") and the"
+                + " rollback of its committed state domains failed too (" + revertFailure.getMessage()
+                + ") — a state domain is ahead of the chain height; new-tip blocks are refused until"
+                + " the node restarts into boot recovery", true);
+        }
+    }
+
+    /**
+     * The producer's dry run threw AFTER {@code Executor.executeBlock} succeeded: the candidate's
+     * ledger ops are applied, its domains committed and journaled at {@code height} (the live
+     * stores, not an overlay — {@code store.discardBlockCommit} drops only the staged ledger
+     * writes). Undo them the way a rejected block is undone, so the next stamp and the block that
+     * finally lands at this height do not die on "already has a journal".
+     *
+     * <p>{@code reverting} says the failure came from that very undo ({@code rollbackBlock} or
+     * {@code revertStateDomains} at the end of the dry run): replaying it would revert the ledger a
+     * second time, so the stores are in an unknown state and only boot recovery can repair them.
+     * Likewise if this unwind fails. Either way the node is marked degraded restart-required. The
+     * caller rethrows {@code cause}.
+     */
+    private void unwindFailedStamp(Block candidate, long height, long parentSupply, boolean reverting,
+                                   Throwable cause) {
+        assert lock.isHeldByCurrentThread() : LOCK_REQUIRED;
+
+        if (!reverting) {
+            try {
+                Executor.rollbackBlock(candidate, ledger, contractProcessor, boxProcessor, height, params,
+                    parentSupply);
+                revertStateDomains(height);
+                return;
+            } catch (RuntimeException | Error revertFailure) {
+                cause.addSuppressed(revertFailure);
+            }
+        }
+        markDegraded("dry run of block " + height + " failed (" + cause.getMessage() + ") and its state could"
+            + " not be rolled back — a state domain may be ahead of the chain height; new-tip blocks are"
+            + " refused until the node restarts into boot recovery", true);
     }
 
     /**
@@ -957,6 +1083,11 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
      * journal and receipts while the chain still sat at the old height: a reverse-direction
      * tear no recovery pass could detect, wedging the node on its fork or silently diverging
      * its state.
+     * <p>Refuses BEFORE it changes anything — an {@link IllegalStateException}, node not marked
+     * degraded — when the undo data of the tip is gone ({@link #undoDataGone}). Past retention the
+     * ledger would be reverted by arithmetic, the domains' journal-less {@code revertBlock} would
+     * no-op, and the state accumulator would then either throw on its missing root, leaving the
+     * node half unwound and degraded, or, while its amortised prune lags, not notice at all.
      */
     void popBlock() {
         lock.lock();
@@ -965,13 +1096,12 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
             if (height <= GenesisBlock.GENESIS_ID) {
                 throw new IllegalStateException("Cannot pop genesis");
             }
-            Block tip = store.tip();
-            for (UncleRef ref : tip.uncles()) {
-                Block body = store.uncleAt(ref.hash()); // store.pop() below drops it
-                if (body != null) {
-                    poppedUncleBodies.put(ref.hash(), body);
-                }
+            String gone = undoDataGone(height);
+            if (gone != null) {
+                throw new IllegalStateException(
+                    "Cannot pop block " + height + ": its undo data is gone (" + gone + ")");
             }
+            Block tip = store.tip();
             // Stage the ledger reversals so store.pop() flushes them atomically with the height
             // decrement — the pop is then atomic for the ledger too (audit S3). rollbackBlock only
             // READS the peripherals' receipts (still present at this point: they are dropped by
@@ -1021,9 +1151,6 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
             if (uncleWork != null) {
                 totalWork = totalWork.subtract(uncleWork);
             }
-            // Remember the popped block (hash → proven nonce) so a subsequent restoreBlock of the
-            // SAME header skips the (tip-independent, already-proven) PoW re-verification.
-            recentlyPoppedBlocks.put(tip.hash(), tip.nonce());
             currentDifficulty = computeDifficultyFromChain();
             // THEN revert the peripheral stores (each restores from its own journal and drops
             // journal + receipts in one atomic unit). A failure here is a recoverable tear: the
@@ -1045,9 +1172,60 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
                     + " recovery (a restore cannot clear this mark)", true);
                 throw e;
             }
+        } catch (RuntimeException | Error e) {
+            degradeIfAStoreRefusedAWrite(e);
+            throw e;
         } finally {
             lock.unlock();
         }
+    }
+
+    /**
+     * Whether {@code depth} pops from the current tip can ALL be done: the undo data of every
+     * height from {@code tip - depth + 1} up is held and genesis is not reached. Answers from
+     * {@link #undoDataGone} for the lowest of them, so it reads availability, never a depth measured
+     * from the tip — a tip that has shrunk below an earlier retention floor can be within
+     * {@code maxReorgDepth} of a fork and still unable to reach it. Pure and cheap (two lookups):
+     * the synchronizers ask it before their first pop, because a pop loop that meets the floor
+     * half way leaves the node truncated there with its captured local branch lost.
+     * Package-private like {@link #popBlock}, for the same reason.
+     */
+    boolean canPop(long depth) {
+        lock.lock();
+        try {
+            long lowest = store.height() - depth + 1; // the deepest block the run would pop
+            return depth <= 0 || (lowest > GenesisBlock.GENESIS_ID && undoDataGone(lowest) == null);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Why {@code height} can no longer be popped, or {@code null} when its undo data is held. Two
+     * independent facts, both read as AVAILABILITY rather than as a depth from the current tip —
+     * a reorg window legitimately pops far more than {@code maxReorgDepth} blocks off a peer
+     * branch, because it suspends the prunes (see {@link #addBlock}):
+     * <ul>
+     *   <li>{@link #undoPrunedThrough}: the highest cutoff any retention prune has run with. The
+     *       ledger and every state domain journal only blocks that mutate, so an absent journal
+     *       cannot be told from "nothing to undo"; the cutoff is what says it was dropped.</li>
+     *   <li>the state root of {@code height - 1}, the one per-height record that exists for every
+     *       block, which {@code StateAccumulator.revertBlock} needs. It is never what refuses a
+     *       pop the cutoff allows on a healthy node, but it is the only evidence on a node whose
+     *       history was never held (a snapshot-bootstrapped one).</li>
+     * </ul>
+     */
+    private String undoDataGone(long height) {
+        assert lock.isHeldByCurrentThread() : LOCK_REQUIRED;
+
+        if (height <= undoPrunedThrough) {
+            return "retention has dropped the journals and state roots of every height through "
+                + undoPrunedThrough;
+        }
+        if (stateAccumulator != null && stateAccumulator.rootAt(height - 1) == null) {
+            return "no state root is recorded at height " + (height - 1);
+        }
+        return null;
     }
 
     public long height() {
@@ -1085,15 +1263,24 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
      * only delay an acceptance by one IS_SYNCING retry). NEVER held across downloads (the body
      * apply runs outside the lock by design).
      *
+     * <p>An open window also suspends every tip-indexed retention prune — the engine's own, the
+     * state domains', the accumulator's, the ledger journal's and the store's body discard — so a
+     * restore can pop back through everything the window applied; see {@link #addBlock}.
+     *
      * @return false if a window was already open (defensive; sync runs on a single thread).
      */
     boolean beginReorgWindow() {
-        return reorgWindowOpen.compareAndSet(false, true);
+        if (!reorgWindowOpen.compareAndSet(false, true)) {
+            return false;
+        }
+        store.deferBodyPruning(true); // the store's own body prune is a retention prune too (see addBlock)
+        return true;
     }
 
     /** Closes the reorg window opened by {@link #beginReorgWindow()}. */
     void endReorgWindow() {
         reorgWindowOpen.set(false);
+        store.deferBodyPruning(false);
     }
 
     /** Whether a non-atomic reorg window is open (the chain may sit truncated at a fork height). */
@@ -1105,12 +1292,15 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
 
     /**
      * Marks the node degraded: local state is suspect and every NEW-tip {@link #addBlock} is
-     * refused with {@code NODE_DEGRADED}. Two causes, two healing paths (audit 17th-pass
+     * refused with {@code NODE_DEGRADED}. Three causes, two healing paths (audit 17th-pass
      * counter-review): a restore failure ({@code restartRequired = false}) heals when a later
      * full restore succeeds and calls {@link #clearDegraded}; a torn pop
      * ({@code restartRequired = true} — a peripheral store sits AHEAD of the chain height)
      * is only rewound by boot recovery, so the mark survives every restore until the operator
-     * restarts the node.
+     * restarts the node; a store that refused a write (PERS-15) takes no more of them until it is
+     * opened again, so its mark is restart-required too. Since REORG-10 no restore follows a mark
+     * in a running node: the synchronizers decline to pop for a degraded engine and the node skips
+     * its sync rounds, so the first path is in practice a restart as well.
      */
     void markDegraded(String reason, boolean restartRequired) {
         if (restartRequired) {
@@ -1159,6 +1349,20 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
         lock.lock();
         try {
             return store.headerAt(store.height()).hash();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * The tip's header, read under one lock hold — {@link #tipHash}'s nonce-bearing counterpart,
+     * for the fork-choice tie-break, which orders tips by their proof-of-work digest and so
+     * needs the nonce a bare hash does not carry.
+     */
+    public BlockHeader tipHeader() {
+        lock.lock();
+        try {
+            return store.headerAt(store.height());
         } finally {
             lock.unlock();
         }
@@ -1575,6 +1779,49 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
     }
 
     /**
+     * Every retention prune of a block that stands, keyed to the chain tip — see the call site in
+     * {@link #addBlock} for why none of them runs while a reorg window is open. Each takes a cutoff
+     * height rather than a count, so skipping any number of blocks and calling again drops exactly
+     * what the skipped calls would have.
+     */
+    private void pruneTipIndexedRetention(long tip) {
+        assert lock.isHeldByCurrentThread() : LOCK_REQUIRED;
+
+        // Recorded BEFORE the stores drop anything, and only ever raised: it is the engine's own
+        // memory of what the prunes below have discarded, which popBlock consults instead of
+        // guessing from the tip (see undoDataGone).
+        undoPrunedThrough = Math.max(undoPrunedThrough, tip - params.maxReorgDepth());
+        // The ledger's undo journal prunes on the same height schedule as the box/token/
+        // contract journals: retained at least maxReorgDepth deep, dropped below (audit:
+        // one undo protocol). A ledger without a journal is a no-op.
+        // It runs FIRST: the ledger records this cutoff durably with its delete, and boot reads
+        // that record back as the floor, so it must land before any other store drops anything.
+        long ledgerCutoff = tip - params.maxReorgDepth();
+        if (ledgerCutoff > 0) {
+            ledger.pruneJournals(ledgerCutoff);
+        }
+        // A legal reorg pops at most maxReorgDepth blocks, so uncle-work for heights older
+        // than that is never subtracted again — evict it instead of retaining one BigInteger
+        // per height for the life of the process (audit: unbounded derived-state growth).
+        long uncleWorkFloor = tip - params.maxReorgDepth();
+        if (uncleWorkFloor > 0) {
+            uncleWorkByHeight.keySet().removeIf(h -> h < uncleWorkFloor);
+        }
+        pruneDerivedStateCaches(tip); // bound vote/difficulty memo growth (audit)
+        // Domain retention prunes ONLY here, on a block that stands: the stampStateRoot
+        // dry run and the state-root rejections in addBlock commit domains at this height and
+        // then revert them, so a commit-time prune would key retention to a commit
+        // attempt rather than the chain tip and delete the oldest in-window receipts a
+        // max-depth reorg still needs (see BlockStateProcessor.pruneToChainTip).
+        for (BlockStateProcessor domain : stateDomains) {
+            domain.pruneToChainTip(tip);
+        }
+        if (stateAccumulator != null) {
+            stateAccumulator.pruneToChainTip(tip); // same rule: roots prune only for a standing tip
+        }
+    }
+
+    /**
      * Bounds the two per-boundary derived-state memos (audit: unbounded growth — one entry per
      * retarget/voting boundary for the life of the process, ~300k/yr at mainnet constants).
      *
@@ -1669,21 +1916,40 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
      * keeps the candidate supply-less too (FR-004 prefix closure), and an absent accumulator
      * skips the root (the supply stamp still runs — committing chains need it, and the exact
      * value now requires executing the block).
+     *
+     * @return {@code SUCCESS} when the candidate carries every value it needs (stamped, or
+     *     nothing to stamp); otherwise the verdict {@link #addBlock} would refuse the candidate
+     *     with — {@code IS_SYNCING} while a reorg window is open, {@code INVALID_BLOCK_ID} or
+     *     {@code INVALID_LASTBLOCK_HASH} when the candidate no longer extends the tip, else the
+     *     executor's — and the header is left unstamped. The caller must not mine a refused candidate: the proof of
+     *     work would be spent on a block no node accepts.
      */
-    public void stampStateRoot(Block candidate) {
+    public ExecutionStatus stampStateRoot(Block candidate) {
         lock.lock();
         try {
             // A reorg window is open: the chain sits truncated at a fork height, so stamping a
             // candidate on it is wasted work whose block addBlock would refuse anyway. Skip.
             if (reorgWindowOpen.get()) {
-                return;
+                return IS_SYNCING;
             }
-            long parentSupply = store.headerAt(store.height()).supply();
+            // The producer assembles outside this lock, so a block that landed since then leaves a
+            // candidate that no longer extends the tip: its height is the standing tip's own (or
+            // lower), and executing it would collide with that block's journals and unwind THEIR
+            // domain state. Refuse it before any store is touched, with the verdicts addBlock gives.
+            long tip = store.height();
+            if (candidate.id() != tip + 1) {
+                return INVALID_BLOCK_ID;
+            }
+            BlockHeader parent = store.headerAt(tip);
+            if (!candidate.lastBlockHash().equals(parent.hash())) {
+                return INVALID_LASTBLOCK_HASH;
+            }
+            long parentSupply = parent.supply();
             boolean supplyNeeded = parentSupply != BlockImpl.SUPPLY_ABSENT
                 && ((BlockImpl) candidate).supply() == BlockImpl.SUPPLY_ABSENT;
             boolean rootNeeded = stateAccumulator != null;
             if (!supplyNeeded && !rootNeeded) {
-                return;
+                return SUCCESS;
             }
             // Stage this dry-run's ledger writes in the overlay so they never touch the column
             // family and are dropped wholesale by discardBlockCommit — a producer-only
@@ -1701,28 +1967,44 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
             try {
                 var b = (BlockImpl) candidate;
                 java.util.Set<PublicAddress> touched = new java.util.HashSet<>();
-                Executor.BlockOutcome outcome = Executor.executeBlock(candidate, ledger,
-                    store::hasTransaction, params, verifier, contractProcessor, boxProcessor,
-                    tokenProcessor, touched, parentSupply);
+                Executor.BlockOutcome outcome;
+                try {
+                    outcome = Executor.executeBlock(candidate, ledger, store::hasTransaction, params,
+                        verifier, contractProcessor, boxProcessor, tokenProcessor, touched, parentSupply);
+                } catch (RuntimeException | Error e) {
+                    unwindFailedExecution(b.id(), e);
+                    throw e;
+                }
                 if (outcome.status() != SUCCESS) {
-                    return; // invalid block; leave the header unstamped and let addBlock reject it
+                    return outcome.status(); // invalid block; header left unstamped, addBlock would reject it
                 }
                 long h = b.id();
-                if (supplyNeeded) {
-                    long minted = Issuance.minted(params, h, parentSupply, b.difficulty(), b.uncles());
-                    b.supply(Math.subtractExact(Math.addExact(parentSupply, minted), outcome.burned()));
+                boolean reverting = false;
+                try {
+                    if (supplyNeeded) {
+                        long minted = Issuance.minted(params, h, parentSupply, b.difficulty(), b.uncles());
+                        b.supply(Math.subtractExact(Math.addExact(parentSupply, minted), outcome.burned()));
+                    }
+                    if (rootNeeded) {
+                        byte[] root = stateAccumulator.dryApply(collectStateChanges(candidate, touched, h));
+                        b.stateRoot(SHA256Hash.of(root));
+                    }
+                    reverting = true;
+                    Executor.rollbackBlock(candidate, ledger, contractProcessor, boxProcessor, h, params,
+                        parentSupply);
+                    revertStateDomains(h);
+                    return SUCCESS;
+                } catch (RuntimeException | Error e) {
+                    unwindFailedStamp(candidate, h, parentSupply, reverting, e);
+                    throw e;
                 }
-                if (rootNeeded) {
-                    byte[] root = stateAccumulator.dryApply(collectStateChanges(candidate, touched, h));
-                    b.stateRoot(SHA256Hash.of(root));
-                }
-                Executor.rollbackBlock(candidate, ledger, contractProcessor, boxProcessor, h, params,
-                    parentSupply);
-                revertStateDomains(h);
             } finally {
                 store.discardBlockCommit(); // drop the dry-run's staged ledger writes
                 stampVersion.incrementAndGet(); // stamp window closed — stores are clean again
             }
+        } catch (RuntimeException | Error e) {
+            degradeIfAStoreRefusedAWrite(e);
+            throw e;
         } finally {
             lock.unlock();
         }
@@ -1804,6 +2086,15 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
         if (uncleWorkFloor > 0) {
             uncleWorkByHeight.keySet().removeIf(h -> h < uncleWorkFloor);
         }
+        // A restarted node can only promise what its stores still hold (reconcilePeripheralStores has
+        // just rewound any store left ahead of the chain). That is NOT the last maxReorgDepth heights
+        // of the current tip: every prune ran with a cutoff keyed to the tip it stood on, so after the
+        // tip shrank (an adopted shorter branch, a restart inside a reorg window) the stores have
+        // dropped more than height - maxReorgDepth says. The ledger keeps the highest cutoff its
+        // journal prune ran with, written with the delete and before any other store prunes, so it
+        // is the floor the process that wrote the stores held; height - maxReorgDepth stays as the
+        // lower bound, for a store that never recorded one.
+        undoPrunedThrough = Math.max(Math.max(0, height - params.maxReorgDepth()), ledger.journalsPrunedBelow());
         currentDifficulty = computeDifficultyFromChain();
         rebuildMtpWindow(); // repopulate the median-time ring from headers (P6)
         syncVoteableHolder();
@@ -1823,8 +2114,8 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
      * Recomputes the current difficulty purely from stored block timestamps:
      * genesis difficulty stepped through every completed retarget window. Being
      * derived (never cached across mutations without recompute) it cannot go
-     * stale after a pop — the flaw behind Pandanite's hardcoded 536100–536200
-     * difficulty exception.
+     * stale after a pop — the flaw that pushes a naive design into hardcoding
+     * a difficulty exception for a range of heights.
      */
     private int computeDifficultyFromChain() {
         assert lock.isHeldByCurrentThread() : LOCK_REQUIRED;
@@ -1880,7 +2171,7 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
     }
 
     /** Test hook (audit P6): the ring-based median, compared in tests to a fresh store computation. */
-    public long medianTimePastForTest() {
+    long medianTimePastForTest() {
         lock.lock();
         try {
             return medianTimePast();

@@ -18,6 +18,9 @@ import rhizome.core.transaction.TransactionKind;
  */
 public final class TokenPayload {
 
+    /** A mint's fixed fields: amount(8), decimals(1), and the two length prefixes (1 each). */
+    private static final int MINT_FIXED_BYTES = 8 + 1 + 1 + 1;
+
     private final TokenId tokenId;  // null for MINT
     private final long amount;
     private final int decimals;     // MINT only
@@ -72,6 +75,24 @@ public final class TokenPayload {
         buffer.put(tokenId.toBytes());
         buffer.putLong(amount);
         return buffer.array();
+    }
+
+    // ---- admission ----
+
+    /**
+     * Whether a payload of {@code length} bytes is one {@link #decode} could read for {@code kind}:
+     * the pool's size gate. A transfer or burn is exactly an id and an amount; a mint is its fixed
+     * fields plus a symbol and a name of at most {@code maxSymbol} and {@code maxName} bytes (each
+     * length prefix is one unsigned byte, so no string can exceed 255 whatever the profile allows).
+     * Size only: what the bytes say is still the decoder's to judge.
+     */
+    public static boolean admissibleLength(TransactionKind kind, int length, int maxSymbol, int maxName) {
+        return switch (kind) {
+            case TOKEN_MINT -> length >= MINT_FIXED_BYTES
+                && length <= MINT_FIXED_BYTES + Math.min(maxSymbol, 0xFF) + Math.min(maxName, 0xFF);
+            case TOKEN_TRANSFER, TOKEN_BURN -> length == 32 + 8;
+            default -> false;
+        };
     }
 
     // ---- decoding ----

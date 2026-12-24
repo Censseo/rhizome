@@ -52,7 +52,7 @@ public interface ContractProcessor extends BlockStateProcessor, ContractStateSou
     List<ContractReceipt> receipts(long blockHeight);
 
     /**
-     * A native-coin (PDN) transfer a contract made out of its own balance via the {@code
+     * A native-coin (RHZ) transfer a contract made out of its own balance via the {@code
      * transfer_value} host function — e.g. a launchpad paying its creator the sale proceeds. The
      * VM records the intent (affordability checked live against the contract's committed balance);
      * the executor moves the value on success and reverses it on a reorg.

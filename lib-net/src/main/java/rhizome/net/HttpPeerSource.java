@@ -56,7 +56,9 @@ public final class HttpPeerSource implements PeerSource {
      * the deadline is enforced by {@link BodyReadDeadline} (audit F1). The /sync window is the
      * one exception: it is legitimately huge (up to BLOCKS_PER_FETCH full blocks), so it runs
      * under this value as an IDLE bound instead of a total one — the deadline slips while the
-     * peer keeps delivering and a stalled drip still dies (audit: fixed /sync deadline).
+     * peer keeps delivering and a stalled drip still dies (audit: fixed /sync deadline). The same
+     * value is the window of the minimum-rate rule layered on that idle bound
+     * ({@link BodyReadDeadline#MIN_BYTES_PER_SECOND}), so a trickle that never goes idle dies too.
      */
     private static final Duration REQUEST_DEADLINE = Duration.ofSeconds(30);
     /**
@@ -85,10 +87,11 @@ public final class HttpPeerSource implements PeerSource {
      */
     private static final long MAX_THROTTLE_WAIT_MILLIS = 1000L;
 
-    /** The ORIGINAL (trimmed) base URL. Pinning happens per request via
-     *  {@link PeerExchange#pinnedRequest} (resolution is cached); keeping the original also feeds
-     *  the {@link PeerTokenPolicy} trust check, which would never match a pinned IP literal. */
+    /** The ORIGINAL (trimmed) base URL. Keeping the original also feeds the {@link PeerTokenPolicy}
+     *  trust check, which would never match a pinned IP literal. */
     private final String originalUrl;
+    /** The address this exchange dials, resolved on first use and then fixed (see {@link #pin}). */
+    private PeerHosts.Pinned pinned;
     private final boolean blockPrivateHosts;
     private final PeerExchange exchange;
     private final Duration requestDeadline;
@@ -113,9 +116,8 @@ public final class HttpPeerSource implements PeerSource {
      * As above, but sharing a caller-provided {@link PeerExchange}. The sync loop creates one source per
      * peer per round; each JDK {@code HttpClient} spawns a selector-manager thread and its own
      * connection pool that is never closed, so building one per round churned threads/sockets and reused
-     * no keep-alive connection (audit net #1). The DNS pin runs per request
-     * ({@link PeerExchange#pinnedRequest}), so sharing the exchange does not weaken the
-     * anti-rebinding guarantee — it only shares the transport.
+     * no keep-alive connection (audit net #1). The DNS pin is taken once per source ({@link #pin}),
+     * so sharing the exchange does not weaken the anti-rebinding guarantee — it only shares the transport.
      */
     public HttpPeerSource(String baseUrl, boolean blockPrivateHosts, PeerExchange exchange) {
         this(baseUrl, blockPrivateHosts, exchange, REQUEST_DEADLINE);
@@ -145,6 +147,25 @@ public final class HttpPeerSource implements PeerSource {
     @Override
     public String describe() {
         return originalUrl;
+    }
+
+    /**
+     * The IP this exchange is pinned to, fixed on first use, so the ban check made before the connect
+     * and any penalty for a response judge the pinned address (lot L23). For http it is the address
+     * every request dials. For an https hostname it is null: the dial re-resolves the name, so no
+     * address is known to be the one reached, and a penalty books on the name alone (NET-19). Null
+     * too in the permissive, unresolved case, where the dial keeps the hostname. Throws what
+     * {@link PeerHosts#pin} throws when the pin is refused.
+     */
+    public synchronized String pin() {
+        return pinned().dialledIp();
+    }
+
+    private synchronized PeerHosts.Pinned pinned() {
+        if (pinned == null) {
+            pinned = PeerHosts.pinTo(originalUrl, blockPrivateHosts);
+        }
+        return pinned;
     }
 
     @Override
@@ -183,29 +204,30 @@ public final class HttpPeerSource implements PeerSource {
 
     @Override
     public List<Block> blocks(long start, long end) {
-        // Stream-decode block-by-block so peak memory is ~one block, not the whole ~800 MiB
-        // window a hostile peer could otherwise force us to buffer (audit M5).
+        // Stream-decode block-by-block so a hostile peer cannot force the whole ~800 MiB window into
+        // memory (audit M5). The decoded blocks are retained until the caller validates them, so peak
+        // memory is the aggregate cap (BlockCodec.DEFAULT_MAX_AGGREGATE_BYTES, 64 MiB), not one block.
         String path = "/sync?start=" + start + "&end=" + end;
-        HttpRequest request = PeerExchange.pinnedRequest(originalUrl, path, blockPrivateHosts,
-                tokenPolicy, originalUrl)
+        HttpRequest request = PeerExchange.requestTo(pinned().url(), path, tokenPolicy, originalUrl)
             .timeout(requestDeadline).GET().build();
         // Retry OUTSIDE the deadline wrapper (see backoffBeforeRetry): each attempt gets its own
         // whole-exchange budget, and the wait never eats into the previous one.
         for (int attempt = 0; ; attempt++) {
             try {
                 // The request timeout only covers up to the response headers; bound the exchange
-                // with an IDLE deadline (audit F1 + fixed-window fix): the /sync window is
-                // legitimately huge, so a fixed whole-exchange deadline never converges on a slow
-                // link. Every chunk read stamps forward progress; only a stalled drip dies.
+                // with an IDLE deadline plus a minimum average rate (audit F1 + fixed-window fix + H3):
+                // the /sync window is legitimately huge, so a fixed whole-exchange deadline never
+                // converges on a slow link. Every chunk read is counted; a stalled peer dies on the
+                // idle bound and a trickle on the rate floor, while a slow but steady link survives.
                 AtomicReference<AutoCloseable> openBody = new AtomicReference<>();
-                AtomicLong lastActivity = new AtomicLong(System.nanoTime());
-                return BodyReadDeadline.callIdle(requestDeadline, openBody, lastActivity, () -> {
+                AtomicLong bytesRead = new AtomicLong();
+                return BodyReadDeadline.callIdle(requestDeadline, openBody, bytesRead, () -> {
                     HttpResponse<InputStream> response = exchange.client().send(request, HttpResponse.BodyHandlers.ofInputStream());
                     if (response.statusCode() != 200) {
                         response.body().close();
                         throw statusFailure(path, response);
                     }
-                    InputStream in = new ProgressInputStream(response.body(), lastActivity);
+                    InputStream in = new CountingInputStream(response.body(), bytesRead);
                     openBody.set(in); // publish so a deadline expiry can cancel the JDK exchange
                     try (in) {
                         return BlockCodec.decodeStreamed(in, Constants.BLOCKS_PER_FETCH, Constants.MAX_BLOCK_SIZE_BYTES);
@@ -329,8 +351,7 @@ public final class HttpPeerSource implements PeerSource {
         // SCALAR_CAP is used by the scalar routes only (height, totalWork, info).
         Duration deadline = maxBytes <= SCALAR_CAP && requestDeadline.compareTo(SCALAR_DEADLINE) > 0
             ? SCALAR_DEADLINE : requestDeadline;
-        HttpRequest request = PeerExchange.pinnedRequest(originalUrl, path, blockPrivateHosts,
-                tokenPolicy, originalUrl)
+        HttpRequest request = PeerExchange.requestTo(pinned().url(), path, tokenPolicy, originalUrl)
             .timeout(deadline)
             .GET()
             .build();
@@ -429,23 +450,23 @@ public final class HttpPeerSource implements PeerSource {
     }
 
     /**
-     * Filter stream stamping {@code lastActivityNanos} on every successful read, so the idle
-     * deadline over the /sync body ({@link BodyReadDeadline#callIdle}) sees a slow-but-alive
-     * peer as progressing and only a stalled drip expires.
+     * Filter stream adding every byte read to {@code bytesRead}, so the deadline over the /sync body
+     * ({@link BodyReadDeadline#callIdle}) can tell a slow but steady peer from a stalled or
+     * trickling one.
      */
-    private static final class ProgressInputStream extends FilterInputStream {
-        private final AtomicLong lastActivityNanos;
+    private static final class CountingInputStream extends FilterInputStream {
+        private final AtomicLong bytesRead;
 
-        ProgressInputStream(InputStream in, AtomicLong lastActivityNanos) {
+        CountingInputStream(InputStream in, AtomicLong bytesRead) {
             super(in);
-            this.lastActivityNanos = lastActivityNanos;
+            this.bytesRead = bytesRead;
         }
 
         @Override
         public int read() throws IOException {
             int r = super.read();
             if (r >= 0) {
-                lastActivityNanos.set(System.nanoTime());
+                bytesRead.incrementAndGet();
             }
             return r;
         }
@@ -454,7 +475,7 @@ public final class HttpPeerSource implements PeerSource {
         public int read(byte[] b, int off, int len) throws IOException {
             int n = super.read(b, off, len);
             if (n > 0) {
-                lastActivityNanos.set(System.nanoTime());
+                bytesRead.addAndGet(n);
             }
             return n;
         }

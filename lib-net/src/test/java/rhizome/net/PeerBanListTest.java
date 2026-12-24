@@ -96,6 +96,30 @@ class PeerBanListTest {
         assertFalse(bans.isBanned(PeerId.of("http://other.test:3000")), "another address is untouched");
     }
 
+    /**
+     * NET-19 -- an ADDRESS ban reached by rotation must also bind the hostname (audit L1 applied to
+     * escalation): the name rotates through five endpoints at 60 points each, none banned on its own,
+     * until the address ban fires at 203.0.113.7 on the fifth. Then the name flips to 203.0.113.9 and
+     * the endpoint that tipped the escalation must still be banned there, because the ban was mirrored
+     * onto that endpoint's name key when it was booked. The name key is port-scoped (S5), so only the
+     * tipping port is mirrored; the other rotated ports are not covered by this test.
+     */
+    @Test
+    void anAddressBanReachedByRotationAlsoBansTheNameSoAFlipCannotDodgeIt() {
+        var bans = new PeerBanList(100, 60_000, 128, () -> 0L);
+        String first = "203.0.113.7";
+        assertFalse(bans.misbehave(PeerId.of("http://flip-rotator.test:3000"), 60, first));
+        assertFalse(bans.misbehave(PeerId.of("http://flip-rotator.test:4000"), 60, first));
+        assertFalse(bans.misbehave(PeerId.of("http://flip-rotator.test:5000"), 60, first));
+        assertFalse(bans.misbehave(PeerId.of("http://flip-rotator.test:6000"), 60, first));
+        PeerId tipping = PeerId.of("http://flip-rotator.test:7000");
+        assertTrue(bans.misbehave(tipping, 60, first), "fifth endpoint: the escalated address ban fires");
+        assertTrue(bans.isBanned(tipping, first));
+
+        assertTrue(bans.isBanned(tipping, "203.0.113.9"),
+            "after the flip the tipping endpoint is still banned at its new address");
+    }
+
     @Test
     void oneLoudEndpointCannotEscalateOnItsOwn() {
         // Review follow-up to the S5 fix: the escalation is anti-ROTATION, so it must require
@@ -291,9 +315,9 @@ class PeerBanListTest {
         assertEquals(1, registry.size());
 
         // One strike over the threshold bans and evicts it.
-        assertTrue(registry.penalize("http://10.9.0.2:3000", 100));
+        assertTrue(registry.penalize("http://10.9.0.2:3000", 100, "10.9.0.2"));
         assertEquals(0, registry.size());
-        assertTrue(registry.isBanned("http://10.9.0.2:3000"));
+        assertTrue(registry.isBanned("http://10.9.0.2:3000", "10.9.0.2"));
 
         // The SAME endpoint cannot be re-introduced through any admission path.
         assertFalse(registry.add("http://10.9.0.2:3000"));
@@ -303,8 +327,8 @@ class PeerBanListTest {
         // eclipse its siblings on the same address) — and on a PRIVATE address it keeps rejoining
         // however many siblings are banned, because the escalation does not apply to shared hosts.
         assertTrue(registry.add("http://10.9.0.2:9999"), "sibling port admitted: endpoint-scoped");
-        assertTrue(registry.penalize("http://10.9.0.2:9999", 100));
-        assertTrue(registry.penalize("http://10.9.0.2:4444", 100));
+        assertTrue(registry.penalize("http://10.9.0.2:9999", 100, "10.9.0.2"));
+        assertTrue(registry.penalize("http://10.9.0.2:4444", 100, "10.9.0.2"));
         assertTrue(registry.add("http://10.9.0.2:7777"),
             "a private (shared-host) address is never escalated to an address-wide ban");
     }
@@ -317,10 +341,10 @@ class PeerBanListTest {
         var bans = new PeerBanList(100, 60_000, 128, () -> 0L);
         var registry = new PeerRegistry("http://10.9.0.1:3000", 128, bans);
 
-        assertTrue(registry.penalize("http://203.0.113.9:3000", 100), "1st endpoint");
-        assertTrue(registry.penalize("http://203.0.113.9:9999", 100), "2nd endpoint");
-        assertTrue(registry.penalize("http://203.0.113.9:4444", 100), "3rd endpoint: address banned");
-        assertTrue(registry.isBanned("http://203.0.113.9:7777"),
+        assertTrue(registry.penalize("http://203.0.113.9:3000", 100, "203.0.113.9"), "1st endpoint");
+        assertTrue(registry.penalize("http://203.0.113.9:9999", 100, "203.0.113.9"), "2nd endpoint");
+        assertTrue(registry.penalize("http://203.0.113.9:4444", 100, "203.0.113.9"), "3rd endpoint: address banned");
+        assertTrue(registry.isBanned("http://203.0.113.9:7777", "203.0.113.9"),
             "the escalated address-wide ban refuses every port");
         assertEquals(0, registry.size());
     }

@@ -24,6 +24,7 @@ dependencies {
     // The aggregate that lets a test hand it three unrelated views lives in lib-core's fixtures
     // precisely so this module's MAIN source set cannot reach it — test-scoped here on purpose.
     testImplementation testFixtures(project(':lib-core'))
+    testImplementation testFixtures(project(':lib-net'))
 }
 
 application {
@@ -189,6 +190,36 @@ def stageContractTemplates = tasks.register('stageContractTemplates') {
 sourceSets.main.resources.srcDir(stagedTemplatesRoot)
 tasks.named('processResources') { dependsOn stageContractTemplates }
 
+// ---- build identity ----
+// The node logs which build it is at boot (RhizomeNode.buildIdentity), so an operator and the
+// release smoke test can tie a running process to a released artifact. The commit is taken from
+// -PbuildCommit or CI's GITHUB_SHA and is deliberately NOT read from git: a value that changed
+// on every local commit would invalidate this module's jar, and with it every test task
+// downstream, for no source change.
+def stagedBuildInfoRoot = layout.buildDirectory.dir('generated/build-info-resources')
+def buildCommit = providers.gradleProperty('buildCommit')
+        .orElse(providers.environmentVariable('GITHUB_SHA')).orElse('dev')
+
+def stageBuildInfo = tasks.register('stageBuildInfo') {
+    group = 'build'
+    description = 'Stamps the release version and commit into the node resources.'
+    def buildVersion = project.version.toString()
+    def commit = buildCommit
+    def outDir = stagedBuildInfoRoot
+    inputs.property('version', buildVersion)
+    inputs.property('commit', commit)
+    outputs.dir(outDir)
+    doLast {
+        def dir = outDir.get().asFile
+        dir.mkdirs()
+        new File(dir, 'rhizome-build.properties')
+                .setText("version=${buildVersion}\ncommit=${commit.get()}\n", 'UTF-8')
+    }
+}
+
+sourceSets.main.resources.srcDir(stagedBuildInfoRoot)
+tasks.named('processResources') { dependsOn stageBuildInfo }
+
 tasks.named('test') {
     // Use JUnit Platform for unit tests.
     useJUnitPlatform()
@@ -203,7 +234,43 @@ tasks.named('test') {
     // them outside rhizome.adversarial.* was meant to avoid.
     filter {
         excludeTestsMatching 'rhizome.periodic.*'
+        // Black-box journey over the packaged distribution: it needs installDist and the
+        // launcher paths only the releaseSmoke task below provides.
+        excludeTestsMatching 'rhizome.release.*'
     }
+}
+
+// The release gate's end-to-end proof: rhizome.release.ReleaseSmokeTest drives the PACKAGED
+// node and wallet (the installDist launchers — what a release ships — not this module's
+// classes) through a complete user journey. -PreleaseNodeBinary=<path> swaps the node launcher
+// for another build of the node, i.e. the GraalVM binary from :app-node:nativeImage, so the same
+// journey certifies the native artifact.
+tasks.register('releaseSmoke', Test) {
+    group = 'verification'
+    description = 'Runs the end-to-end user journey against the packaged node and wallet distributions.'
+    dependsOn tasks.named('installDist'), ':app-wallet:installDist'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform()
+    filter { includeTestsMatching 'rhizome.release.*' }
+    // Real processes and real mining: never a cached green.
+    outputs.upToDateWhen { false }
+
+    def nodeLauncher = providers.gradleProperty('releaseNodeBinary')
+            .map { rootProject.file(it).absolutePath }
+            .orElse(layout.buildDirectory.file("install/${project.name}/bin/${project.name}")
+                    .map { it.asFile.absolutePath })
+    def walletLauncher = project(':app-wallet').layout.buildDirectory
+            .file('install/app-wallet/bin/app-wallet').map { it.asFile.absolutePath }
+    def counterWasm = rootProject.file('lib-vm/src/test/resources/counter.wasm').absolutePath
+    def releaseVersion = project.version.toString()
+    doFirst {
+        systemProperty 'release.node', nodeLauncher.get()
+        systemProperty 'release.wallet', walletLauncher.get()
+        systemProperty 'release.counterWasm', counterWasm
+        systemProperty 'release.version', releaseVersion
+    }
+    testLogging { showStandardStreams = true }
 }
 
 // Manual/periodic bucket for scenarios that are genuinely slow or resource-heavy (real
@@ -270,9 +337,10 @@ tasks.register('nativeImage', Exec) {
                 // heap from PHYSICAL memory (~80%), so on the 6 GB staging seed VMs the boot
                 // of a 12k-block chain ballooned to 5.9 GB RSS and the OOM killer reaped the
                 // service five times in a row (seed-3, deterministic). The same reorg peaks
-                // at 830 MB RSS on an uncapped host, so 1536m bounds GC laziness with ~85%
-                // headroom over the heaviest known workload while leaving the OS and RocksDB's
-                // native side the rest of a small VM.
+                // at 830 MB RSS on an uncapped host (total process RSS, not heap). The option
+                // below caps the Java heap at 512m and leaves the OS and RocksDB's native side
+                // the rest of a small VM. 512m is a deliberate bound below that 830 MB total RSS,
+                // not a measured heap peak.
                 '-R:MaxHeapSize=512m',
                 '-cp', classpath,
                 "-H:Path=${nativeImageOut.get().asFile}",

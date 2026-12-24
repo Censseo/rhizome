@@ -11,7 +11,7 @@ import java.security.NoSuchAlgorithmException;
  */
 public final class StateKeys {
 
-    /** Native PDN balance: raw key = address(25), value = balance(8, big-endian). */
+    /** Native RHZ balance: raw key = address(25), value = balance(8, big-endian). */
     public static final byte LEDGER = 0x01;
     /** Data box: raw key = boxId(32), value = serialized box. */
     public static final byte BOX = 0x02;

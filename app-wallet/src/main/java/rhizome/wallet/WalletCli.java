@@ -23,19 +23,19 @@ import rhizome.core.transaction.TransactionKind;
  *   keygen  &lt;keyfile&gt;                              generate a key pair, print the address
  *   address &lt;keyfile&gt;                              print the address of a key file
  *   balance &lt;nodeUrl&gt; &lt;address&gt;                    query a wallet's balance and next nonce
- *   send    &lt;nodeUrl&gt; &lt;keyfile&gt; &lt;to&gt; &lt;amount&gt; [fee]  build, sign and submit a transfer (amounts in PDN)
+ *   send    &lt;nodeUrl&gt; &lt;keyfile&gt; &lt;to&gt; &lt;amount&gt; [fee]  build, sign and submit a transfer (amounts in RHZ)
  *
  * Flags on every command that signs:
  *   --passphrase-file &lt;path&gt;   key-file passphrase from a file (else console prompt, else
  *                               RHIZOME_WALLET_PASSPHRASE — last resort, visible in /proc/&lt;pid&gt;/environ)
  *   --expect-chain-id &lt;n&gt;      abort if the node reports a different chainId (or set
- *                               RHIZOME_EXPECT_CHAIN_ID); overrides and re-pins the TOFU pin
+ *                               RHIZOME_EXPECT_CHAIN_ID); overrides the TOFU pin, rewriting the
+ *                               key file only if the pin is missing, unsealed or another chain's
  *   --plaintext                 keygen only: permit an UNENCRYPTED key file in non-interactive
- *                               mode (or set RHIZOME_WALLET_PLAINTEXT=1)
+ *                               mode (or set RHIZOME_WALLET_PLAINTEXT=true)
  *   --overwrite                 keygen only: overwrite an EXISTING key file (the old key is
  *                               destroyed)
- *   --force                     send/token-transfer only: send to an address with an invalid
- *                               checksum anyway
+ *   --force                     send to a recipient address with an invalid checksum anyway
  *   --api-token &lt;token&gt;           bearer token for a node gated by RHIZOME_API_TOKEN (or set
  *                               RHIZOME_API_TOKEN); never sent in cleartext to a non-loopback host
  *
@@ -60,28 +60,42 @@ public final class WalletCli {
             usage();
             System.exit(2);
         }
+        System.exit(run(args));
+    }
+
+    /**
+     * One invocation to its exit code, failures reported as a line on stderr. Package-visible so a
+     * test can drive the error paths without forking a process.
+     */
+    static int run(String[] args) throws Exception {
         int code;
+        boolean debug = false;
         try {
+            // The wallet's own switches are read up front, like the node's: a malformed one stops
+            // the command before anything runs, and the debug switch is known for the error path.
+            debug = envSwitch("RHIZOME_WALLET_DEBUG");
+            envSwitch("RHIZOME_WALLET_PLAINTEXT");
             code = dispatch(args);
         } catch (ChainIdMismatchException e) {
             // A node (or an explicit expectation) the key file is not pinned to: the signature
             // could be replayed onto another chain, so the command refuses and exits 1.
-            System.err.println("ERROR: " + e.getMessage());
+            System.err.println("ERROR: " + NodeHttpClient.printable(e.getMessage()));
             code = 1;
         } catch (IllegalArgumentException | java.io.IOException | WalletClient.WalletException e) {
             // Bad CLI input and unreachable/hostile nodes are ordinary outcomes, not crashes: a
             // raw stack trace buries the one line that matters (audit INF-7). Nothing sensitive
             // rides in these messages — amounts, addresses and paths only, never the passphrase
-            // or the seed — and RHIZOME_WALLET_DEBUG=1 restores the full trace for diagnosis.
-            System.err.println("error: " + (e.getMessage() == null ? e.toString() : e.getMessage()));
-            if ("1".equals(System.getenv("RHIZOME_WALLET_DEBUG"))) {
+            // or the seed — and RHIZOME_WALLET_DEBUG=true restores the full trace for diagnosis.
+            String message = e.getMessage() == null ? e.toString() : e.getMessage();
+            System.err.println("error: " + NodeHttpClient.printable(message));
+            if (debug) {
                 e.printStackTrace();
             }
             code = 2;
         }
         // main is the ONLY site that calls System.exit: every command reports its outcome as a
         // returned code, so the exit plumbing is testable without forking a process.
-        System.exit(code);
+        return code;
     }
 
     @FunctionalInterface
@@ -150,13 +164,29 @@ public final class WalletCli {
         return handler.run(args);
     }
 
+    /** Prints the node's verdict and returns the command's exit code: 0 for SUCCESS, 1 otherwise. */
+    private static int reportStatus(String status) {
+        System.out.println("status: " + status);
+        if ("BALANCE_TOO_LOW".equals(status)) {
+            System.err.println("hint: amount and fee are in RHZ (1 RHZ = 10000 base units); "
+                + "`balance` shows the balance in both");
+        }
+        return "SUCCESS".equals(status) ? 0 : 1;
+    }
+
+    /** Prints a read-only answer and returns 0 for a 2xx status, 1 otherwise, so a script sees a refusal. */
+    private static int printReply(NodeHttpClient.Reply reply) {
+        System.out.println(reply.body());
+        return reply.ok() ? 0 : 1;
+    }
+
     private static int keygen(String[] args) throws Exception {
         require(args, 2, "keygen <keyfile> [--passphrase-file <path>] [--plaintext] [--overwrite]");
         Wallet wallet = Wallet.create();
         // Existing key files are refused unless --overwrite is given: re-running keygen on a live
         // path would silently destroy a spendable private key. The flag is deliberately NOT
         // --force (which send uses for checksum bypass) so a reflex --force never destroys a key.
-        wallet.save(Path.of(args[1]), passphraseFromFlag(args), hasFlag(args, "--plaintext"),
+        wallet.save(Path.of(args[1]), keygenPassphrase(args), hasFlag(args, "--plaintext"),
             hasFlag(args, "--overwrite"));
         System.out.println("Created wallet " + args[1]);
         System.out.println("Address: " + wallet.address().toHexString());
@@ -173,8 +203,8 @@ public final class WalletCli {
         require(args, 3, "balance <nodeUrl> <address>");
         warnIfInsecureNodeUrl(args[1]);
         var info = walletClient(args).walletInfo(PublicAddress.of(args[2]));
-        System.out.printf("balance: %s PDN (%d base units)%n",
-            Helpers.toPDN(info.balance()), info.balance());
+        System.out.printf("balance: %s RHZ (%d base units)%n",
+            Helpers.toRHZ(info.balance()), info.balance());
         System.out.println("nextNonce: " + info.nextNonce());
         return 0;
     }
@@ -185,11 +215,11 @@ public final class WalletCli {
         WalletClient client = walletClient(args);
         Wallet wallet = Wallet.load(Path.of(args[2]), passphraseFromFlag(args));
         PublicAddress to = checkedRecipient(args[3], args);
-        TransactionAmount amount = new TransactionAmount(pdnBaseUnits(args[4]));
+        TransactionAmount amount = new TransactionAmount(rhzBaseUnits(args[4]));
         TransactionAmount fee = args.length >= 6 && !args[5].startsWith("--")
-            ? new TransactionAmount(pdnBaseUnits(args[5])) : new TransactionAmount(0);
-        echoPdn("amount", amount.amount());
-        echoPdn("fee", fee.amount());
+            ? new TransactionAmount(rhzBaseUnits(args[5])) : new TransactionAmount(0);
+        echoRhz("amount", amount.amount());
+        echoFee(client, args, fee.amount());
 
         int chainId = verifiedChainId(client, args, wallet);
         long nonce = nonceFor(client, wallet, args);
@@ -197,11 +227,7 @@ public final class WalletCli {
 
         String status = client.submit(tx);
         System.out.println("txid: " + tx.hashContents().toHexString());
-        System.out.println("status: " + status);
-        if (!"SUCCESS".equals(status)) {
-            return 1;
-        }
-        return 0;
+        return reportStatus(status);
     }
 
     /**
@@ -221,7 +247,9 @@ public final class WalletCli {
             nonce = client.walletInfo(wallet.address()).nextNonce();
             String other = flag(args, "--cross-check");
             if (other != null) {
-                long second = new WalletClient(other, apiToken(args)).walletInfo(wallet.address()).nextNonce();
+                // No bearer token: the second node is not the operator's, and the token gates the
+                // operator's own node. Nothing here names a token for it.
+                long second = new WalletClient(other).walletInfo(wallet.address()).nextNonce();
                 checkNoncesAgree(nonce, second);
             }
         }
@@ -250,7 +278,7 @@ public final class WalletCli {
         }
     }
 
-    private static final long DEFAULT_GAS_LIMIT = 10_000_000L;
+    private static final long DEFAULT_GAS_LIMIT = 5_000_000L;
     private static final long DEFAULT_GAS_PRICE = 1L;
     /** Protocol ceiling on one transaction's gas: the node rejects anything above it, so the CLI
      *  fails fast instead of signing a doomed transaction. Read from the parameters, not copied
@@ -264,7 +292,7 @@ public final class WalletCli {
      * Parses a gasLimit/gasPrice CLI argument, failing fast with a clear message on a
      * non-numeric, non-positive or absurd value (audit): a negative or overflowing gas value
      * used to be SIGNED here and only rejected by the node after submission. The bounds mirror
-     * the protocol's (maxTxGas; overflow-safe fee product), like {@link #pdnBaseUnits} mirrors
+     * the protocol's (maxTxGas; overflow-safe fee product), like {@link #rhzBaseUnits} mirrors
      * the amount rules. Package-visible for testing (same pattern as {@link #decideChainId}).
      */
     static long gasParam(String text, String name, long max) {
@@ -321,11 +349,7 @@ public final class WalletCli {
             code, 0, gasLimit, gasPrice, verifiedChainId(client, args, wallet), nonce, System.currentTimeMillis());
         String status = client.submit(tx);
         System.out.println("contract: " + Contracts.deriveAddress(wallet.address(), nonce).toHexString());
-        System.out.println("status: " + status);
-        if (!"SUCCESS".equals(status)) {
-            return 1;
-        }
-        return 0;
+        return reportStatus(status);
     }
 
     private static int call(String[] args) throws Exception {
@@ -344,11 +368,7 @@ public final class WalletCli {
             input, 0, gasLimit, gasPrice, verifiedChainId(client, args, wallet), nonce, System.currentTimeMillis());
         String status = client.submit(tx);
         System.out.println("txid: " + tx.hashContents().toHexString());
-        System.out.println("status: " + status);
-        if (!"SUCCESS".equals(status)) {
-            return 1;
-        }
-        return 0;
+        return reportStatus(status);
     }
 
     // ---- data boxes ----
@@ -358,24 +378,20 @@ public final class WalletCli {
         warnIfInsecureNodeUrl(args[1]);
         WalletClient client = walletClient(args);
         Wallet wallet = Wallet.load(Path.of(args[2]), passphraseFromFlag(args));
-        long value = pdnBaseUnits(args[3]);
-        long fee = flagPdn(args, "--fee");
+        long value = rhzBaseUnits(args[3]);
+        long fee = flagRhz(args, "--fee");
         PublicAddress owner = flag(args, "--owner") != null
             ? checkedRecipient(flag(args, "--owner"), args) : wallet.address();
         byte[] data = rhizome.core.box.BoxPayload.encodeCreate(parseRegisters(args));
-        echoPdn("value", value);
-        echoPdn("fee", fee);
+        echoRhz("value", value);
+        echoFee(client, args, fee);
 
         long nonce = nonceFor(client, wallet, args);
         var tx = wallet.signedBox(TransactionKind.BOX_CREATE, owner, data, value, fee,
             verifiedChainId(client, args, wallet), nonce, System.currentTimeMillis());
         String status = client.submit(tx);
         System.out.println("box: " + Utils.bytesToHex(rhizome.core.box.Box.deriveId(wallet.address(), nonce)));
-        System.out.println("status: " + status);
-        if (!"SUCCESS".equals(status)) {
-            return 1;
-        }
-        return 0;
+        return reportStatus(status);
     }
 
     private static int boxUpdate(String[] args) throws Exception {
@@ -384,22 +400,18 @@ public final class WalletCli {
         WalletClient client = walletClient(args);
         Wallet wallet = Wallet.load(Path.of(args[2]), passphraseFromFlag(args));
         byte[] boxId = idBytes(args[3], "boxId");
-        long topup = flagPdn(args, "--topup");
-        long fee = flagPdn(args, "--fee");
+        long topup = flagRhz(args, "--topup");
+        long fee = flagRhz(args, "--fee");
         byte[] data = rhizome.core.box.BoxPayload.encodeUpdate(boxId, parseRegisters(args));
-        echoPdn("topup", topup);
-        echoPdn("fee", fee);
+        echoRhz("topup", topup);
+        echoFee(client, args, fee);
 
         long nonce = nonceFor(client, wallet, args);
         var tx = wallet.signedBox(TransactionKind.BOX_UPDATE, wallet.address(), data, topup, fee,
             verifiedChainId(client, args, wallet), nonce, System.currentTimeMillis());
         String status = client.submit(tx);
         System.out.println("box: " + args[3]);
-        System.out.println("status: " + status);
-        if (!"SUCCESS".equals(status)) {
-            return 1;
-        }
-        return 0;
+        return reportStatus(status);
     }
 
     private static int boxSpend(String[] args) throws Exception {
@@ -408,42 +420,35 @@ public final class WalletCli {
         WalletClient client = walletClient(args);
         Wallet wallet = Wallet.load(Path.of(args[2]), passphraseFromFlag(args));
         byte[] boxId = idBytes(args[3], "boxId");
-        long fee = flagPdn(args, "--fee");
+        long fee = flagRhz(args, "--fee");
         byte[] data = rhizome.core.box.BoxPayload.encodeTarget(boxId);
-        echoPdn("fee", fee);
+        echoFee(client, args, fee);
 
         long nonce = nonceFor(client, wallet, args);
         var tx = wallet.signedBox(TransactionKind.BOX_SPEND, wallet.address(), data, 0, fee,
             verifiedChainId(client, args, wallet), nonce, System.currentTimeMillis());
         String status = client.submit(tx);
         System.out.println("box: " + args[3]);
-        System.out.println("status: " + status);
-        if (!"SUCCESS".equals(status)) {
-            return 1;
-        }
-        return 0;
+        return reportStatus(status);
     }
 
     private static int boxShow(String[] args) {
         require(args, 3, "box-show <nodeUrl> <boxId>");
         warnIfInsecureNodeUrl(args[1]);
-        System.out.println(walletClient(args).box(hexId(args[2], "boxId")));
-        return 0;
+        return printReply(walletClient(args).box(hexId(args[2], "boxId")));
     }
 
     private static int boxList(String[] args) {
         require(args, 3, "box-list <nodeUrl> <ownerAddr>");
         warnIfInsecureNodeUrl(args[1]);
-        System.out.println(walletClient(args).boxesByOwner(PublicAddress.of(args[2])));
-        return 0;
+        return printReply(walletClient(args).boxesByOwner(PublicAddress.of(args[2])));
     }
 
     private static int callReadonly(String[] args) {
         require(args, 4, "call-readonly <nodeUrl> <contract> <hexInput>");
         warnIfInsecureNodeUrl(args[1]);
         byte[] input = args[3].isEmpty() ? new byte[0] : Utils.hexStringToByteArray(args[3]);
-        System.out.println(walletClient(args).callReadonly(PublicAddress.of(args[2]), input));
-        return 0;
+        return printReply(walletClient(args).callReadonly(PublicAddress.of(args[2]), input));
     }
 
     // ---- native tokens ----
@@ -457,22 +462,18 @@ public final class WalletCli {
         String name = tokenText(args[4], "name", MAX_TOKEN_NAME_BYTES);
         long amount = tokenAmount(args[5]);
         int decimals = tokenDecimals(args[6]);
-        long fee = flagPdn(args, "--fee");
+        long fee = flagRhz(args, "--fee");
         byte[] data = rhizome.core.token.TokenPayload.encodeMint(amount, decimals, symbol, name);
         System.err.println("mint: " + amount + " units of " + symbol
             + " (" + name + "), " + decimals + " decimals");
-        echoPdn("fee", fee);
+        echoFee(client, args, fee);
 
         long nonce = nonceFor(client, wallet, args);
         var tx = wallet.signedToken(TransactionKind.TOKEN_MINT, wallet.address(), data, fee,
             verifiedChainId(client, args, wallet), nonce, System.currentTimeMillis());
         String status = client.submit(tx);
         System.out.println("token: " + rhizome.core.token.TokenMeta.deriveId(wallet.address(), nonce));
-        System.out.println("status: " + status);
-        if (!"SUCCESS".equals(status)) {
-            return 1;
-        }
-        return 0;
+        return reportStatus(status);
     }
 
     private static int tokenTransfer(String[] args) throws Exception {
@@ -502,41 +503,34 @@ public final class WalletCli {
         WalletClient client = walletClient(args);
         byte[] data = rhizome.core.token.TokenPayload.encodeAmount(
             rhizome.core.token.TokenId.of(idBytes(tokenIdHex, "tokenId")), amount);
-        long fee = flagPdn(args, "--fee");
+        long fee = flagRhz(args, "--fee");
         System.err.println("amount: " + amount + " units of token " + tokenIdHex);
-        echoPdn("fee", fee);
+        echoFee(client, args, fee);
 
         long nonce = nonceFor(client, wallet, args);
         var tx = wallet.signedToken(kind, to, data, fee, verifiedChainId(client, args, wallet), nonce, System.currentTimeMillis());
         String status = client.submit(tx);
         System.out.println("token: " + tokenIdHex);
-        System.out.println("status: " + status);
-        if (!"SUCCESS".equals(status)) {
-            return 1;
-        }
-        return 0;
+        return reportStatus(status);
     }
 
     private static int tokenShow(String[] args) {
         require(args, 3, "token-show <nodeUrl> <tokenId>");
         warnIfInsecureNodeUrl(args[1]);
-        System.out.println(walletClient(args).token(hexId(args[2], "tokenId")));
-        return 0;
+        return printReply(walletClient(args).token(hexId(args[2], "tokenId")));
     }
 
     private static int tokenBalance(String[] args) {
         require(args, 4, "token-balance <nodeUrl> <tokenId> <address>");
         warnIfInsecureNodeUrl(args[1]);
-        System.out.println(walletClient(args)
+        return printReply(walletClient(args)
             .tokenBalance(hexId(args[2], "tokenId"), PublicAddress.of(args[3])));
-        return 0;
     }
 
     private static int tokenList(String[] args) {
         require(args, 3, "token-list <nodeUrl> <holderAddr>");
         warnIfInsecureNodeUrl(args[1]);
-        System.out.println(walletClient(args).tokensByHolder(PublicAddress.of(args[2])));
-        return 0;
+        return printReply(walletClient(args).tokensByHolder(PublicAddress.of(args[2])));
     }
 
     /** Collects {@code --reg <type>:<value>} pairs, in order, into box registers. */
@@ -607,7 +601,7 @@ public final class WalletCli {
             }
         }
         if (token == null || token.isEmpty()) {
-            token = System.getenv("RHIZOME_API_TOKEN");
+            token = envApiToken(System.getenv("RHIZOME_API_TOKEN"));
         }
         return token == null || token.isEmpty() ? null : token.trim();
     }
@@ -623,49 +617,46 @@ public final class WalletCli {
     }
 
     /**
-     * Parses a recipient <em>wallet</em> address and enforces its 4-byte checksum: a mistyped but
-     * well-formed address has no corresponding key, so value sent to it is unspendable forever
-     * (audit M10). Contract/box/token addresses are hash-derived and carry no checksum, so the
-     * check applies only to key-derived addresses — those whose version byte names a known
-     * {@link rhizome.crypto.SignatureScheme}, not just version 0, so a post-quantum-committed
-     * recipient is checked too; {@code --force} sends anyway.
+     * Parses a recipient address and enforces its 4-byte checksum, whatever the version byte: a
+     * mistyped but well-formed address has no corresponding key, so value sent to it is unspendable
+     * forever (audit M10). An unknown version byte used to skip the check, which left that space
+     * open to the same typo. {@code --force} sends anyway.
      */
     private static PublicAddress checkedRecipient(String hex, String[] args) {
         PublicAddress addr = PublicAddress.of(hex);
-        if (rhizome.crypto.SignatureScheme.isKnown(addr.version())
-            && !addr.isValidChecksum() && !hasFlag(args, "--force")) {
+        if (!addr.isValidChecksum() && !hasFlag(args, "--force")) {
             throw new IllegalArgumentException("recipient address has an invalid checksum "
                 + "(likely a typo — funds would be unspendable); pass --force to send anyway");
         }
         return addr;
     }
 
-    /** A PDN-denominated flag value in base units, or 0 if absent. */
-    private static long flagPdn(String[] args, String name) {
+    /** An RHZ-denominated flag value in base units, or 0 if absent. */
+    private static long flagRhz(String[] args, String name) {
         String v = flag(args, name);
-        return v == null ? 0 : pdnBaseUnits(v);
+        return v == null ? 0 : rhzBaseUnits(v);
     }
 
     /**
-     * Parses a PDN-denominated amount into base units exactly. {@code Double.parseDouble} rounds
+     * Parses an RHZ-denominated amount into base units exactly. {@code Double.parseDouble} rounds
      * (e.g. 2.675 parses to 2.67499…), so the signed amount could silently differ from what the
      * operator typed (audit F6). Rejects negatives, magnitudes past the long range, and precision
-     * finer than one base unit — the same guardrails as {@code Helpers.PDN}, but exact.
+     * finer than one base unit, exactly.
      */
-    static long pdnBaseUnits(String text) {
-        // Plain decimal only: BigDecimal would accept "1e5" (100000 PDN) and a leading sign.
+    static long rhzBaseUnits(String text) {
+        // Plain decimal only: BigDecimal would accept "1e5" (100000 RHZ) and a leading sign.
         if (!text.matches("[0-9]+(\\.[0-9]+)?")) {
-            throw new IllegalArgumentException("invalid PDN amount: " + text
+            throw new IllegalArgumentException("invalid RHZ amount: " + text
                 + " (plain digits with an optional fraction; no sign or exponent)");
         }
         final BigDecimal scaled;
         try {
             scaled = new BigDecimal(text).multiply(BigDecimal.valueOf(Constants.DECIMAL_SCALE_FACTOR));
         } catch (NumberFormatException e) {
-            throw new IllegalArgumentException("invalid PDN amount: " + text);
+            throw new IllegalArgumentException("invalid RHZ amount: " + text);
         }
         if (scaled.signum() < 0 || scaled.compareTo(BigDecimal.valueOf(Long.MAX_VALUE)) > 0) {
-            throw new IllegalArgumentException("invalid PDN amount: " + text);
+            throw new IllegalArgumentException("invalid RHZ amount: " + text);
         }
         try {
             return scaled.longValueExact();
@@ -709,7 +700,7 @@ public final class WalletCli {
     }
 
     /**
-     * Parses a native-token amount (integer units of the token, not PDN). Rejects non-numeric,
+     * Parses a native-token amount (integer units of the token, not RHZ). Rejects non-numeric,
      * zero and negative values: a raw {@code Long.parseLong} let a mistyped {@code -5} be SIGNED
      * and only bounce at the node, where the rejection reason is invisible to the operator
      * (audit BAS-1). The node's rule is {@code amount > 0} (TokenPayload.decodeAmount/decodeMint).
@@ -765,9 +756,33 @@ public final class WalletCli {
      * Echoes the exact parsed amount to stderr before anything is signed, so the operator sees
      * precisely what will be submitted (audit F6).
      */
-    private static void echoPdn(String label, long baseUnits) {
-        System.err.println(label + ": " + Helpers.toPDN(baseUnits)
-            + " PDN (" + baseUnits + " base units)");
+    /** A fee above this multiple of the node's minimum fee is refused unless {@code --force}. */
+    static final long FEE_SANITY_FACTOR = 100;
+
+    /**
+     * Whether {@code fee} is far above the node's floor. Both are in base units here; the slip this
+     * catches is typing the node's {@code minFee} (base units) where the wallet expects RHZ, which
+     * pays 10000 times the floor. No floor advertised ({@code minFee} 0) means nothing to compare.
+     */
+    static boolean feeIsImplausible(long fee, long minFee) {
+        return minFee > 0 && fee / FEE_SANITY_FACTOR > minFee;
+    }
+
+    /** Echoes the fee, and refuses one far above the node's minimum unless {@code --force}. */
+    private static void echoFee(WalletClient client, String[] args, long fee) {
+        echoRhz("fee", fee);
+        long minFee = client.minFee();
+        if (feeIsImplausible(fee, minFee) && !hasFlag(args, "--force")) {
+            throw new IllegalArgumentException("fee " + Helpers.toRHZ(fee) + " RHZ is more than "
+                + FEE_SANITY_FACTOR + " times the node's minimum fee of " + minFee + " base units ("
+                + Helpers.toRHZ(minFee) + " RHZ). Fees are in RHZ, not base units; "
+                + "pass --force to pay it anyway");
+        }
+    }
+
+    private static void echoRhz(String label, long baseUnits) {
+        System.err.println(label + ": " + Helpers.toRHZ(baseUnits)
+            + " RHZ (" + baseUnits + " base units)");
     }
 
     /**
@@ -822,7 +837,9 @@ public final class WalletCli {
      * reporting a DIFFERENT chainId is refused — the node's /info answer is unauthenticated, so
      * without pinning a hostile/MITM'd node can steer the signature onto another chain and
      * replay it there (audit F2). {@code --expect-chain-id} (or {@code RHIZOME_EXPECT_CHAIN_ID})
-     * overrides the pin and re-pins. First contact pins and announces the chainId on stderr.
+     * overrides the pin and re-pins it when that changes something (see {@link #decideChainId});
+     * a sealed pin that already names the chain is not rewritten. First contact pins and
+     * announces the chainId on stderr.
      * Read-only commands (balance, *-show, *-list, call-readonly) never touch the pin.
      */
     private static int verifiedChainId(WalletClient client, String[] args, Wallet wallet)
@@ -895,8 +912,11 @@ public final class WalletCli {
 
     /**
      * Pure TOFU decision, split out for testing: explicit expectation > existing pin > first
-     * contact. An explicit expectation that MATCHES the node overrides and re-pins; a pin that
-     * differs from the node's answer is a hard failure.
+     * contact. An explicit expectation that MATCHES the node overrides the pin, and re-pins only
+     * when that changes something (no pin, an unsealed pin, or a pin for another chain): a sealed
+     * pin for the same chain is left alone, so a caller that names the network on every send needs
+     * neither a writable key file nor the passphrase twice. A pin that differs from the node's
+     * answer, with no expectation, is a hard failure.
      */
     static ChainIdDecision decideChainId(int nodeChainId, String expected, Wallet.TofuPin pin) {
         if (expected != null && !expected.isEmpty()) {
@@ -905,16 +925,23 @@ public final class WalletCli {
                     + expected + " was expected (--expect-chain-id / RHIZOME_EXPECT_CHAIN_ID); "
                     + "refusing to sign.");
             }
-            return new ChainIdDecision(nodeChainId, true); // explicit override re-pins
+            return new ChainIdDecision(nodeChainId,
+                pin == null || !pin.sealed() || pin.chainId() != nodeChainId);
         }
-        if (pin == null) {
+        if (pin == null || !pin.sealed()) {
             // The node's /info is unauthenticated: pinning whatever it answers lets a hostile
             // "testnet" node steer the first signature onto mainnet. The operator must say which
-            // network they mean.
-            throw new ChainIdMismatchException("first use of this keyfile: state which network you "
-                + "mean with --network <mainnet|testnet|devnet|staging> or --expect-chain-id <n> "
-                + "(the node reports chainId " + nodeChainId + " but its answer is not trusted "
-                + "to pin); refusing to sign.");
+            // network they mean. An UNSEALED pin (legacy cleartext metadata beside an encrypted
+            // envelope) is treated the same way: anyone with write access to the key file can forge
+            // it, so it is no evidence of an earlier first use (audit BAS-3). Naming the chain
+            // re-pins it, and that is the only path that moves it inside the sealed payload.
+            String why = pin == null
+                ? "first use of this keyfile"
+                : "this keyfile's chainId pin is not sealed (cleartext beside the encrypted envelope, "
+                    + "forgeable by anyone with write access to the file)";
+            throw new ChainIdMismatchException(why + ": state which network you mean with --network "
+                + "<mainnet|testnet|devnet|staging> or --expect-chain-id <n> (the node reports chainId "
+                + nodeChainId + " but its answer is not trusted to pin); refusing to sign.");
         }
         if (pin.chainId() != nodeChainId) {
             throw new ChainIdMismatchException("node reports chainId " + nodeChainId
@@ -924,12 +951,7 @@ public final class WalletCli {
                 + "; signing could replay the transaction onto a different chain. Pass "
                 + "--expect-chain-id " + nodeChainId + " to override and re-pin.");
         }
-        // A matching but UNSEALED pin (legacy cleartext metadata beside an encrypted envelope) is
-        // re-pinned so it moves inside the GCM payload: while it sits outside, anyone with write
-        // access to the key file can forge it, and the forgery is indistinguishable from a real
-        // first-use pin (audit BAS-3). Re-sealing needs the passphrase, which the signing command
-        // has just resolved anyway.
-        return new ChainIdDecision(nodeChainId, !pin.sealed());
+        return new ChainIdDecision(nodeChainId, false);
     }
 
     private static boolean insecureSchemeWarned;
@@ -958,6 +980,85 @@ public final class WalletCli {
         System.err.println("WARNING: node URL " + nodeUrl + " is plain http:// — chainId, nonce and"
             + " balance answers are unauthenticated and can be rewritten in transit; the wallet signs"
             + " what the node tells it. Use https:// (or loopback) and pass --expect-chain-id (audit F2).");
+    }
+
+    /**
+     * A boolean environment switch, read with the node's rule (NodeConfig): exactly {@code true} or
+     * {@code false}, case-insensitive, surrounding whitespace ignored; unset or blank is false.
+     * Anything else is refused, naming the variable, rather than read as false.
+     */
+    static boolean parseSwitch(String name, String raw) {
+        String value = raw == null ? "" : raw.trim();
+        if (value.isEmpty() || "false".equalsIgnoreCase(value)) {
+            return false;
+        }
+        if ("true".equalsIgnoreCase(value)) {
+            return true;
+        }
+        throw new IllegalArgumentException(name + " must be true or false, was: " + raw);
+    }
+
+    /** {@link #parseSwitch} applied to the environment variable {@code name}. */
+    static boolean envSwitch(String name) {
+        return parseSwitch(name, System.getenv(name));
+    }
+
+    /** Shortest {@code RHIZOME_API_TOKEN} the wallet presents, in characters: the node's own minimum. */
+    static final int MIN_TOKEN_LENGTH = 16;
+
+    /**
+     * The bearer token from {@code RHIZOME_API_TOKEN}: null when unset or blank, otherwise trimmed
+     * and at least {@link #MIN_TOKEN_LENGTH} characters, the rule the node applies to its own token.
+     * The refusal names the variable and never echoes the value, which is a secret.
+     */
+    static String envApiToken(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String token = raw.trim();
+        if (token.length() < MIN_TOKEN_LENGTH) {
+            throw new IllegalArgumentException("RHIZOME_API_TOKEN must be at least " + MIN_TOKEN_LENGTH
+                + " characters (generate one with `openssl rand -hex 32`)");
+        }
+        return token;
+    }
+
+    /**
+     * The passphrase a new key is sealed with. On a console it is typed twice, so a typo cannot
+     * seal the key behind a passphrase nobody meant (see {@link #confirmedPassphrase}). Given
+     * {@code --passphrase-file}, or with no console, the source is used as is; null leaves the
+     * choice to {@link Wallet}'s environment and plaintext rules.
+     */
+    private static char[] keygenPassphrase(String[] args) throws java.io.IOException {
+        char[] fromFile = passphraseFromFlag(args);
+        java.io.Console console = System.console();
+        if (fromFile != null || console == null) {
+            return fromFile;
+        }
+        char[] typed = console.readPassword("new wallet passphrase (empty = plaintext key file): ");
+        char[] repeated = console.readPassword("repeat the new wallet passphrase: ");
+        char[] first = typed == null ? new char[0] : typed;
+        char[] second = repeated == null ? new char[0] : repeated;
+        try {
+            return confirmedPassphrase(first, second);
+        } catch (IllegalArgumentException e) {
+            java.util.Arrays.fill(first, '\0');
+            throw e;
+        } finally {
+            java.util.Arrays.fill(second, '\0');
+        }
+    }
+
+    /**
+     * The typed passphrase when both entries agree; refused otherwise, so keygen writes nothing.
+     * Package-visible for testing (same pattern as {@link #gasParam}).
+     */
+    static char[] confirmedPassphrase(char[] first, char[] second) {
+        if (!java.util.Arrays.equals(first, second)) {
+            throw new IllegalArgumentException("the two passphrases differ; no key was written. "
+                + "Run keygen again and type the same passphrase twice.");
+        }
+        return first;
     }
 
     /**
@@ -1001,21 +1102,24 @@ public final class WalletCli {
                                           --expect-chain-id): mainnet|testnet|devnet|staging; the
                                           node's chainId must match or signing is refused
                 --expect-chain-id <n>     abort if the node reports a different chainId
-                                          (or set RHIZOME_EXPECT_CHAIN_ID); overrides and re-pins
-                                          the keyfile's chainId pin
+                                          (or set RHIZOME_EXPECT_CHAIN_ID); overrides the keyfile's
+                                          chainId pin, rewriting the keyfile only if the pin is
+                                          missing, unsealed or another chain's
                 --nonce <n>               sign at this nonce instead of the node's answer (retry
                                           a failed send at the SAME nonce: replaces, no double pay)
                 --cross-check <url>       second node; refuse to sign if its nonce differs
                 --plaintext               keygen only: permit an UNENCRYPTED key file when
-                                          non-interactive (or set RHIZOME_WALLET_PLAINTEXT=1)
+                                          non-interactive (or set RHIZOME_WALLET_PLAINTEXT=true)
                 --overwrite               keygen only: overwrite an EXISTING key file (the old
                                           key is destroyed)
-                --force                   sends only: ignore a bad recipient checksum
+                --force                   sends only: ignore a bad recipient checksum, or pay a
+                                          fee over 100 times the node's minimum
                 --api-token-file <path>   bearer token from an owner-only file (or set
                                           RHIZOME_API_TOKEN); --api-token <token> works but is
                                           visible in `ps` and warns
-              send fee defaults to 0 (/info does not advertise the node's minimum fee); pass [fee]
-                                          explicitly on a network with a fee floor.
+              amounts and fees are in RHZ (1 RHZ = 10000 base units). Fee defaults to 0; /info
+                                          advertises the node's minimum fee (minFee) in BASE UNITS,
+                                          so minFee 10 is 0.001 RHZ: pass [fee] at least that high.
               chain-id pinning: the first signing command records the node's chainId+URL in the
                                           keyfile (trust on first use); a different chainId later
                                           aborts signing. Read-only commands never pin.""");

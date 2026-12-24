@@ -156,6 +156,7 @@ class E2EFutureWindowTest {
                     victim.syncRound();
                 }
 
+                liar.assertReached("/headers");
                 assertEquals(heightBefore, victim.engine().height(),
                     "a future-stamped forged header must not extend the victim's chain");
                 assertEquals(tipBefore, victim.engine().tipHash(),

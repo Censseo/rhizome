@@ -50,6 +50,11 @@ class NodeAssemblyTest {
             .withAdvertisedUrl("http://localhost:3000");
     }
 
+    /** The loopback bind {@link #config} gives, advertised under a public name: a proxy is presumed. */
+    private NodeConfig proxied(String dir) {
+        return config(dir).toBuilder().advertisedUrl(java.util.Optional.of("https://node.example.org")).build();
+    }
+
     @Test
     void anOpenBindWithoutATokenIsRefusedBeforeAnythingIsOpened() throws IOException {
         // The secure-by-default gate: binding a non-loopback address with no API token leaves the
@@ -76,20 +81,14 @@ class NodeAssemblyTest {
      * 127.0.0.1 (one shared identity) and the operator routes are open through the proxy.
      */
     @Test
-    void aLoopbackNodeAdvertisedPubliclyWithNoTokenNeedsTrustXffOrAnExplicitOptIn() throws IOException {
-        NodeConfig proxied = config("proxied").toBuilder()
-            .advertisedUrl(java.util.Optional.of("https://node.example.org")).build();
+    void aLoopbackNodeAdvertisedPubliclyWithNoTokenNeedsTrustXffAndAnExplicitOptIn() throws IOException {
+        NodeConfig proxied = proxied("proxied");
         assertThrows(IllegalStateException.class, () -> RhizomeNode.assemble(proxied));
         assertThrows(IllegalStateException.class, () -> RhizomeNode.assemble(config("proxied2").toBuilder()
             .extraAllowedHosts(java.util.List.of("node.example.org:443")).build()));
         assertFalse(Files.exists(tempDir.resolve("proxied")), "refusal precedes the stores");
 
-        try (NodeComponents c = RhizomeNode.assemble(proxied.toBuilder().trustXff(true).build())) {
-            assertNotNull(c.engine());
-        }
-        try (NodeComponents c = RhizomeNode.assemble(config("tok").toBuilder()
-                .advertisedUrl(java.util.Optional.of("https://node.example.org"))
-                .apiToken(java.util.Optional.of("s3cret")).build())) {
+        try (NodeComponents c = RhizomeNode.assemble(proxied.toBuilder().trustXff(true).allowOpenApi(true).build())) {
             assertNotNull(c.engine());
         }
         // Loopback names alone are not a proxy.
@@ -100,11 +99,96 @@ class NodeAssemblyTest {
         }
     }
 
+    /**
+     * L28 — The open proxied posture is covered by the startup "unauthenticated" warning. A token-less
+     * loopback node advertised under a public name, with ALLOW_OPEN_API and TRUST_XFF, serves the
+     * operator routes to every caller of the proxy; the warning must cover it, not only a non-loopback
+     * bind. The emitted text is not captured (the repo has no log-capture pattern): this test pins the
+     * shared predicate that both warning sites in RhizomeNode consult; the proxy wording itself, in
+     * assemble(), is not asserted.
+     */
+    @Test
+    void operatorRoutesOpenCoversTheOpenProxiedPosture() {
+        NodeConfig openProxied = proxied("open-proxied").toBuilder().trustXff(true).allowOpenApi(true).build();
+        assertTrue(RhizomeNode.operatorRoutesOpen(openProxied));
+        assertTrue(RhizomeNode.operatorRoutesOpen(
+            config("open-bind").toBuilder().bindAddress("0.0.0.0").allowOpenApi(true).build()));
+        assertFalse(RhizomeNode.operatorRoutesOpen(
+            openProxied.toBuilder().apiToken(java.util.Optional.of("s3cret")).build()));
+        assertFalse(RhizomeNode.operatorRoutesOpen(config("closed")));
+    }
+
+    /**
+     * API-19 — Put a reverse proxy in front of a loopback node that has an API token but no
+     * {@code RHIZOME_TRUST_XFF}: the token closes the operator routes and does nothing for the
+     * client identity, so the whole Internet is one rate-limit bucket and one strike table.
+     */
+    @Test
+    void aTokenDoesNotStandInForTrustXffBehindAProxy() {
+        NodeConfig tokened = proxied("tokened").toBuilder().apiToken(java.util.Optional.of("s3cret")).build();
+        IllegalStateException refused = assertThrows(IllegalStateException.class,
+            () -> RhizomeNode.assemble(tokened));
+        assertTrue(refused.getMessage().contains("RHIZOME_TRUST_XFF"), refused.getMessage());
+        assertTrue(refused.getMessage().contains("one identity"), "names the shared-identity exposure");
+        assertFalse(refused.getMessage().contains("RHIZOME_ALLOW_OPEN_API")
+            || refused.getMessage().contains("RHIZOME_API_TOKEN"),
+            "the token is present and the open-routes exposure is not the one that applies: " + refused.getMessage());
+        // Accepting open routes is not accepting a shared identity: the opt-out does not waive it.
+        assertThrows(IllegalStateException.class,
+            () -> RhizomeNode.assemble(tokened.toBuilder().allowOpenApi(true).build()));
+        assertFalse(Files.exists(tempDir.resolve("tokened")), "refusal precedes the stores");
+    }
+
+    /**
+     * API-19 — Set {@code RHIZOME_TRUST_XFF} behind a reverse proxy but no API token: the identity
+     * is now the real client's, and {@code /add_peer}, {@code /scan/register} and
+     * {@code /call_readonly} are still open to the world through the proxy.
+     */
+    @Test
+    void trustXffDoesNotStandInForATokenBehindAProxyUnlessTheOpenApiIsAccepted() {
+        NodeConfig forwarded = proxied("forwarded").toBuilder().trustXff(true).build();
+        IllegalStateException refused = assertThrows(IllegalStateException.class,
+            () -> RhizomeNode.assemble(forwarded));
+        assertTrue(refused.getMessage().contains("RHIZOME_API_TOKEN")
+            && refused.getMessage().contains("RHIZOME_ALLOW_OPEN_API"), refused.getMessage());
+        assertTrue(refused.getMessage().contains("operator routes"), "names the open-routes exposure");
+        assertFalse(refused.getMessage().contains("RHIZOME_TRUST_XFF") || refused.getMessage().contains("one identity"),
+            "TRUST_XFF is set and the shared-identity exposure is not the one that applies: " + refused.getMessage());
+        assertFalse(Files.exists(tempDir.resolve("forwarded")), "refusal precedes the stores");
+    }
+
+    /**
+     * API-19 — The whole posture matrix of a loopback node named under a public host: it starts
+     * exactly when {@code RHIZOME_TRUST_XFF} is set AND the operator routes are either gated by a
+     * token or explicitly left open, and each refusal names the exposure(s) that apply.
+     */
+    @Test
+    void aProxiedLoopbackNodeStartsOnlyWithTrustXffAndATokenOrTheOpenApiOptIn() throws IOException {
+        for (int mask = 0; mask < 8; mask++) {
+            boolean token = (mask & 1) != 0;
+            boolean xff = (mask & 2) != 0;
+            boolean open = (mask & 4) != 0;
+            NodeConfig node = proxied("matrix-" + mask).toBuilder().trustXff(xff).allowOpenApi(open)
+                .apiToken(token ? java.util.Optional.of("s3cret") : java.util.Optional.empty()).build();
+            String posture = "token=" + token + " trustXff=" + xff + " allowOpenApi=" + open;
+            if (xff && (token || open)) {
+                try (NodeComponents c = RhizomeNode.assemble(node)) {
+                    assertNotNull(c.engine(), posture);
+                }
+            } else {
+                IllegalStateException refused = assertThrows(IllegalStateException.class,
+                    () -> RhizomeNode.assemble(node), posture);
+                assertEquals(!xff, refused.getMessage().contains("one identity"), posture);
+                assertEquals(!token && !open, refused.getMessage().contains("operator routes"), posture);
+            }
+        }
+    }
+
     @Test
     void theHostAllowlistIsComputedAtAssemblyAndCarriesTheAdvertisedName() throws IOException {
         try (NodeComponents c = RhizomeNode.assemble(
                 config("hosts").toBuilder().advertisedUrl(java.util.Optional.of("http://node.example:3000"))
-                    .extraAllowedHosts(java.util.List.of("proxy.example")).trustXff(true).build())) {
+                    .extraAllowedHosts(java.util.List.of("proxy.example")).trustXff(true).allowOpenApi(true).build())) {
             assertTrue(c.allowedHosts().contains("node.example:3000"), "the advertised authority");
             assertTrue(c.allowedHosts().contains("localhost:3000"), "the loopback names");
             assertTrue(c.allowedHosts().contains("proxy.example"), "the operator's extra authority");

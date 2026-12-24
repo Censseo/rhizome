@@ -17,7 +17,7 @@ import static rhizome.core.mempool.ExecutionStatus.*;
  * Reference {@link TokenProcessor}: validates token ops against a per-block session
  * overlaying a {@link TokenStore}, and flushes the session as atomic store ops on commit.
  * Mirrors {@link rhizome.core.box.DefaultBoxProcessor}; token balances survive a reorg via
- * the store's persisted journal, and token ops move no PDN so no receipts are needed.
+ * the store's persisted journal, and token ops move no RHZ so no receipts are needed.
  */
 public final class DefaultTokenProcessor implements TokenProcessor {
 

@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Test;
 
 import rhizome.core.block.BlockImpl;
 import rhizome.core.block.UncleRef;
+import rhizome.core.box.Box;
 import rhizome.core.box.BoxPayload;
 import rhizome.core.box.BoxProcessor;
 import rhizome.core.box.BoxRegister;
@@ -150,7 +151,7 @@ class LedgerReversalExactnessTest {
             .amount(new TransactionAmount(0)).fee(new TransactionAmount(fee))
             .chainId(params.chainId()).nonce(nonce).timestamp(1234L)
             .kind(TransactionKind.TOKEN_MINT)
-            .data(TokenPayload.encodeMint(1_000_000L, 2, "PNDA", "Panda"))
+            .data(TokenPayload.encodeMint(1_000_000L, 2, "TKNA", "Token"))
             .gasLimit(0).gasPrice(0).build();
         tx.sign(priv);
         return tx;
@@ -555,6 +556,66 @@ class LedgerReversalExactnessTest {
 
         assertEquals(before, balances(),
             "the re-derived burn must be the identical amount the forward pass withdrew");
+    }
+
+    @Test
+    void aPartialCollectBlockReversesItsPooledRentAndItsBurnThroughTheRecomputeFallback() {
+        // BURN-08: the rent a BOX_COLLECT charges is miner revenue, so one collect leaves three
+        // marks the inverse must undo — the rent paid out of the box to the miner, the burn taken
+        // from the miner out of that rent, and the box's reduced value — and none of them reaches
+        // the collector the transaction names.
+        NetworkParameters p = curveParams.toBuilder()
+            .storagePeriodBlocks(10).storageFeeFactor(100).minValuePerByte(1).build();
+        BoxProcessor collectBoxes = new DefaultBoxProcessor(new InMemoryBoxStore(), p);
+        long parentSupply = 4_000_000L; // far above the live target: the share binds, not the debt
+
+        collectBoxes.begin();
+        assertEquals(ExecutionStatus.SUCCESS,
+            Executor.executeBlock(blockAt(2, parentSupply, List.of(), boxCreate(50_000, 0, 0)), ledger,
+                (SHA256Hash h) -> false, p, null, null, collectBoxes, tokens, null, parentSupply).status(),
+            "the box must exist before it can be collected");
+        collectBoxes.commit(2);
+        byte[] boxId = Box.deriveId(sender, 0);
+        Box created = collectBoxes.getCommitted(boxId);
+        long rent = created.serializedSize() * 100; // height 12: exactly one 10-block period elapsed
+
+        PublicAddress collector = PublicAddress.random();
+        Transaction collect = TransactionImpl.builder()
+            .kind(TransactionKind.BOX_COLLECT).from(PublicAddress.empty()).to(collector)
+            .amount(new TransactionAmount(0)).fee(new TransactionAmount(0)).isTransactionFee(false)
+            .chainId(p.chainId()).nonce(0).timestamp(1234L)
+            .data(BoxPayload.encodeTarget(boxId)).build();
+        long minted = p.miningReward(12, parentSupply);
+        long burned = Burn.burned(p, 12, rent, Burn.debt(p, 12, parentSupply, minted));
+        assertEquals(rent / 2, burned, "sanity: the collected rent alone is the pool, half of it burns");
+        var b = (BlockImpl) BlockImpl.builder().id(12).timestamp(5000)
+            .difficulty(p.genesisDifficulty()).lastBlockHash(SHA256Hash.empty())
+            .supply(parentSupply + minted - burned).build();
+        b.addTransaction(Transaction.of(miner, new TransactionAmount(minted)));
+        b.addTransaction(collect);
+        var tree = new MerkleTree();
+        tree.setItems(b.transactions());
+        b.merkleRoot(tree.getRootHash());
+
+        Map<String, Long> before = balances();
+        collectBoxes.begin();
+        assertEquals(ExecutionStatus.SUCCESS,
+            Executor.executeBlock(b, ledger, (SHA256Hash h) -> false, p, null, null, collectBoxes,
+                tokens, null, parentSupply).status(),
+            "the collecting block must apply, or the reversal is not what is under test");
+        collectBoxes.commit(b.id());
+        assertEquals(before.getOrDefault(miner.toHexString(), 0L) + minted + rent - burned,
+            ledger.getWalletValue(miner).amount(),
+            "the miner is paid the rent and burns its share, exactly like rent paid by an update");
+        assertEquals(0, ledger.balanceOrZero(collector), "the named collector is paid no rent");
+        assertEquals(created.value() - rent, collectBoxes.getCommitted(boxId).value());
+        ledger.pruneJournals(b.id() + 1); // force undoBlock's recompute fallback, not the journal replay
+
+        Executor.rollbackBlock(b, ledger, null, collectBoxes, b.id(), p, parentSupply);
+        collectBoxes.revertBlock(b.id());
+
+        assertEquals(before, balances(), "the rent, the burn and the collector's nothing all reverse");
+        assertEquals(created, collectBoxes.getCommitted(boxId), "the box is back as it was");
     }
 
     private static byte[] hashOf(int seed) {

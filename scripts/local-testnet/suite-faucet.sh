@@ -62,7 +62,7 @@ UNREACH_STATE="$LAB/state-unreachable.json"
 # dizaines de ms en Python) — un vrai déploiement public utilise le défaut de faucet.py (18
 # bits). Budget quotidien fixé pile à une dotation : le second drip DOIT être refusé, quelle que
 # soit l'adresse visée, et c'est précisément ce que FAUCET-06 vérifie.
-DRIP_PDN="1"
+DRIP_RHZ="1"
 COOLDOWN_SECONDS=600
 POW_BITS=10
 
@@ -88,17 +88,18 @@ stop_faucet() {
 # Lance une instance de faucet.py, toute sa configuration passée en variables d'environnement
 # (comme le ferait un déploiement réel, cf. README.md) ; imprime son PID.
 start_faucet() {
-  local state=$1 port=$2 node_url=$3 budget_pdn=$4
+  local state=$1 port=$2 node_url=$3 budget_rhz=$4
   RHIZOME_FAUCET_KEY_FILE="$FAUCET_KEY" \
   RHIZOME_FAUCET_NODE_URL="$node_url" \
   RHIZOME_FAUCET_STATE_FILE="$state" \
   RHIZOME_FAUCET_WALLET_BIN="$WALLET_BIN" \
+  RHIZOME_FAUCET_NETWORK="$NETWORK" \
   RHIZOME_FAUCET_HOST="127.0.0.1" \
   RHIZOME_FAUCET_PORT="$port" \
-  RHIZOME_FAUCET_DRIP_PDN="$DRIP_PDN" \
-  RHIZOME_FAUCET_FEE_PDN="0" \
+  RHIZOME_FAUCET_DRIP_RHZ="$DRIP_RHZ" \
+  RHIZOME_FAUCET_FEE_RHZ="0" \
   RHIZOME_FAUCET_COOLDOWN_SECONDS="$COOLDOWN_SECONDS" \
-  RHIZOME_FAUCET_DAILY_BUDGET_PDN="$budget_pdn" \
+  RHIZOME_FAUCET_DAILY_BUDGET_RHZ="$budget_rhz" \
   RHIZOME_FAUCET_POW_DIFFICULTY_BITS="$POW_BITS" \
   RHIZOME_FAUCET_NODE_PROBE_TIMEOUT_SECONDS="3" \
     "$PY" "$FAUCET_PY" >> "$FAUCET_LOG" 2>&1 &
@@ -196,7 +197,7 @@ R1="$(addr_of "$LAB/r1.key")"; R2="$(addr_of "$LAB/r2.key")"; R3="$(addr_of "$LA
 
 echo
 echo "== lancement du service faucet =="
-FAUCET_PID="$(start_faucet "$FAUCET_STATE" "$FAUCET_PORT" "$(node_url "$NODE")" "$DRIP_PDN")"
+FAUCET_PID="$(start_faucet "$FAUCET_STATE" "$FAUCET_PORT" "$(node_url "$NODE")" "$DRIP_RHZ")"
 if wait_faucet_up "$FAUCET_URL" 30; then
   record FAUCET-START PASS "faucet.py lancé (pid $FAUCET_PID, $FAUCET_URL)"
 else
@@ -241,7 +242,7 @@ expect_reject FAUCET-04-admission SUCCESS 200 "$(solved_drip_status "$FAUCET_URL
 wait_balance "$NODE" "$R1" $((${r1_before:-0} + 10000)) 180 || true
 r1_after="$(balance_units "$NODE" "$R1")"
 expect_eq FAUCET-04-credited "$((${r1_before:-0} + 10000))" "$r1_after" \
-  "1 PDN (10000 u) crédité sur la chaîne, lu depuis le nœud"
+  "1 RHZ (10000 u) crédité sur la chaîne, lu depuis le nœud"
 
 echo
 echo "== FAUCET-05 — la MÊME adresse, resollicitée, est en cooldown =="
@@ -266,7 +267,7 @@ fi
 echo
 echo "== FAUCET-07 — un redémarrage préserve le cooldown (l'état est sur disque, pas en mémoire) =="
 stop_faucet "$FAUCET_PID"
-FAUCET_PID="$(start_faucet "$FAUCET_STATE" "$FAUCET_PORT" "$(node_url "$NODE")" "$DRIP_PDN")"
+FAUCET_PID="$(start_faucet "$FAUCET_STATE" "$FAUCET_PORT" "$(node_url "$NODE")" "$DRIP_RHZ")"
 if wait_faucet_up "$FAUCET_URL" 30; then
   record FAUCET-07-restarted PASS "faucet.py redémarré sur le même état ($FAUCET_STATE)"
   r="$(solved_drip "$FAUCET_URL" "$R1")"
@@ -277,7 +278,7 @@ fi
 
 echo
 echo "== FAUCET-08 — un nœud injoignable échoue proprement, sans bloquer le service =="
-UNREACH_PID="$(start_faucet "$UNREACH_STATE" "$UNREACH_PORT" "http://127.0.0.1:1" "$DRIP_PDN")"
+UNREACH_PID="$(start_faucet "$UNREACH_STATE" "$UNREACH_PORT" "http://127.0.0.1:1" "$DRIP_RHZ")"
 if wait_faucet_up "$UNREACH_URL" 30; then
   record FAUCET-08-start PASS "instance pointée sur un nœud injoignable démarrée"
   r="$(solved_drip "$UNREACH_URL" "$R3")"

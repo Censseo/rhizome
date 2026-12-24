@@ -52,7 +52,7 @@ final class RoutePolicy {
          * token-gated: a token-posture node must keep receiving gossip from peers that cannot hold
          * its token (gossip-learned peers never receive RHIZOME_PEER_TOKEN, by design), so the
          * defence here is the budgets and the strike table, not a bearer — each ingest route
-         * therefore carries a SUBMIT/MEMPOOL budget and PUSH_SHED. Gated only under protectReads.
+         * therefore carries a SUBMIT or MEMPOOL budget and PUSH_SHED. Gated only under protectReads.
          */
         INGEST,
         /**
@@ -95,17 +95,20 @@ final class RoutePolicy {
          */
         SYNC_BUDGET,
         /**
-         * Charged against the aggregate submit budget, consumed BEFORE the {@code /submit}
-         * handler decodes the block body: the decode (up to the block-size cap, ~25 000 tx
-         * allocations) and the memory-hard PoW hash it triggers both run on the event-loop
-         * thread, so a distributed flood must be shed before the decode (audit S6).
+         * Charged against the aggregate submit budget by the middleware, after the Host and CSRF
+         * refusals and before the {@code /submit} body decodes (audit S6, API-14). A refused request
+         * costs nothing; an undecodable one spends its unit and earns a strike. PUSH_SHED still
+         * applies first.
          */
         SUBMIT_BUDGET,
         /**
-         * Charged against the aggregate mempool-signature budget, consumed BEFORE the tx body is
-         * decoded — symmetric to the submit budget: the {@code /add_transaction} routes run one
-         * Ed25519 verify per admission on the event-loop thread and never cache invalid
-         * signatures, so a corrupt-signature flood must be shed at the gate (audit M1).
+         * Charged against the mempool-signature budget in two steps. The middleware debits the
+         * client's share after the Host and CSRF refusals and before the transaction is queued for
+         * decode, so one client cannot fill the ingest queue {@code /submit} shares. The
+         * {@code /add_transaction} handlers debit the aggregate in {@code NodeApi.admitTransaction}
+         * after the body decodes (the pool-held check needs the decoded transaction) and before the
+         * pool verifies the signature. A transaction the pool already holds takes no aggregate unit
+         * (API-14).
          */
         MEMPOOL_BUDGET,
         /**
@@ -208,9 +211,9 @@ final class RoutePolicy {
         get("/headers", Cost.DYNAMIC, Guard.SYNC_BUDGET, Guard.PEER_PROTOCOL),
         get("/orphan", NodeApi.ORPHAN_COST, Guard.SYNC_BUDGET, Guard.PEER_PROTOCOL),
         post("/add_transaction_json", NodeApi.TX_SUBMIT_COST,
-            Guard.INGEST, Guard.PUSH_SHED, Guard.MEMPOOL_BUDGET, Guard.PEER_PROTOCOL),
+            Guard.INGEST, Guard.PUSH_SHED, Guard.MEMPOOL_BUDGET, Guard.PEER_PROTOCOL), // aggregate debited by admitTransaction
         post("/add_transaction", NodeApi.TX_SUBMIT_COST,
-            Guard.INGEST, Guard.PUSH_SHED, Guard.MEMPOOL_BUDGET, Guard.PEER_PROTOCOL),
+            Guard.INGEST, Guard.PUSH_SHED, Guard.MEMPOOL_BUDGET, Guard.PEER_PROTOCOL), // aggregate debited by admitTransaction
         post("/submit", NodeApi.SUBMIT_COST,
             Guard.INGEST, Guard.PUSH_SHED, Guard.SUBMIT_BUDGET, Guard.PEER_PROTOCOL));
 

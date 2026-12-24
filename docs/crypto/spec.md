@@ -11,8 +11,8 @@ bottom of the dependency graph: `lib-core`, `lib-vm`, `lib-net`, `app-node` and 
 depend on it, and it depends on none of them.
 
 Two things here are consensus-critical: **Pufferfish2**, ported in pure Java and validated
-bit-for-bit against a C reference, and **Ed25519 key/signature validation**, whose malleability was
-one of the Pandanite defects this chain corrects.
+bit-for-bit against a C reference, and **Ed25519 key/signature validation**, whose malleability is
+a classic replay hazard this chain closes.
 
 ## Scope
 
@@ -22,9 +22,9 @@ one of the Pandanite defects this chain corrects.
 |---|---|
 | Signing, verification, work arithmetic | [Crypto.java](../../lib-crypto/src/main/java/rhizome/crypto/Crypto.java) |
 | Ed25519 keys and address derivation | [PublicKey.java](../../lib-crypto/src/main/java/rhizome/crypto/PublicKey.java), [PrivateKey.java](../../lib-crypto/src/main/java/rhizome/crypto/PrivateKey.java) |
-| Pufferfish2 PoW | [Pufferfish2.java](../../lib-crypto/src/main/java/rhizome/crypto/Pufferfish2.java), [PufferfishAlgorithm.java](../../lib-crypto/src/main/java/rhizome/crypto/PufferfishAlgorithm.java), [PufferfishConstants.java](../../lib-crypto/src/main/java/rhizome/crypto/PufferfishConstants.java) |
+| Pufferfish2 PoW | [Pufferfish2.java](../../lib-crypto/src/main/java/rhizome/crypto/Pufferfish2.java), [PufferfishAlgorithm.java](../../lib-crypto/src/main/java/rhizome/crypto/PufferfishAlgorithm.java) |
 | PoW cost parameters and cache | [PowCosts.java](../../lib-crypto/src/main/java/rhizome/crypto/PowCosts.java), [PowAlgorithm.java](../../lib-crypto/src/main/java/rhizome/crypto/PowAlgorithm.java) |
-| Hashes and hex | [SHA256Hash.java](../../lib-crypto/src/main/java/rhizome/crypto/SHA256Hash.java), [RIPEMD160Hash.java](../../lib-crypto/src/main/java/rhizome/crypto/RIPEMD160Hash.java), [SimpleHashType.java](../../lib-crypto/src/main/java/rhizome/crypto/SimpleHashType.java), [Hex.java](../../lib-crypto/src/main/java/rhizome/crypto/Hex.java) |
+| Hashes and hex | [SHA256Hash.java](../../lib-crypto/src/main/java/rhizome/crypto/SHA256Hash.java), [Hex.java](../../lib-crypto/src/main/java/rhizome/crypto/Hex.java) |
 
 **Does not own**
 
@@ -37,7 +37,7 @@ one of the Pandanite defects this chain corrects.
 
 | Class | Methods |
 |---|---|
-| `Crypto` | `generateKeyPair`, `signMessage`, `signWithPrivateKey`, `verifyMessage`, `checkSignature`, `verifyHash`, `checkLeadingZeroBits`, `addWork` |
+| `Crypto` | `generateKeyPair`, `signWithPrivateKey`, `checkSignature`, `verifyHash`, `checkLeadingZeroBits`, `addWork` |
 | `PublicKey` | `of`, `empty` |
 | `PrivateKey` | `of` |
 | `PufferfishAlgorithm` | `compute` |
@@ -54,21 +54,20 @@ against a C reference through golden vectors**.
   (`checkLeadingZeroBits`).
 - Because difficulty is **bounded at 255**, a block claiming an absurd difficulty is rejected in
   **constant time with no costly allocation**.
-- Pufferfish2 is used **from genesis** — no SHA-256 phase, no algorithm switch. Pandanite chose its
-  PoW algorithm from an *uncommitted* `id` field (§4.5); here there is a single algorithm and
-  nothing to switch on.
-- The Pufferfish cache is **bounded** (Pandanite's was unbounded — a memory DoS).
+- Pufferfish2 is used **from genesis** — no SHA-256 phase, no algorithm switch. A common flaw is
+  to choose the PoW algorithm from an *uncommitted* `id` field (§4.5); here there is a single
+  algorithm and nothing to switch on.
+- The Pufferfish cache is **bounded** (an unbounded one is a memory DoS).
 
 `NetworkParameters` retains `powUpgradeHeight` / `powCostTAfter` / `powCostMAfter` fields for a
 future cost change, currently inert (`powUpgradeHeight = 0`, the "after" costs `-1`).
 
 ### K-2 — Ed25519 signing and verification *(implemented)*
 
-- `signMessage` / `signWithPrivateKey` / `verifyMessage` / `checkSignature` over BouncyCastle
-  Ed25519.
+- `signWithPrivateKey` / `checkSignature` over BouncyCastle Ed25519. Signing is reserved for
+  transaction hashes: no general message-signing API exists.
 - **Small-order and non-canonical keys are rejected** — a hostile key that verifies under multiple
   public keys would break the sender-binding invariant.
-- **Domain-separated message signing** keeps signatures over different message classes disjoint.
 - Malleability is neutralised at the *identity* layer rather than the signature layer: a
   transaction's identity is its **signature-free content hash**, so a malleated signature yields the
   same id and cannot double-execute (§4.6). See [transactions](../transactions/spec.md) T-2.
@@ -81,13 +80,13 @@ future cost change, currently inert (`powUpgradeHeight = 0`, the "after" costs `
 
 ### K-4 — Cumulative work arithmetic *(implemented)*
 
-`addWork` accumulates `2^difficulty` as `BigInteger`. Pandanite's getters read `BigInt` work without
-a lock, producing torn reads (§4.9); here work arithmetic is pure and the chain state that holds it
-is behind the engine lock.
+`addWork` accumulates `2^difficulty` as `BigInteger`. Getters that read multi-word `BigInt` work
+without a lock produce torn reads (§4.9); here work arithmetic is pure and the chain state that
+holds it is behind the engine lock.
 
 ### K-5 — Hashes and hex *(implemented)*
 
-`SHA256Hash`, `RIPEMD160Hash`, `SimpleHashType`, `Hex`. A reused `ThreadLocal` digest and reused
+`SHA256Hash`, `Hex`. A reused `ThreadLocal` digest and reused
 codec buffers were introduced as **byte-identical** performance residual fixes — any change here
 must preserve exact output.
 
@@ -99,7 +98,6 @@ must preserve exact output.
   claim costs constant time.
 - One PoW algorithm from genesis; the algorithm is never selected from an uncommitted field.
 - Ed25519 small-order and non-canonical keys are rejected.
-- Message signing is domain-separated.
 - Transaction identity is the signature-free content hash — never include a signature in an
   anti-replay key.
 - All caches (Pufferfish included) are bounded.
@@ -110,5 +108,5 @@ must preserve exact output.
 
 ## References
 
-- `WHITEPAPER.md` §3.2 (Pufferfish2), §4.5–4.6 (the C++ defects corrected here), §7.1 (invariants),
+- `WHITEPAPER.md` §3.2 (Pufferfish2), §4.5–4.6 (the failure modes avoided here), §7.1 (invariants),
   §7.4 (Ed25519 hardening)

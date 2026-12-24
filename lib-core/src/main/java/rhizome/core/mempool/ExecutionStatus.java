@@ -16,7 +16,6 @@ public enum ExecutionStatus {
     BLOCK_TIMESTAMP_TOO_OLD,
     BLOCK_TIMESTAMP_TOO_CLOSE,
     BLOCK_TIMESTAMP_IN_FUTURE,
-    UNKNOWN_ERROR,
     QUEUE_FULL,
     HEADER_HASH_INVALID,
     EXPIRED_TRANSACTION,
@@ -63,9 +62,10 @@ public enum ExecutionStatus {
      *  rule enforced at the consensus gate for every other ingress path (audit F1). */
     INVALID_VOTE,
     /** The node is degraded (a post-pop peripheral revert or a post-reorg restore failed):
-     *  every NEW-tip write is refused until the synchronizer's restore heals the suffix or the
-     *  node restarts into boot recovery. Not a validity verdict — never a push fault (audit
-     *  17th pass: degraded must be a hard barrier, not just an observable flag). */
+     *  every NEW-tip write is refused until the node restarts into boot recovery (sync rounds
+     *  are skipped meanwhile, so no restore lifts it). Not a validity verdict — never a push or
+     *  peer fault (audit 17th pass: degraded must be a hard barrier, not just an observable
+     *  flag; REORG-10: the sync paths read it as NO_CHANGE). */
     NODE_DEGRADED,
     /** A block's committed {@code supply} header field breaks the accounting identity
      *  (§ supply header commitment): the delta from the parent's committed supply does not equal

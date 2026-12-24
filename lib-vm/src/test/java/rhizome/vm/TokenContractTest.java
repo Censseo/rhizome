@@ -169,7 +169,7 @@ class TokenContractTest {
         assertEquals(null, contracts.getStorage(token, balanceKey(attacker)), "attacker still holds nothing");
     }
 
-    /** A plain PDN transfer from a given signer (funds a second identity in a test). */
+    /** A plain RHZ transfer from a given signer (funds a second identity in a test). */
     private Transaction transferTx(PublicAddress from, PublicKey fromKey, PrivateKey fromPriv,
                                    long nonce, PublicAddress to, long amount) {
         Transaction t = TransactionImpl.builder()

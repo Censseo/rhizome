@@ -61,23 +61,31 @@ aggregate token-bucket gate that sheds with HTTP 429 *before* doing the work.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `RHIZOME_NETWORK` | `mainnet` | `mainnet`, `testnet` (low difficulty, `minFee = 0`), `devnet`, or `staging` (mainnet-faithful public rehearsal network, chain id 4, real Pufferfish2 PoW, its own pinned genesis at `genesis/rhizome-staging.json` — `genesisDifficulty`/`minDifficulty = 8`, a documented development-box placeholder to be re-measured on the real campaign VMs before a real public launch); any other value is **refused at startup** |
+| `RHIZOME_NETWORK` | **none — required** | `mainnet` (refused while its shipped genesis allocation is provisional, unless `RHIZOME_SNAPSHOT` is set), `testnet` (low difficulty, `minFee = 0`), `devnet`, or `staging` (mainnet-faithful public rehearsal network, chain id 4, real Pufferfish2 PoW, its own pinned genesis at `genesis/rhizome-staging.json` — `genesisDifficulty`/`minDifficulty = 8`, a documented development-box placeholder to be re-measured on the real campaign VMs before a real public launch); absent, blank or any other value is **refused at startup** |
 | `RHIZOME_PORT` | `3000` | HTTP API port |
 | `RHIZOME_BIND_ADDRESS` | `127.0.0.1` | bind address; binding a public address additionally requires `RHIZOME_API_TOKEN` or `RHIZOME_ALLOW_OPEN_API=true` |
-| `RHIZOME_API_TOKEN` | — | bearer token gating state-changing/operator routes |
-| `RHIZOME_PEER_TOKEN` | — | outbound peer bearer token (see [networking](../networking/spec.md) P-8) |
-| `RHIZOME_ALLOW_OPEN_API` | — | opt out of the operator-route gate |
+| `RHIZOME_API_TOKEN` | — | bearer token gating state-changing/operator routes; at least 16 characters, a shorter value refuses to start |
+| `RHIZOME_PEER_TOKEN` | — | outbound peer bearer token (see [networking](../networking/spec.md) P-8); same 16-character minimum |
+| `RHIZOME_ALLOW_OPEN_API` | — | opt out of the operator-route gate: run with no `RHIZOME_API_TOKEN` where those routes are reachable beyond this host (a non-loopback bind, or a loopback bind named under a public host behind a reverse proxy). It never waives `RHIZOME_TRUST_XFF` |
+| `RHIZOME_TRUST_XFF` | `false` | key rate limits, push-strike tables and scan ownership on the right-most `X-Forwarded-For` hop. Required, whatever the token, by a loopback-bound node that advertises or allow-lists a non-loopback host (see [operations](../operations/spec.md) O-2) |
 | `RHIZOME_ALLOW_PRIVATE_PEERS` | — | opt out of the SSRF/private-IP peer filter |
 | `RHIZOME_DATA` | `./data` | RocksDB data directory |
-| `RHIZOME_SNAPSHOT` | per-network shipped default | snapshot file seeding the genesis. Unset, the network's own default is used: mainnet loads its checked-in classpath allocation artifact, testnet/devnet an empty snapshot. Whatever the source, a network profile that pins a genesis supply refuses to boot on a total mismatch (see [consensus](../consensus/spec.md) C-11) — no flag weakens the check |
+| `RHIZOME_SNAPSHOT` | per-network shipped default | snapshot file seeding the genesis. Unset, the network's own shipped allocation is used: mainnet's is provisional, so mainnet refuses to start without this variable; staging loads its own; testnet/devnet an empty snapshot. Whatever the source, a network profile that pins a genesis supply refuses to boot on a total mismatch (see [consensus](../consensus/spec.md) C-11) — no flag weakens the check |
 | `RHIZOME_MINER` | — | reward address (enables block production) |
-| `RHIZOME_PEERS` | — | comma-separated initial peers |
+| `RHIZOME_PEERS` | — | comma-separated initial peers, each an `http(s)://` URL with a host; any other entry refuses to start, naming it; a node with configured peers holds block ingest and mining until its first sync round (A-19) |
 | `RHIZOME_ADVERTISE` | — | public URL advertised to peers; must be an `http(s)` URL with a host |
 | `RHIZOME_BLOCK_INTERVAL_MS` | block target | producer pacing override (local devnets) |
 | `RHIZOME_VOTE` | — | miner's economic-parameter vote |
 | `RHIZOME_PRUNE` | — | keep only the most recent N block bodies |
-| `RHIZOME_SYNC` | — | `snap` for snapshot bootstrap |
+| `RHIZOME_SYNC` | `full` | `snap` for snapshot bootstrap; `full` (the default, also when unset) replays from genesis; any other value refused at startup |
 | `RHIZOME_SNAPSHOT_EVERY` | — | snapshot materialisation interval (blocks) |
+
+Parsing is strict. The boolean switches (`RHIZOME_ALLOW_OPEN_API`, `RHIZOME_ALLOW_PRIVATE_PEERS`,
+`RHIZOME_SNAP_ALLOW_HTTP`, `RHIZOME_PROTECT_READS`, `RHIZOME_TRUST_XFF`) accept exactly `true` or `false`
+(case-insensitive; unset or empty is `false`), the two tokens need at least 16 characters, and every
+`RHIZOME_PEERS` entry must be an `http(s)` URL with a host. Anything else is a startup error naming the
+variable (the entry, for a peer; never the token's value) — `RHIZOME_TRUST_XFF=yes` must not silently read
+as `false` behind a proxy (API-20).
 
 ### A-2 — API-token gating *(implemented)*
 
@@ -87,10 +95,65 @@ require `Authorization: Bearer <token>`; **P2P protocol endpoints and the ingest
 > `/submit` and `/add_transaction*` used to be token-gated, which was wrong for any public node: a
 > gossip-learned peer never receives `RHIZOME_PEER_TOKEN` (by design, networking P-8), so gating
 > ingest stopped gossip converging. Ingest is now defended by what a bearer cannot give: the
-> aggregate submit/mempool budgets, a per-client share of each (one client key, the IPv6 /48 or the
-> IPv4 address, may take at most 1/10 of a bucket per window), and the push-strike table, which now
-> also counts bodies that fail to *decode*. Under `RHIZOME_PROTECT_READS` every route but the
-> static shell, ingest included, still requires the bearer.
+> aggregate submit and mempool-signature budgets, a per-client share of each (one client key, the IPv6
+> /48 or the IPv4 address, may take at most 1/10 of a bucket per window), and the push-strike table,
+> which also counts bodies that fail to *decode* and structurally invalid box/token payloads; a push that
+> re-sends a payload the same client already pushed twice (a replay) is refused without a strike. Under
+> `RHIZOME_PROTECT_READS` every
+> route but the static shell, ingest included, still requires the bearer.
+>
+> The order of the HTTP-side ingest checks is cheapest first (API-14). The per-IP rate limiter is charged
+> before the Host and CSRF refusals, because it is a cheap in-memory counter per client and charging it
+> first bounds the flood of refused requests itself. A body with a content coding is refused 415 next
+> (A-7). The push-shed, the bearer gate, the Host check and the CSRF check follow; they cost nothing
+> against the shared budgets. Then the aggregate submit budget is debited by the middleware, before
+> `/submit` decodes its body (S6): a refused request costs it nothing, while an undecodable or oversized
+> body spends its unit and earns a strike. `/add_transaction*` debit the mempool-signature budget in two
+> steps. The middleware debits the client's share (1/10 of the bucket) at the same point, before the body
+> is read and queued for decode on the ingest pool that `/submit` shares, so one client cannot fill that
+> queue (64 tasks) and shed block gossip with 429. The aggregate is debited after the body decodes,
+> because the pool-held check needs the decoded transaction; a transaction decode is a small, bounded
+> allocation, so that ordering is accepted. The aggregate is debited before the engine or the pool runs
+> its checks. A transaction the pool already holds takes no aggregate unit, since its repeat is answered
+> `ALREADY_IN_QUEUE` without a new verification bound; it still spends its sender's share. A block always
+> takes a submit unit, because no lock-free known-block lookup exists. A rejection
+> that only the engine or the pool can decide (a wrong parent, a chain id, a fee, a size, a timestamp,
+> a merkle root) still debits the budget: the engine-side checks run after the unit is spent, and that
+> residual is bounded by the per-client share and the strike table (API-14). A wallet that retries a
+> refused push spends the per-IP limiter and the aggregate budget on each retry: an accepted cost.
+>
+> A replay is a push of a payload (a block or transaction hash) that the same client has already pushed
+> twice within the last 60 s. The first and second push of one payload by one client reach the engine or
+> the pool (`REPLAY_FREE_PUSHES = 2`), so two honest relays behind one address can each push the same
+> block once. The third and every later push is a replay: it is answered 400 `{"error":"push replayed"}`
+> after its body decodes and before the engine or the pool runs (for a transaction, before it takes an
+> aggregate mempool unit). A replay is never a strike. Three or more honest nodes behind one NAT address
+> each relay every item once, and when replays struck, they shed every push from that address within a
+> minute, its own freshly mined blocks included. Only provable faults lead to the shed: bodies that do not
+> decode and payloads refused as structurally invalid. A replaying client is bounded by its per-client
+> share of the submit or mempool budget and by the decode of its body (residual, API-14). A replay of an
+> invalid payload is refused as a replay too, so a client that repeats one invalid payload is struck for
+> its first two pushes only (residual, API-14). The check comes before a push and the count after it, so
+> concurrent identical pushes can pass together, at most one per ingest worker. The replay memory is one
+> table shared by every client, bounded at 65 536 (client, payload) pairs with the oldest evicted first,
+> so a client that cycles more distinct payloads than that within a window is not refused for the cycle
+> (residual, API-14). The same payload relayed by another client is gossip and is not a replay. A direct
+> loopback client is this host: its repeats never count as replays,
+> because the nodes co-located on a host share its address and relay to one another, and it is exempt from
+> the per-client share for the same reason. Both exemptions come from one predicate, `NodeApi.directLoopback`,
+> which holds only without `RHIZOME_TRUST_XFF`. With `RHIZOME_TRUST_XFF=true`, a direct loopback peer that
+> sends no `X-Forwarded-For` is charged its share under its loopback key and its repeats are tracked as
+> replays, because a socket address behind a trusted proxy proves no co-located sender. A forwarded hop is
+> never exempt. Provable junk from any client still strikes at once. Node-side retry directives
+> (`IS_SYNCING`, `NODE_DEGRADED`, `SUBMIT_THROTTLED`) are never remembered, so they are never replays and
+> never strike. `BALANCE_TOO_LOW` and `QUEUE_FULL` are remembered like any other answer: an identical push
+> of them past the allowance is refused as a replay. A wallet that retries one of them in a loop is refused
+> after two free pushes, without a strike, so co-located nodes behind its NAT address are not shed with it.
+> An honest retry within the two free pushes stays free.
+>
+> Without `RHIZOME_TRUST_XFF` behind a reverse proxy every client arrives as the loopback address, so
+> every client gets the loopback exemption: none of them is refused as a replay, and none is held to
+> the per-client share (API-16, API-19).
 
 Peer-sync serving routes (`/sync`, `/headers`, `/blocks`, `/block`, `/orphan`,
 `/state/snapshot/chunk`) meter against their own aggregate bucket, separate from the explorer-read
@@ -111,6 +174,11 @@ A browser state-changing POST must clear **two** gates:
 The marker check alone does not stop rebinding, because a same-origin page sets custom headers
 freely. The `Host` allowlist also applies to reads.
 
+The guard **fails closed** on an `Origin` it cannot read: a present `Origin` that is empty or does
+not parse as a URI (a `{`, a space) is refused with the same 403 as any cross-origin POST, with or
+without a `Host` header and with or without an allowlist. A request with no `Origin` header at all
+(a peer or CLI client) is never refused by this guard.
+
 ### A-4 — Aggregate token-bucket gates *(implemented)*
 
 Because the single event-loop thread runs synchronous work under the consensus lock, three
@@ -123,8 +191,17 @@ HTTP **429 before doing the work**:
 | read-only gas budget | `/call_readonly` VM gas |
 | read budget | explorer reads that decode blocks under the lock |
 
-`/add_transaction` is metered by the same per-IP cost and aggregate-admission gate as `/submit`,
-charged **before the body is decoded**. The submit-budget gate sits **ahead of block decode**.
+`/submit` debits the submit budget **behind the cheap Host and CSRF refusals and before its body decodes**
+(S6): a request those refuse costs no aggregate budget (API-14). An undecodable or oversized `/submit` body
+spends its unit and is refused as junk or shed with 429, and earns a strike. `/add_transaction*` debit their
+client's share of the mempool-signature budget at the same point, **before the body is queued for decode**
+on the ingest pool `/submit` shares, and the aggregate **after the body decodes and before the pool runs its
+signature check**, because the pool-held check needs the decoded transaction. A transaction the pool already
+holds takes no aggregate mempool-signature unit, only its sender's share. A block always takes a submit unit, even a known one, because checking whether a
+block is already known needs the consensus lock and no lock-free lookup exists (residual, API-14). A
+rejection that only the engine or the pool can decide (a wrong parent, a chain id, a fee, a size) also takes
+its unit: the residual is bounded by the per-client share of each bucket and by the push-strike table
+(API-14).
 
 ### A-5 — Read-cost weighting *(implemented)*
 
@@ -145,10 +222,56 @@ bodies. `/sync` for a discarded range answers 410 with the watermark; `prunedBel
 A read/write **inactivity timeout** closes a client that trickles a request or drains a response
 byte by byte, so a pool of stalled sockets cannot occupy the single event-loop thread.
 
+The inactivity timeout does not bound a request body that trickles: every byte resets it. So each
+body read on the API also has a **total deadline** (10 s; 20 s for `POST /add_transaction_json`, whose
+body is twice the binary size; 30 s for `POST /submit`), after which the request is answered 408 and
+its connection is dropped. A body that is refused before its route takes it (a 401, 403, 429 from the
+guards, or a path no route claims) is dropped with its connection the same way, one second after its
+answer, so a refused trickle does not outlive the answer either. The refused body is not read, so a
+sender still writing a large one (a 4 MiB block) stalls until that drop. A peer still gets the answer:
+the JDK HttpClient that `PeerBroadcaster` uses reads the response while it sends, so after the drop it
+still reports the 429, not a failed send (`NodeApiSlowBodyTest#aRefusedFullSizeBlockStillReachesAJdkSenderAsA429`).
+
+A request that announces a body under any content coding other than `identity`, in any of its
+`Content-Encoding` headers, is answered **415** right after the per-IP limiter, before any guard or route
+reads its body. ActiveJ inflates a gzip body on the event loop, each buffered input buffer whole, before a
+route's cap sees any of it: about 16 KiB of compressed zeros cost 16 MiB of work and allocation per request,
+and the in-flight budget below counted only the route's cap. No client of this API compresses a body. The
+body is not taken, since taking it starts the inflation: the server discards it as it arrives, and the
+connection is dropped one second after the answer, like any other refused body.
+
+The deadline is a delivery rate: a 4 MiB `/submit` block must arrive in 30 s, about 140 KB/s (1.1 Mbit/s).
+A peer on a slower uplink cannot deliver a full block at all, and the sender counts the 408 as a failed
+send, so a slow but honest peer that keeps trying full blocks can be evicted by its receivers. That
+is accepted: a block that large is not expected on the testnet, and the alternative is a connection held
+open by a trickle.
+
+All body reads share one **in-flight budget** of 64 MiB, reserved at each route's cap before the read
+starts (not at the declared length). A body past the budget is answered **429 "server busy"**
+before any of it is read; a gossip sender treats a single 429 as pacing, and only a long streak of them
+as one failure (catalogue row NET-12). The reservation is held until the route's handler has
+answered, not only until the body is read: a body read in full is still referenced by the handler, and
+by the ingest pool's queue while it waits for a worker, so it must count until then. A failed read keeps
+its reservation until the body's stream is closed (up to one second after its 408 or 400 answer), so a
+timed-out body keeps counting against the budget until it is actually dropped.
+
+The trade-off is availability, not memory: the budget has no per-client share, so sixteen connections
+that announce `/submit` bodies and send none hold the whole budget for up to 30 s each, and can repeat
+that, refusing honest gossip (429) for as long as they do. Memory held by request bodies stays bounded
+at 64 MiB in total, queued bodies included.
+
+The constants and the reasoning sit in `NodeApi` (`BODY_DEADLINE`, `JSON_TX_BODY_DEADLINE`,
+`BLOCK_BODY_DEADLINE`, `IN_FLIGHT_BODY_BYTES`). Proofs: catalogue row API-22.
+
 ### A-8 — Feature flags *(implemented)*
 
 `GET /features` reports which optional layers this build has (boxes, tokens, contracts, dry-run), so
 the dashboard keeps a page dormant on a node built without a layer.
+
+It reads the state root under the engine lock, so it runs on the general worker pool like `/stats`, not
+on the `sync` pool that `/sync` and `/headers` depend on: at its per-IP cost of 1 a flood of it filled
+that pool's queue while the lock was held (API-18). It carries no read budget, like `/difficulty`: one
+O(1) lock read, where the read budget bounds block decodes and fan-out reads.
 
 ### A-9 — Log feed and SSE *(implemented)*
 
@@ -159,8 +282,9 @@ push/cursor contract. Log output is sanitised (`ApiResponses.sanitizeForLog`).
 ### A-10 — Read-only contract dry run *(implemented)*
 
 `POST /call_readonly` runs a `CALL` against committed state and **discards every write**, executing
-against a throwaway state overlay. It pays `CALL_BASE` intrinsically and is bounded by the aggregate
-read-only gas gate.
+against a throwaway state overlay. It pays the same intrinsic `CALL_BASE + input bytes × PER_BYTE` as
+a real call, so its `gasUsed` is what the call will use, and is bounded by the aggregate read-only
+gas gate.
 
 ### A-11 — Scan registry *(implemented)*
 
@@ -187,7 +311,7 @@ that catches anything a route forgets, never the primary bound.
 | Concern | v7 default | What actually governs |
 |---|---|---|
 | Read/write inactivity timeout | 60 s | The explicit **30 s** `withReadWriteTimeout` on the HTTP server — A-7's slow-loris bound. Tighter than the default, so the default never fires first. |
-| Request body ceiling | 100 MB | Per-route `loadBody(...)` caps, all far below 100 MB. No `withMaxBodySize` is set; the ceiling is a backstop for a route that ever ships without a cap. |
+| Request body ceiling | 100 MB | Per-route body caps (`NodeApi` `withBody`, the collector that replaced `loadBody` for A-7's deadline), all far below 100 MB. No `withMaxBodySize` is set; the ceiling is a backstop for a route that ever ships without a cap. |
 | Head parsing | strict RFC 7230 | Already the expected behaviour — malformed request heads answer **400**. |
 | `ByteBufPool` retention | changed in v7 | Not reachable. `lib-persistence` abandoned pooled buffers deliberately (leak, audit F12) and uses plain allocations; the single explicit `ByteBuf.recycle()` in the repo is in test code. |
 
@@ -228,6 +352,12 @@ one. `/blocks`, `/block`, `/block_count`, `/total_work`, `/stats` (and `/sync`, 
 the write-side doctrine that already fails a new-tip `addBlock` with `IS_SYNCING`. A peer sees a
 transport failure it retries and never penalises, instead of a truncated view it could misread as
 a protocol violation and ban the node for (testnet campaign S5).
+
+The window is opened by both synchronizers. `HeaderSynchronizer` holds it across its whole pop,
+body-apply and restore sequence, which spans network I/O. `ChainSynchronizer`'s full-block fallback
+opens it too, but inside the single engine-lock hold that covers its sequence, so there it never
+spans a download. Readers that check `isReorgInProgress` get the `503` at once in either case,
+instead of queuing on the lock.
 
 The gate is what makes a **multi-read handler** safe. `/stats` joined the set with the supply-aware
 subsidy dispatch below: it takes the consensus lock once for the tip height and again for the tip's
@@ -380,6 +510,52 @@ rather than fabricated as `0` or `-1` (the text exposition format has no null). 
 | `rhizome_supply_base_units` | tip committed supply — **omitted** on a chain that has not committed a supply |
 | `rhizome_max_reorg_depth` | configured reorg-depth bound |
 
+### A-18 — 64-bit quantities above 2^53 are decimal strings *(implemented)*
+
+> Lot L15 of the pre-testnet hardening. A **deliberate API break** made before any integrator
+> exists: a bare JSON number above 2^53 is rounded by a JavaScript `Number` (the dashboard's
+> `JSON.parse`, any browser or Node client), so a field that can legitimately exceed 2^53 is
+> written as a **decimal string** in base units, never as a number. A-16 already did this for the
+> emission surface and `timestamp`/`supply` already were strings on blocks; this closes the
+> remaining fields.
+
+The rule is by **range**, not by type: a field is a string when nothing in consensus bounds it below
+2^53, and stays a JSON number when something does.
+
+| Field | Routes | Why |
+|---|---|---|
+| `totalSupply` | `/token`, `/tokens` | a mint amount is chosen by the minter anywhere in `1..2^63-1` |
+| `balance` (token) | `/token_balance`, `/tokens?holder=` | a balance is bounded only by the supply it came from |
+| `gasPrice` | every transaction object (`/transaction`, `/address_txs`, and the transactions inside `/block`) | consensus requires `value + gasLimit × gasPrice` to be affordable, so a call with `gasLimit = 0` may name any price up to 2^63-1 |
+
+Both JSON writers emit it identically (`JsonSink.fieldLongAsString`, and the `org.json` tree
+`Transaction.toJson`), pinned by `JsonWriterEquivalenceTest`, `BoxTokenJsonEquivalenceTest` and
+`ExplorerJsonEquivalenceTest`.
+
+Fields that **stay numbers**, and the bound that lets them: native `amount`, `fee`, `balance` and box
+`value` (all bounded by the native supply, about 3e12 base units against 2^53 ≈ 9e15), `gasLimit`
+(consensus-capped at `maxTxGas`), `accountNonce` (a per-account counter), `decimals`, heights, counts
+and sizes. A transaction **carries no token amount**: a token transaction's `amount` is zero and the
+token quantity lives in its hex `data` payload, so no transaction field needed converting for it.
+
+**Reading.** Parse these fields with `BigInt` (JavaScript) or `Long.parseLong` / `int()`, never with a
+floating-point conversion. `Transaction.fromJson` still accepts every 64-bit field as either a string or a
+bare integer, so a submitter that never moved keeps working; a value above 2^63 - 1, a negative, a
+non-numeric string or a float is refused 400, never wrapped or read as zero (CODEC-11). The wallet CLI's `token-show`,
+`token-balance` and `token-list` print the node's JSON verbatim, so the quantities appear in it as
+quoted decimals.
+
+### A-19 — Block ingest hold until the first sync round *(implemented)*
+
+`POST /submit` — the route peers gossip blocks to — answers `{"status":"IS_SYNCING"}` (HTTP 400, like
+the reorg window's refusal of the same name) while a node with configured peers has not finished its
+first sync round at boot (one that reached a seed without filling its header window: a catch-up
+longer than one header window takes several rounds); the producer does not mine either. It is not a push fault: it never counts
+toward the `429` push shed. A node with no configured peer is never held. `GET /stats` carries the
+state as `initialSyncComplete` (`bool`; `rhizome_initial_sync_complete` on `/metrics`). The state
+machine, its bounds for unreachable peers and its residual are specified in
+[networking](../networking/spec.md) P-11.
+
 ## Known limits (accepted, not defects)
 
 Deployment-shaped gaps that no code change inside the node closes. Stated here so an operator can
@@ -388,20 +564,27 @@ decide rather than discover.
 - **The per-IP limiter is per *address*, not per user.** The key is the IPv4 address or the IPv6
   `/64`; an attacker holding a `/48` has 65 536 distinct keys, and NAT co-tenants share one. The
   bound that actually holds against a distributed flood is the **aggregate** gate (A-4), which is
-  why every expensive route is charged to one before it decodes anything.
-- **No `X-Forwarded-For` support.** Behind a reverse proxy every request carries the proxy's
-  address, so all clients share one per-IP budget (a single client can exhaust it for everyone) and
-  the address half of scan ownership collapses (A-11 — send `X-Scan-Owner`). Terminate rate
-  limiting at the proxy, or bind the node where it sees real client addresses.
-- **Reads are never token-gated.** `RHIZOME_API_TOKEN` covers state-changing/operator POSTs only;
-  `/stats`, `/wallet?address=…`, `/logs/stream` and the rest stay readable by anything that reaches
-  the port. Chain data is public by design — an SSE stream carries only on-chain events — but a
+  why every expensive route is charged to one before it decodes anything (the one exception is the aggregate
+  mempool budget, charged after the transaction decodes; its per-client share is charged before, A-4).
+- **Behind a reverse proxy the client identity is off by default.** Every request carries the
+  proxy's address unless `RHIZOME_TRUST_XFF=true` keys the identity on the right-most
+  `X-Forwarded-For` hop, which is trusted only when the proxy overwrites that header (see
+  [operations](../operations/spec.md) O-2). Without the flag all clients share one per-IP budget (a
+  single client can exhaust it for everyone) and the address half of scan ownership collapses (A-11
+  — send `X-Scan-Owner`). Terminate rate limiting at the proxy, or bind the node where it sees real
+  client addresses.
+- **Reads are not token-gated by default.** `RHIZOME_API_TOKEN` covers state-changing/operator POSTs
+  only; `/stats`, `/wallet?address=…`, `/logs/stream` and the rest stay readable by anything that
+  reaches the port. With `RHIZOME_PROTECT_READS=true` every route except the static shell requires
+  the token. Chain data is public by design — an SSE stream carries only on-chain events — but a
   *private* explorer is not something this node offers. Put it behind your own authenticating proxy.
 
 ## Invariants (must never regress)
 
 - Every route that can trigger PoW hashing, VM gas, or block decoding is metered **before** the work
-  — and, for `/submit` and `/add_transaction`, **before the body is decoded**.
+  — and, for `/submit`, **before the body is decoded** (S6). `/add_transaction*` meter their client's
+  share of the mempool budget before the body is queued for decode, and the aggregate after it decodes,
+  because the pool-held check needs the decoded transaction (API-14).
 - Read weights must match the blocks a handler actually decodes under the lock.
 - The `Host` allowlist is the anti-rebinding control; the `X-Rhizome-Request` marker alone is not
   sufficient and must not be relied on as such.
@@ -413,7 +596,10 @@ decide rather than discover.
   reorg-window gate (A-14); two independent acquisitions must never straddle a reorg.
 - `RHIZOME_PEER_TOKEN` is never logged; `/peers` withholds private seed URLs.
 - Shutdown closes the HTTP listener before the stores.
-- Bounded body sizes and bounded response sizes on every route.
+- Bounded body sizes and bounded response sizes on every route. No request body is inflated: a
+  content-coded body is answered 415 and never taken (A-7).
+- A field that can exceed 2^53 is a decimal string on the wire (A-18); adding a 64-bit field to a
+  response means deciding which side of that line it sits on.
 
 ## References
 

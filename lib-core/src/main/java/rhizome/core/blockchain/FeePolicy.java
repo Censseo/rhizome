@@ -29,7 +29,7 @@ public final class FeePolicy {
      * a contract call its declared gas budget ({@code gasLimit × gasPrice},
      * saturating) — an upper bound on the realized {@code gasUsed × gasPrice}, deterministic at
      * block-assembly time when gasUsed is still unknown. Also the mempool's metric for the
-     * admission floor and the RBF bump (NOT for selection ordering, see MemPool.priorityRate).
+     * admission floor and the RBF bump (NOT for selection ordering, which ranks by rate, see MemPool).
      */
     public static long minerRevenue(Transaction tx) {
         if (!tx.kind().isContract()) {
@@ -49,10 +49,34 @@ public final class FeePolicy {
      * self-authorized, minted by the block producer (never pooled), and must carry fee 0 by
      * the executor's payload rule. Contract calls pay through gas, not the fee field, so their
      * declared gas budget counts toward the floor.
+     *
+     * <p>The floor is flat in the transaction's size, and that is a rule, not an omission: the
+     * executor accepts every valid transaction paying {@code minFee}, a 128 KiB payload included,
+     * so a relay floor growing with size would refuse work a block accepts ({@code
+     * AdmissionParityTest}). Size is priced where it is scarce instead: while the pool has room
+     * for a transaction this floor is the whole admission rule, and once the pool is full by count
+     * or by bytes a newcomer must outbid the live transactions it displaces, rate per byte
+     * ({@link #compareRate}, MemPool), and a gapped newcomer, not minable at once, displaces none.
+     * A transaction the executor accepts at {@code minFee} is therefore admissible whenever the
+     * pool is not under pressure (POOL-13).
      */
     public static boolean underMinFee(NetworkParameters params, Transaction tx) {
         return params.minFee() > 0
             && tx.kind() != TransactionKind.BOX_COLLECT
             && minerRevenue(tx) < params.minFee();
+    }
+
+    /**
+     * Compares the fee rates {@code priceA / weightA} and {@code priceB / weightB} without dividing:
+     * each side is cross-multiplied in 128 bits, so the order is exact for every non-negative price
+     * and weight, a small fee over a large transaction never truncates to zero, and equal rates
+     * compare equal. Integer arithmetic only, the same answer on every node.
+     */
+    public static int compareRate(long priceA, long weightA, long priceB, long weightB) {
+        long high = Math.multiplyHigh(priceA, weightB);
+        long otherHigh = Math.multiplyHigh(priceB, weightA);
+        return high != otherHigh
+            ? Long.compare(high, otherHigh)
+            : Long.compareUnsigned(priceA * weightB, priceB * weightA);
     }
 }

@@ -4,8 +4,7 @@
 
 ## Abstract
 
-Rhizome is a proof-of-work blockchain written in Java, descended from
-[Pandanite](https://github.com/pandanite-crypto/pandanite) (C++) but rebuilt as a
+Rhizome is a proof-of-work blockchain written in Java, built as a
 **smart-contract chain** for cheap token launches and **autonomous AI agents**.
 Contracts are **WebAssembly**, executed deterministically on the pure-Java
 [Chicory](https://github.com/dylibso/chicory) runtime (no JNI), so any language that
@@ -14,13 +13,12 @@ compiles to WASM can target the chain and the node stays GraalVM-native-friendly
 It starts a **clean chain** — new genesis, corrected rules — whose **initial state is an
 explicit, pinned allocation**: a fixed total `S₀`, verified against the loaded genesis
 snapshot at every boot, currently backed by a small **provisional** artifact pending a
-recorded governance decision on its final composition (§8) — not an import of the
-existing Pandanite chain's balances.
+recorded governance decision on its final composition (§8).
 
 Four goals drive the design:
 
-1. **Correctness** — every known consensus bug of the Pandanite C++ node is fixed from
-   the start (§4), validation is ordered so denial of service is expensive, and contract
+1. **Correctness** — every known class of consensus bug in earlier proof-of-work node
+   implementations is closed from the start (§4), validation is ordered so denial of service is expensive, and contract
    state moves atomically with its block (including exact reversal on reorg, §5).
 2. **Deterministic, sandboxed contracts** — a metered WASM VM where gas bounds both
    compute (per instruction) and storage, so untrusted code can neither hang a node nor
@@ -45,20 +43,21 @@ boxes and tokens.
 
 ## 1. Motivation
 
-Pandanite is a small, readable PoW blockchain, but its history froze several
-consensus-level defects: unchecked `uint64` arithmetic causing monetary inflation
-(`invalid.json`), a floating-point mining reward that diverges between implementations,
-non-deterministic difficulty patched with hard-coded exceptions, missing chain-linking
-validation over the first thousands of blocks, Ed25519 signature malleability, unbounded
-network inputs, and inconsistent locking between the mempool and the blockchain.
-Faithfully replaying that chain would mean replaying those bugs.
+Small proof-of-work chains tend to freeze several consensus-level defects into their
+history: unchecked `uint64` arithmetic causing monetary inflation, a floating-point
+mining reward that diverges between implementations, non-deterministic difficulty
+patched with hard-coded exceptions, missing chain-linking validation over the first
+thousands of blocks, Ed25519 signature malleability, unbounded network inputs, and
+inconsistent locking between the mempool and the blockchain. A chain that has shipped
+such defects must replay them forever.
 
-Rhizome makes the opposite choice: **start from a fresh genesis**. Because history need
-not be replayed, none of those defects has to be reproduced — and genesis owes the
-existing chain nothing economically either. Genesis is an **explicit, pinned
+Rhizome makes the opposite choice: **start from a fresh genesis** with each of those
+rules correct from the first block. There is no history to replay, so none of those
+defects has to be reproduced — and genesis owes no prior chain anything economically
+either. Genesis is an **explicit, pinned
 allocation**: each network profile fixes a genesis supply `S₀` as a consensus constant,
 checked exactly against the loaded snapshot's total at every boot, with no balances
-imported from Pandanite. The allocation mainnet ships today is **provisional**, pending a
+imported from any other chain. The allocation mainnet ships today is **provisional**, pending a
 recorded governance decision on its final recipients and amounts (§8).
 
 ---
@@ -116,9 +115,9 @@ A block's hash commits to its entire header:
 hash = H( merkleRoot || lastBlockHash || id || difficulty || numTransactions || timestamp )
 ```
 
-(integers big-endian). Unlike the C++ node — whose `getHash` covered only
+(integers big-endian). Unlike a naive header hash that covers only
 `{merkleRoot, lastBlockHash, difficulty, timestamp}`, leaving `id` and the PoW-algorithm
-choice *outside* the preimage — **every header field is committed**. A reordered or
+choice *outside* the preimage, **every header field is committed**. A reordered or
 re-timestamped block yields a different hash, hence an invalid proof of work. Four optional
 fields — the authenticated **state root** (§5.7), the miner's parameter **vote** (§5.8), the
 header-committed **circulating supply** (§5.3) and the referenced uncles (§3.7) — are folded
@@ -142,8 +141,8 @@ with no costly allocation.
 Difficulty is **recomputed deterministically from the timestamp history**: the genesis
 difficulty, stepped once per completed retarget window (60 blocks on mainnet). Being
 derived — never a cached field that goes stale after a `popBlock` — it cannot become
-inconsistent across a reorg, the flaw behind Pandanite's hard-coded difficulty
-exception for blocks 536100–536200. The step is **bounded and clamped**, which limits
+inconsistent across a reorg, the flaw that pushes a cached-difficulty design into
+patching it with hard-coded per-height exceptions. The step is **bounded and clamped**, which limits
 the leverage of timestamp manipulation (time-warp).
 
 ### 3.4 Cadence: one block every five seconds, paced by difficulty
@@ -178,12 +177,12 @@ target.
 ### 3.5 `addBlock` validation order
 
 Cheapest and structural first, proof of work last so an invalid block cannot burn CPU (a
-Pandanite DoS lesson):
+standard denial-of-service lesson):
 
 1. `id` continuity, transaction count non-empty and ≤ max;
 2. checkpoint (at a pinned height, only the published hash passes);
-3. `lastBlockHash` chains to the tip (checked from block 2 — the historical bug #2 that
-   forked Pandanite toward block ~7400 for lack of this check);
+3. `lastBlockHash` chains to the tip (checked from block 2 — a chain that
+   skips this check over its early blocks can be forked from them);
 4. timestamp > median-time-past, ≥ parent + `minBlockTime`, ≤ local clock + future bound;
 5. difficulty equals the value recomputed from history;
 6. Merkle root matches the block's transactions;
@@ -196,18 +195,18 @@ Pandanite DoS lesson):
 10. the `Executor` applies the transactions transactionally.
 
 All public engine methods are serialised on a single lock: one writer at a time, and
-reads see consistent state (Pandanite's unlocked getters produced torn reads of its
-`BigInt` cumulative work, and its opposed mempool↔blockchain lock orders deadlocked
-under load).
+reads see consistent state (unlocked getters produce torn reads of a multi-word
+cumulative-work value, and opposed mempool↔blockchain lock orders deadlock under
+load).
 
 ### 3.6 Merkle tree
 
 The tree **preserves insertion order** of transactions: the root commits to the *order*,
-not just the *set*. Sorting (as the C++ did — and it mutated the caller's block vector by
-reference) would make `[t0,t1]` and `[t1,t0]` share a root, hence a block hash and its
+not just the *set*. Sorting (as a naive implementation does — mutating the caller's block
+in place) would make `[t0,t1]` and `[t1,t0]` share a root, hence a block hash and its
 PoW, while nonce validation is order-dependent: the same hash could be accepted or
-rejected depending on the order a node received, splitting consensus. The historical
-Merkle implementation was also structurally wrong for an odd leaf count (issue #29).
+rejected depending on the order a node received, splitting consensus. A naive
+Merkle implementation is also easily wrong for an odd leaf count.
 Duplicating the last transaction (CVE-2012-2459) stays neutralised by the Executor's
 content-hash deduplication.
 
@@ -215,8 +214,8 @@ content-hash deduplication.
 
 Fork choice is objective: a peer's chain is adopted **only if its cumulative work is
 strictly greater** (2^difficulty per block, summed as `BigInteger`), with one explicit
-tiebreak for the case "strictly greater" cannot decide. Pandanite forked repeatedly for
-lack of such a rule.
+tiebreak for the case "strictly greater" cannot decide. A chain without such a rule
+forks repeatedly.
 
 **Deterministic tiebreak on an exact tie.** Strict comparison alone leaves an *exact* tie —
 equal base work above the fork **and** equal uncle-inclusive totals — permanently unresolved,
@@ -224,10 +223,18 @@ because both sides refuse to move. That is not a corner case: two branches at th
 and difficulty tie by construction, so every ordinary one-block race between miners is one,
 and with a difficulty floor two equal-rate camps can hold the tie indefinitely (measured in
 the local-testnet campaign: camps split for hours, and past the finality window the loser
-could never rejoin at all). On an exact tie the branch whose **tip hash is lexicographically
-smaller** wins. Every node computes the same verdict from data both already hold, so the camps
-converge in a single round and the outcome cannot oscillate — the winner is canonical
-everywhere afterwards, and a re-sync is a quiet no-op. Two consequences are deliberate:
+could never rejoin at all). On an exact tie the branch whose **tip has the smaller
+proof-of-work digest** `H(hash ‖ nonce)` — the value the PoW check itself computes, compared as
+an unsigned 256-bit number — wins. Every node computes the same verdict from data both already
+hold, so the camps converge in a single round and the outcome cannot oscillate — the winner is
+canonical everywhere afterwards, and a re-sync is a quiet no-op. The key is the digest and not
+the block hash on purpose: the hash excludes the nonce, so a miner could vary the timestamp,
+preview the hash of every variant for free, keep the smallest and solve a single nonce, choosing
+the outcome of the race for the price of one block. A candidate's digest is known only once its
+nonce is solved, so each look at the key costs a full proof of work against a fair coin — two
+solves for at most half a block reward, which is not worth grinding. The comparison is written
+once (`ReorgSupport.tipWinsTie`) and serves both the header gate and the GHOST vote of both
+synchronisation paths. Two consequences are deliberate:
 
 - The tiebreak is applied at the header gate on the peer's *self-reported* total and again,
   authoritatively, after the bodies apply, on *validated* work — so it never widens what a
@@ -237,6 +244,14 @@ everywhere afterwards, and a re-sync is a quiet no-op. Two consequences are deli
   That is the price of converging in one round instead of waiting for the next block to break
   the tie, and it is bounded: a tie is depth-1 in the common case, and the replaced blocks are
   kept as orphans, so their work is still credited through GHOST (§9).
+
+One residual is accepted. The verdict is a function of the two headers as each node holds them, and the
+nonce is not part of `hash()`: a miner that solves a second nonce for an already-solved header — one more
+proof of work, inside the price above — can hand `(B, n1)` to some nodes and `(B, n2)` to others, and those
+nodes give opposite verdicts against a competitor `C` whose digest lies between theirs. Two tips with the
+same hash read as one block, so the two groups never reconcile directly; they meet through the holders of
+`C`, and every node ends on the smallest digest. That is transient, depth-1 churn that heals itself, not a
+split, and each extra nonce costs a full proof of work.
 
 The tiebreak only fires when both branches are fully in view — the peer's branch must reach
 its advertised height within the header window (20 000 blocks). A tie deeper than that window
@@ -249,7 +264,9 @@ Synchronisation is hardened against hostile peers:
 - **No free rollbacks** — before any local mutation, a bounded prefix of the peer's
   branch is fetched and **validated statelessly** (id continuity, hash chaining from the
   fork point, per-block PoW, and verified work strictly above ours). A peer that merely
-  *claims* huge work therefore costs a bounded download, never a pop/restore cycle.
+  *claims* huge work therefore costs a bounded download, never a pop/restore cycle. The fork
+  point is checked too, not taken on the peer's word: a peer whose first header above the claimed
+  fork is our own header at that height lied to the locator and is refused before any pop.
 - **One work metric, base-only** — every gate ranks branches by *own-block* PoW
   (`Σ 2^difficulty`, no uncle term), consistently: the "should I even look?" prefilter
   and the "should I adopt?" decision use the same quantity. Counting a header's *claimed*
@@ -274,24 +291,23 @@ Synchronisation is hardened against hostile peers:
 
 ---
 
-## 4. Corrected consensus bugs (from the C++ audit)
+## 4. Consensus failure modes closed by design
 
-Rhizome does not reproduce the following, each confirmed against the Pandanite source,
-`pandanite-core`, and the upstream issues/PRs. Three real incidents are fossilised in
-the repo (`invalid.json`, `blacklist.txt`, `bannedHashes`, the hard-coded difficulty
-hack), evidence of bugs exploited in production.
+Rhizome is built so that none of the following can occur. Each is a known failure mode of
+earlier proof-of-work node implementations, and several have caused real inflation,
+chain splits or denial-of-service incidents in production.
 
-| # | Bug (C++) | Rhizome |
+| # | Failure mode | Rhizome |
 |---|---|---|
-| 4.1 | **Ledger `uint64` underflow → inflation.** `withdraw` did `value -= amt` with no `value >= amt` check (the `invalid.json` incident: `BALANCE_TOO_LOW` transactions accepted network-wide). | Checked arithmetic in the ledger itself; underflow **and** overflow rejected with full rollback. |
-| 4.2 | **Floating-point mining reward → cross-implementation fork.** Reward computed by successive `*= 2.0/3.0` then truncated, compared by strict equality — any rounding drift splits the chain. | Integer-only reward table by height; never recomputed in floating point. |
-| 4.3 | **Non-deterministic difficulty, stale after reorg.** After `popBlock`, difficulty was recomputed only when `numBlocks % LOOKBACK == 0` — otherwise kept the popped chain's value (origin of the hard-coded 536100–536200 hack). | Difficulty is a pure deterministic function of prior headers, recomputed after every add **and** pop, never read from a stored field. |
-| 4.4 | **Merkle sort mutates the block.** `setItems` sorted the caller's vector by reference during validation, so transaction order was not committed by PoW; odd leaf counts were structurally wrong (#29). | Order-preserving Merkle on a copy; order committed in the block hash (§3.6). |
-| 4.5 | **Incomplete block hash.** Preimage omitted `id` and `numTransactions`, and the PoW algorithm was chosen from an uncommitted `id`. | Full-header preimage (§3.1); single algorithm from genesis, no uncommitted switch. |
-| 4.6 | **Weak anti-replay.** `hashContents` had no account nonce and no chain-id; the anti-replay key included the signature, so Ed25519 malleability (#37) allowed double execution. | Transactions identified by the **signature-free** content hash; **account nonce + chain-id** in the signed preimage. |
-| 4.7 | **Weak time validation.** "Future" bounded by a Sybil-manipulable network-median time; median-time-past over only 10 blocks (miners pushed future timestamps to reject honest blocks, #19/#22). | Future bounded by the **local clock**; wider MTP window; single algorithm; documented. |
-| 4.8 | **Missing chain-linking (historical bug #2).** `lastBlockHash` was long unchecked → massive forks toward block ~7400. | `lastBlockHash` and expected `id` validated from block 2, before any execution; covered by a two-node fork test. |
-| 4.9 | **Deadlock + unlocked shared state.** Opposed lock orders (mempool↔blockchain) deadlocked; getters read `BigInt` work without a lock (torn reads). Half of Pandanite's merged PRs were lock/segfault patches. | Chain state behind a single lock order; no unsynchronised getter over mutated state. |
+| 4.1 | **Ledger `uint64` underflow → inflation.** A `withdraw` that does `value -= amt` with no `value >= amt` check accepts transactions the sender cannot afford, network-wide. | Checked arithmetic in the ledger itself; underflow **and** overflow rejected with full rollback. |
+| 4.2 | **Floating-point mining reward → cross-implementation fork.** A reward computed by successive `*= 2.0/3.0` then truncated, compared by strict equality — any rounding drift splits the chain. | Integer-only reward table by height; never recomputed in floating point. |
+| 4.3 | **Non-deterministic difficulty, stale after reorg.** After a pop, difficulty is recomputed only when `numBlocks % LOOKBACK == 0` — otherwise it keeps the popped chain's value (which in turn invites hard-coded per-height exceptions). | Difficulty is a pure deterministic function of prior headers, recomputed after every add **and** pop, never read from a stored field. |
+| 4.4 | **Merkle sort mutates the block.** Sorting the caller's transaction list in place during validation means transaction order is not committed by PoW; odd leaf counts are also easy to get structurally wrong. | Order-preserving Merkle on a copy; order committed in the block hash (§3.6). |
+| 4.5 | **Incomplete block hash.** A preimage that omits `id` and `numTransactions`, with the PoW algorithm chosen from an uncommitted `id`. | Full-header preimage (§3.1); single algorithm from genesis, no uncommitted switch. |
+| 4.6 | **Weak anti-replay.** A content hash with no account nonce and no chain-id, and an anti-replay key that includes the signature, so Ed25519 malleability allows double execution. | Transactions identified by the **signature-free** content hash; **account nonce + chain-id** in the signed preimage. |
+| 4.7 | **Weak time validation.** "Future" bounded by a Sybil-manipulable network-median time; median-time-past over only 10 blocks (miners can push future timestamps to reject honest blocks). | Future bounded by the **local clock**; wider MTP window; single algorithm; documented. |
+| 4.8 | **Missing chain-linking.** `lastBlockHash` left unchecked over the early blocks → massive forks. | `lastBlockHash` and expected `id` validated from block 2, before any execution; covered by a two-node fork test. |
+| 4.9 | **Deadlock + unlocked shared state.** Opposed lock orders (mempool↔blockchain) deadlock; getters read `BigInt` work without a lock (torn reads). Lock-ordering and memory-safety patches dominate the fix history of such nodes. | Chain state behind a single lock order; no unsynchronised getter over mutated state. |
 | 4.10 | **Unbounded network inputs (DoS).** Trusted `numTransactions` with no bound (heap over-read/OOM); handlers without `return` after `end()` disabled range/rate guards (`/sync` amplification); remote divide-by-zero; unbounded Pufferfish cache; costly PoW computed before cheap checks. | Bounded bodies and response sizes; range endpoints hard-bounded before work; per-client rate limiting; PoW checked last; bounded caches (§5, §7). |
 
 ---
@@ -305,7 +321,7 @@ A transaction commits, in its signed preimage, to the `chainId` **and** a per-se
 prevents replay and ordering ambiguity within a network. A transaction's identity for
 deduplication is its **signature-free content hash** — immune to Ed25519 malleability.
 
-Amounts and fees are integers (base units, scale 10 000 → "PDN"). They are conceptually
+Amounts and fees are integers (base units, scale 10 000 → "RHZ"). They are conceptually
 **unsigned**: any negative amount or fee is rejected, because a negative withdrawal
 would mint money for the sender and a negative deposit would drive the recipient's
 balance below zero.
@@ -331,8 +347,8 @@ The `Executor` validates then applies a block's transactions:
    address, is not a duplicate (in-block or already executed), and has amount/fee ≥ 0.
 2. **Application pass** (transactional): balances go through a **checked-arithmetic**
    ledger. Insufficient balance (underflow) and 64-bit overflow are both rejected
-   cleanly with **full rollback** — the C++ node's unchecked `uint64` arithmetic is what
-   inflated balances in the `invalid.json` incident.
+   cleanly with **full rollback** — unchecked `uint64` arithmetic is how a
+   careless ledger lets a withdrawal below zero wrap around and inflate balances.
 
 Money is conserved: each transaction is debited then credited, and the coinbase is
 pinned to the height's reward.
@@ -342,15 +358,15 @@ pinned to the height's reward.
 **The supply-targeted logarithmic curve.** The block subsidy is a function of the chain's own
 header-committed circulating supply and of the chain's height: `R(S, h) = c · ln(S*(h)/S)`,
 evaluated in integer-only arithmetic so independent implementations cannot disagree and fork the
-chain (the fix for Pandanite's `double`-based reward). `S*(h)` is the supply target — a function of
+chain (the fix for a `double`-based reward). `S*(h)` is the supply target — a function of
 height alone (below), pinned at its peak `S*_peak` (mainnet: `2 997 924 580 000` base units —
-299 792 458 PDN, the speed of light in km/s as an exact SI integer) until the scheduled decay
+299 792 458 RHZ, the speed of light in km/s as an exact SI integer) until the scheduled decay
 starts; `c` is a calibration coefficient fixing the convergence timescale. As circulating supply
 `S` rises toward `S*(h)` the reward falls logarithmically and reaches exactly zero once
 `⌊c · ln(S*(h)/S)⌋` truncates to `0`; above it the raw value mirrors negative and the clamp (below)
 pays the floor instead — supply asymptotes rather than being forbidden to exceed the target.
 
-This corrects a second Pandanite-class risk beyond floating point: a purely height-based decay
+This corrects a second common risk beyond floating point: a purely height-based decay
 schedule is blind to the chain's actual monetary state — a schedule tuned for one launch
 allocation keeps minting on the same clock even if the real circulating supply ends up far from
 what the schedule assumed. A supply-targeted rule self-corrects: it always measures distance from
@@ -463,22 +479,22 @@ it inactive exercises the retained geometric rule below and keeps the existing t
 baseline deterministic.
 
 **Calibration record (mainnet).** Calibrated for a `τ ≈ 20`-year convergence timescale against
-the provisional genesis supply `S₀ = 1 000 000 000 000` base units (100M PDN, feature 02):
+the provisional genesis supply `S₀ = 1 000 000 000 000` base units (100M RHZ, feature 02):
 
 | Quantity | Value |
 |---|---|
-| Peak supply target `S*_peak` | `2 997 924 580 000` base units (299 792 458 PDN) |
+| Peak supply target `S*_peak` | `2 997 924 580 000` base units (299 792 458 RHZ) |
 | Coefficient `c` | `23 750` base units |
 | Table steps `N` | `256` |
 | Relaxation time `τ_blocks = S*/c` | `126 228 403` blocks ≈ 20.0003 years |
-| Decay schedule | start `H_d = 126 144 000` (20 years at 5 s, one relaxation time `τ`); epoch `E = 1 576 800` blocks (one quarter); ratio `799/800` = **0.4991 %/year**; floor `S*_floor = 1 498 962 290 000` = `S*/2` (149 896 229 PDN) |
+| Decay schedule | start `H_d = 126 144 000` (20 years at 5 s, one relaxation time `τ`); epoch `E = 1 576 800` blocks (one quarter); ratio `799/800` = **0.4991 %/year**; floor `S*_floor = 1 498 962 290 000` = `S*/2` (149 896 229 RHZ) |
 | Epochs to floor / arrival | `E_f = 555` (measured by the normative iteration; the closed form's 554 is the documented off-by-one), `H_f = 1 001 268 000` — 138.8 years after decay starts |
 | Per-epoch subsidy reduction `D` | `30` base units (`⌈c · ln(800/799)⌉ = ⌈29.7⌉`) — the maximum amount one completed epoch can reduce the subsidy by at a fixed supply; measured worst case at this calibration is exactly `30`, at `S₀` |
-| Burn needed for the supply to track the target | ≈`2 003 538` PDN/year — the target's fall (`≈1 498 962`) PLUS the floor's own tail issuance (`504 576`), because a record that omitted the floor's minting would understate the required flow. At feature 08's shipped 50 % burn share that is ≈4.0M PDN/year of fee flow — **not met at launch** and not met for a long time; the burn rule itself is normative below, but it is inert until the chain carries real economic traffic |
-| Launch reward `R₀ = c · ln(S*/S₀)` | `26 075` base units ≈ 2.6075 PDN/block — ≈6.1% below the geometric schedule's 2.7777 PDN/block launch reward, inside the 10% least-surprise band (SC-004) |
-| Miner revenue floor `R_min` | `800` base units (0.08 PDN) ≈ `R₀/32.6` — from the low-subsidy security analysis (feature 05): rewriting the `maxReorgDepth = 120`-block finality window at `minDifficulty = 16` costs `120 × 2^16 = 7 864 320` hashes, so under feature 03's zero clamp the subsidy reaching the truncation band collapses honest hashrate's revenue reason to zero exactly when the chain carries the most value. The floor keeps the protocol-guaranteed security budget `≥ 800` base units/block (≈ 1 382 PDN/day) forever. Crossover at `S ≈ 0.9669 × S*` (`ln(S*/S) = R_min/c ≈ 0.0337`); from there on the schedule is a flat `R_min` |
-| Tail emission (consequence, deliberate) | Under the floor issuance never terminates: supply crosses `S*` and keeps growing until feature 08's burn counterbalances it. An **uncle-free** block mints exactly `R_min` ≈ 504 576 PDN/year ≈ **0.168 % of `S*` per year**; that is the floor of the rate, not a cap. Uncle and nephew rewards derive from the floored base (§3.6), so a block carrying the maximum `maxUnclesPerBlock = 2` uncles at zero difficulty deficit mints `R_min · (1 + 2 · (1/2 + 1/32)) = 2.0625 · R_min`, and the tail rate is bounded by **0.347 % of `S*` per year** in the worst case. Below `S*` this uncle contribution was always part of issuance; what the floor changes is that it no longer vanishes above `S*` (feature 03's zero clamp made every term zero there). The cap becomes a soft attractor supply slowly drifts above — permanent, rate-bounded security funding in exchange (research.md Decision 3/5) |
-| Terminal supply (raw curve only) | `S* − 127 289 756` base units (≈ `S* −` 12 729 PDN) — the first supply at which `⌊c · ln(S*/S)⌋` truncates to exactly `0`; found by exhaustive search over the generated table, not a closed form (the continuous first-order estimate `S*(1 − e^(−1/c))` only approximates it). Under the floor this is a property of `raw()` alone and no longer a supply the chain stops at: the *minted* reward is `R_min` long before this point (from the crossover above) and stays there. |
+| Burn needed for the supply to track the target | ≈`2 003 538` RHZ/year — the target's fall (`≈1 498 962`) PLUS the floor's own tail issuance (`504 576`), because a record that omitted the floor's minting would understate the required flow. At feature 08's shipped 50 % burn share that is ≈4.0M RHZ/year of fee flow — **not met at launch** and not met for a long time; the burn rule itself is normative below, but it is inert until the chain carries real economic traffic |
+| Launch reward `R₀ = c · ln(S*/S₀)` | `26 075` base units ≈ 2.6075 RHZ/block — ≈6.1% below the geometric schedule's 2.7777 RHZ/block launch reward, inside the 10% least-surprise band (SC-004) |
+| Miner revenue floor `R_min` | `800` base units (0.08 RHZ) ≈ `R₀/32.6` — from the low-subsidy security analysis (feature 05): rewriting the `maxReorgDepth = 120`-block finality window at `minDifficulty = 16` costs `120 × 2^16 = 7 864 320` hashes, so under feature 03's zero clamp the subsidy reaching the truncation band collapses honest hashrate's revenue reason to zero exactly when the chain carries the most value. The floor keeps the protocol-guaranteed security budget `≥ 800` base units/block (≈ 1 382 RHZ/day) forever. Crossover at `S ≈ 0.9669 × S*` (`ln(S*/S) = R_min/c ≈ 0.0337`); from there on the schedule is a flat `R_min` |
+| Tail emission (consequence, deliberate) | Under the floor issuance never terminates: supply crosses `S*` and keeps growing until feature 08's burn counterbalances it. An **uncle-free** block mints exactly `R_min` ≈ 504 576 RHZ/year ≈ **0.168 % of `S*` per year**; that is the floor of the rate, not a cap. Uncle and nephew rewards derive from the floored base (§3.6), so a block carrying the maximum `maxUnclesPerBlock = 2` uncles at zero difficulty deficit mints `R_min · (1 + 2 · (1/2 + 1/32)) = 2.0625 · R_min`, and the tail rate is bounded by **0.347 % of `S*` per year** in the worst case. Below `S*` this uncle contribution was always part of issuance; what the floor changes is that it no longer vanishes above `S*` (feature 03's zero clamp made every term zero there). The cap becomes a soft attractor supply slowly drifts above — permanent, rate-bounded security funding in exchange (research.md Decision 3/5) |
+| Terminal supply (raw curve only) | `S* − 127 289 756` base units (≈ `S* −` 12 729 RHZ) — the first supply at which `⌊c · ln(S*/S)⌋` truncates to exactly `0`; found by exhaustive search over the generated table, not a closed form (the continuous first-order estimate `S*(1 − e^(−1/c))` only approximates it). Under the floor this is a property of `raw()` alone and no longer a supply the chain stops at: the *minted* reward is `R_min` long before this point (from the crossover above) and stays there. |
 | Reorg continuity — two separately named bounds | Two chain tips whose committed supply diverged within a 120-block reorg window (the maximum reorg depth, §3.7) mint rewards that differ by at most the SUM of two independently published terms, stated separately so neither is mistaken for the other: **(1) the curve's interpolation term — ≤ 1 base unit** (the continuous first-order estimate `(c/S₀) · ΔS` is negligible, but two evaluations landing in different interpolation segments each carry independent floor rounding, which can compound to exactly one base unit — never more, exhaustively verified — even where the continuous estimate rounds to zero); and **(2) the per-epoch decay term — ≤ `D = 30` base units**, the headroom a reorg window that spans a decay-epoch boundary can contribute. Note `≤`, not `<`, in both: the proven bounds are inclusive |
 
 `N = 256` uniform steps keep interpolation fidelity comfortably under one base unit across the
@@ -513,9 +529,11 @@ destroys `burned(h) = min(⌊pool(B) × βₙ/β_d⌋, debt(h))` base units, whe
 
 - **pool(B)** is every base unit the block credits the block miner that was **not freshly
   minted** — declared transfer, box and token fees, contract gas revenue (`gasUsed × gasPrice`,
-  charged on revert too), and box storage rent — accumulated at the credit sites in application
-  order, identical on every node. Excluded by construction: the coinbase subsidy, uncle and
-  nephew rewards, box released value (including the `BOX_COLLECT` collector's credit), contract
+  charged on revert too), and box storage rent — the rent a `BOX_COLLECT` charges included, paid
+  to the miner whichever recipient the collect names — accumulated at the credit sites in
+  application order, identical on every node. Excluded by construction: the coinbase subsidy,
+  uncle and nephew rewards, box released value (the remainder of an abandoned box credited to
+  the `BOX_COLLECT` collector, never its rent), contract
   native payouts, and a successful call's attached value. The pool is never persisted, never
   published, never in the state root.
 - **βₙ/β_d** is a pinned per-network fraction — mainnet `1/2`; guards `0 ≤ βₙ < β_d` refuse a
@@ -552,9 +570,10 @@ burn of ΔS at `≤ ΔS`, so an attacker with hashrate share α recovers at most
 less than it cost for every α < 1.
 
 **Honest bound: a soft attractor, not a peg.** Nothing forces supply to track the falling
-target. At the shipped calibration supply must fall ≈`2 003 538` PDN/year to track `S*(h)`; at
-`β = 1/2` that requires ≈`4 007 076` PDN/year of fee, gas and rent flow (≈`10 977` PDN/day)
-against a launch subsidy of ≈`45 100` PDN/day — the burn is inert until the chain carries real
+target. At the shipped calibration supply must fall ≈`2 003 538` RHZ/year to track `S*(h)`; at
+`β = 1/2` that requires ≈`4 007 076` RHZ/year of burn-pool flow (≈`10 977` RHZ/day): fees,
+contract gas revenue and box rent, collected rent included. That is a requirement, not a measured
+flow; against a launch subsidy of ≈`45 100` RHZ/day the burn is inert until the chain carries real
 economic traffic, and converges only once fee flow is a meaningful fraction of the subsidy. The
 target is a soft attractor the mechanism pushes supply toward, never a cap and never a peg.
 
@@ -562,24 +581,24 @@ target is a soft attractor the mechanism pushes supply toward, never a cap and n
 height, and permanently on a profile that never schedules one (testnet), the subsidy decays
 geometrically (×2/3) once per epoch, in integer arithmetic, so issuance stays bounded and
 deterministic. Total issuance is
-the geometric series `epochBlocks × initialReward × 3 ≈ 100M PDN`.
+the geometric series `epochBlocks × initialReward × 3 ≈ 100M RHZ`.
 
 The decay epoch is denominated in *blocks*, so its real-time length depends on the block rate.
-Pandanite's 666 666-block epoch spans about 1.9 years at 90 s/block — but only **38 days at
-5 s/block**. Left unchanged, the whole subsidy would drain in a few years, with the first epoch
+A 666 666-block epoch, tuned for a 90 s block, spans about 1.9 years — but only **38 days at
+5 s/block**. Left unscaled, the whole subsidy would drain in a few years, with the first epoch
 alone (a third of all coins) emitted in ~5 weeks — a launch-fairness and mining-incentive
 collapse, even though the *total* supply is unaffected. Rhizome therefore rescales both knobs by
 the cadence ratio (×18 = 90/5) so the **real-time schedule is preserved** regardless of block
 rate:
 
-| | Original (90 s) | Naïve at 5 s | **Rhizome (5 s)** |
+| | Reference (90 s) | Naïve at 5 s | **Rhizome (5 s)** |
 |---|---|---|---|
 | `rewardEpochBlocks` | 666 666 | 666 666 | **~12 000 000** |
-| `initialReward` | 50 PDN | 50 PDN | **2.7777 PDN** |
+| `initialReward` | 50 RHZ | 50 RHZ | **2.7777 RHZ** |
 | Epoch in real time | ~1.9 yr | 38 days | **~1.9 yr** |
 | Subsidy dry-up | ~decades | ~few years | **~decades** |
-| Emission at launch | 48 000 PDN/day | 864 000 PDN/day | **48 000 PDN/day** |
-| Total issuance | ~100M PDN | ~100M PDN | **~100M PDN** |
+| Emission at launch | 48 000 RHZ/day | 864 000 RHZ/day | **48 000 RHZ/day** |
+| Total issuance | ~100M RHZ | ~100M RHZ | **~100M RHZ** |
 
 Per-block rewards are small because there are 17 280 blocks per day; daily and total
 emission match the intended economics.
@@ -587,7 +606,7 @@ emission match the intended economics.
 **Fees and mempool policy.** Fees are consensus-*optional* — a block may include a zero-fee
 transaction and still be valid — but relaying and block-building enforce a mempool policy that
 keeps spam expensive. On mainnet every admitted transaction must promise the miner at least
-`minFee` (10 base units = 0.001 PDN; for a contract `CALL` the declared gas budget
+`minFee` (10 base units = 0.001 RHZ; for a contract `CALL` the declared gas budget
 `gasLimit × gasPrice` counts toward the floor), while testnet sets `minFee = 0` so local devnets
 transact with unfunded fees. The block builder then fills a block **greedily by miner revenue** —
 fronting each sender's ready nonce run, with deterministic tie-breaks — rather than in raw
@@ -663,9 +682,13 @@ via the `fromHeight` cursor — push for liveness, cursor for correctness.
 and every host call is charged on top, so a contract that loops forever is aborted
 deterministically at the same step on every node rather than hanging one. Out-of-gas is a
 clean, identical failure everywhere. Every call — and every read-only dry run — also pays an
-intrinsic `CALL_BASE` before dispatch, so a call that fails *before* metering begins (an unknown
-contract, or a gas limit too small to run a single instruction) still costs the validator that
-runs it and can never be a free, repeatable load.
+intrinsic `CALL_BASE + input bytes × PER_BYTE` before dispatch (500 plus one per input byte), so a
+call that fails *before* metering begins (an unknown contract, or a gas limit too small to run a
+single instruction) still costs the validator that runs it and can never be a free, repeatable
+load, and a call that reverts at once still pays for the input bytes it made every node carry: the
+mempool ranks a call by its gas price per byte, and the block pays the miner `gasUsed × gasPrice`,
+so a call pays at least `gasPrice × (500 + input bytes)` however it ends. A gas limit below that
+intrinsic cost fails as out of gas, consuming the whole limit and changing no state.
 
 **Deploy and call.** A `DEPLOY` installs code at a deterministic address —
 `SHA-256(deployer ‖ nonce)[:25]`, so addresses are predictable and collision-free. A
@@ -728,9 +751,9 @@ paid by the ordinary fee):
 
 - `BOX_CREATE` locks `value` into a new box at the derived id. The value **leaves the
   ledger** into the box (the chain's total money is now account balances *plus* box values).
-- `BOX_UPDATE` (owner only) replaces the registers, optionally tops up the value, and resets
-  the rent clock — but re-arming it first pays the rent accrued since it was last set (below),
-  so touching a box keeps it alive at a real cost, never for free.
+- `BOX_UPDATE` (owner only) replaces the registers, optionally tops up the value, and
+  settles the rent accrued so far first (below), advancing the rent clock by the periods paid
+  — so touching a box keeps it alive at a real cost, never for free.
 - `BOX_SPEND` (owner only) destroys the box and returns its value to the owner, less any
   accrued rent (capped at what the box holds).
 - `BOX_COLLECT` charges storage rent (below).
@@ -740,26 +763,31 @@ costs in proportion to the state it occupies from the moment of creation — ess
 the writers are programs. The locked value is a **refundable deposit**, returned on spend,
 not a fee.
 
-**Storage rent.** Rent accrues at `storageFeeFactor × size` for every **full
-`storagePeriodBlocks` period** elapsed since the box's rent clock was last set, and is charged
-out of the box's locked value **to the block miner** — never back to the owner — on **every**
-operation that touches the box (`BOX_UPDATE`, `BOX_SPEND` and the permissionless `BOX_COLLECT`),
-each settling all periods accrued so far. This closes two loopholes: an active owner resetting
-the clock for free with one zero-value update per period (storing state permanently for
-nothing), and a deeply overdue box shedding its debt one period at a time. After
-`storagePeriodBlocks` a box becomes collectable: a collect recreates it with reduced value, its
-registers, owner and id preserved and its rent clock reset. If the charge would drop the value
-below the dust floor, the whole box is collected and destroyed instead: **abandoned state is
-garbage-collected economically**, and the collected rent gives miners a revenue stream that
-outlives the block subsidy. A box funded at the minimum is recycled after roughly one storage
-period. Rent collection is an *opportunity*, never an obligation; a block without it is valid.
+**Storage rent.** Rent accrues at `storageFeeFactor × size` for every **full `storagePeriodBlocks`
+period** elapsed since the box's rent clock, and is charged out of the box's locked value **to the
+block miner** — never back to the owner — on **every** operation that touches the box (`BOX_UPDATE`,
+`BOX_SPEND` and the permissionless `BOX_COLLECT`), each settling all periods accrued so far. The
+clock advances by the **whole periods paid** (`rentPaidHeight += ⌊elapsed / period⌋ × period`),
+never to the current height: the part of a period already served is carried, not forgiven. This
+closes three loopholes: an active owner touching the box for free with one zero-value update per
+period (storing state permanently for nothing), an update one block short of every period that
+charges nothing yet would reset the clock and keep the box uncollectable forever, and a deeply
+overdue box shedding its debt one period at a time. After `storagePeriodBlocks` a box becomes
+collectable: a collect recreates it with reduced value, its registers, owner and id preserved and
+its rent clock advanced by the periods charged. If the charge would drop the value below the dust
+floor, the whole box is collected and destroyed instead: **abandoned state is garbage-collected
+economically**, and the collected rent gives miners a revenue stream that outlives the block
+subsidy. A box funded at the minimum is recycled after roughly one storage period. Rent collection
+is an *opportunity*, never an obligation; a block without it is valid.
 
 `BOX_COLLECT` is **unsigned and self-authorized**, like the coinbase: the block producer
 mints it, crediting the rent to the miner, so no private key is needed to run the
-collector. It is bounded per block (`maxBoxCollectsPerBlock`) and drawn from a
-rent-ordered **expiry index**, so selecting collectable boxes is O(1) per box rather than a
-scan. Because a collect only ever touches an already-expired box and credits a named
-recipient, an unsigned, permissionless collect can neither steal nor forge.
+collector. The rent goes to the block miner whichever recipient the collect names, so it is
+pooled for the burn (§5.3) like the rent of an update or a spend. It is bounded per block
+(`maxBoxCollectsPerBlock`) and drawn from a rent-ordered **expiry index**, so selecting
+collectable boxes is O(1) per box rather than a scan. Because a collect only ever touches an
+already-expired box and credits the miner, plus at most the remainder of an abandoned box to a
+named recipient, an unsigned, permissionless collect can neither steal nor forge.
 
 **Data inputs.** A contract reads any box through a `box_read(id)` host call — the box is
 **not consumed** (Ergo's data-input idea) and reads see boxes written earlier in the same
@@ -804,7 +832,7 @@ cells, not multi-input/output UTXOs.
 **The asset.** A token has a **unique 32-byte id** = `SHA-256(minter ‖ nonce ‖ "rztoken")`
 (unforgeable and non-repeating, like a box id or contract address), a minter, a symbol and
 name, decimals, and a current total supply. Balances are a per-`(token, address)` map held
-alongside the native PDN ledger — not inside boxes.
+alongside the native RHZ ledger — not inside boxes.
 
 **Lifecycle.** Three deterministic transaction kinds, gas-free, paid by the ordinary fee:
 
@@ -816,7 +844,7 @@ alongside the native PDN ledger — not inside boxes.
   sender's token balance.
 - `TOKEN_BURN` destroys the sender's tokens, reducing total supply.
 
-A token op moves **no PDN** — the token amount lives in the payload and the PDN `amount`
+A token op moves **no RHZ** — the token amount lives in the payload and the RHZ `amount`
 field must be zero; only the fee moves, to the miner. Balances live in the token store with
 a **persisted per-block undo journal**, so a reorg reverses token state (and the fee)
 exactly, atomically with the block — the same guarantee boxes and contracts get. Minter and
@@ -983,10 +1011,10 @@ cannot be passive. Implementation security remains the nearer risk, and takes pr
 
 ### 6.1 Transport and protocol
 
-**HTTP** transport (parity with Pandanite, simpler to reason about, native-friendly),
+**HTTP** transport (simple to reason about, native-friendly),
 with synchronisation running on its own thread in blocking I/O off the event loop. HTTP
 is the right fit for request/response, cache-friendly, observable node APIs; the ActiveJ
-RPC forks that were tried upstream were non-functional and depended on runtime codegen.
+RPC forks that were tried were non-functional and depended on runtime codegen.
 
 - **Active gossip** — accepted blocks and transactions are re-broadcast to peers; loops
   terminate because a peer that already has an item rejects it.
@@ -1000,7 +1028,7 @@ RPC forks that were tried upstream were non-functional and depended on runtime c
   the single admission choke point: a banned host cannot be reintroduced via config,
   `/add_peer`, or PEX.
 - **Rate and size limits** — each client is limited by a fixed window (bounded client
-  table, fixing the Pandanite #52 memory leak), each POST body is capped, and the sync
+  table, so a flood of distinct clients cannot leak memory), each POST body is capped, and the sync
   client **bounds peer response sizes** (a giant `/total_work` string would be an
   O(n²) BigInteger-parse CPU DoS).
 - **Headers-first sync** — initial synchronisation validates the header chain before
@@ -1113,6 +1141,15 @@ Difficulty, median-time, uncle work and vote tallies now read only `headerAt(h)`
 nonces — the one piece of derived state at transaction granularity — are **persisted** in a
 `nonces` column family, advanced in lockstep with the chain and watermarked by height, so a
 restart rebuilds derived state in `O(headers)` and never re-reads a body (§6.5).
+
+**Synchronise before serving.** A fresh or long-offline node sits at a tip where proof of work is
+cheap, and `maxReorgDepth + 1` blocks pushed onto it before it has compared notes with anyone would
+make the honest chain fork past its finality window for good. A node with configured peers therefore
+takes no pushed block and mines nothing until its first sync round has reached one of them and caught
+up to it, and ranks those seeds by validated header work rather than claimed work. The protection
+needs one honest, reachable seed: if every configured seed is hostile or silent the capture stays
+possible, and recovering a node that was captured is a separate piece of work (networking P-11,
+adversarial REORG-16/19/20 for the bounds and the residual).
 
 **Pruned nodes.** With the body dependency gone, a node configured with `RHIZOME_PRUNE=N`
 keeps only the most recent `N` block bodies (plus genesis, all headers, and the transaction
@@ -1260,9 +1297,16 @@ sit above the per-IP rate limiter, each shedding with HTTP 429 before doing the 
 bounding submit-triggered PoW hashes, one bounding `/call_readonly` VM gas, one bounding the
 explorer reads that decode blocks under the lock. **Transaction layer:** a per-sender cap
 plus eviction of *fully-parked* (nonce-gapped, never-minable) transactions in favour of ready
-or higher-fee ones — and that eviction runs only *after* the newcomer's signature verifies, so
+or higher-rate ones; a full pool also displaces its cheapest live run tails, per serialized byte,
+for a newcomer that strictly outbids them, while a gapped newcomer displaces no live transaction
+(POOL-13). That eviction runs only *after* the newcomer's signature verifies, so
 it is never a free unauthenticated lever — so the pool cannot be cheaply and permanently stuffed
-to censor honest traffic. **Consensus VM work** is bounded by a **block gas ceiling**: a
+to censor honest traffic. The pool is bounded in **bytes** as well as in transactions, since a
+count alone let 128 KiB payloads fill the heap: 64 MiB in all, 2 MiB per sender, and a quarter of
+the whole for parked (nonce-gapped) bytes, a live sender's gapped tail included, all refused
+before any eviction so a refusal never costs a victim its slot. Each box and token payload is also
+size-checked at pool admission by its kind (`BOX_PAYLOAD_INVALID`, `TOKEN_PAYLOAD_INVALID`): pool
+policy, refusing only the lengths the processors always soft-revert. **Consensus VM work** is bounded by a **block gas ceiling**: a
 contract transaction's `gasLimit` is otherwise limited only by affordability, and at
 `gasPrice = 0` (valid at consensus — the min-fee floor is a mempool-only policy) a free call
 can name an arbitrary limit, so a miner could put a `loop … br 0` call with a 10¹¹ limit in a
@@ -1274,9 +1318,14 @@ checked in `executeBlock`'s cheap structural pass **before any instruction runs*
 read-only VM gas cap that already bounded `/call_readonly`. **Storage** growth is gas-priced
 and reorg-reversible via the persistent undo journal. **Request path:** `/add_transaction` is
 metered by the same per-IP cost and aggregate-admission gate as `/submit`, charged *before* the
-body is decoded, and a read/write inactivity timeout closes a slow-loris client that trickles a
-request or drains a response byte by byte — so neither a flood of cheap submissions nor a pool of
-stalled sockets can occupy the single event-loop thread.
+body is decoded. A read/write inactivity timeout closes a client that drains a response byte by
+byte, and every request body has a total deadline from the start of its read (10 s, 20 s for the JSON
+transaction form, 30 s for `/submit`): a body still incomplete at the deadline is answered 408 and
+its connection dropped, so a trickle that never trips the inactivity timer still ends. Refused bodies
+are dropped with their connection too, and all bodies share one 64 MiB in-flight budget, past which a
+body is answered 429 before it is read. So neither a flood of cheap submissions, nor a pool of
+stalled sockets or trickled bodies, can occupy the single event-loop thread or pin unbounded memory
+(`docs/node-api/spec.md` A-7).
 
 ### 7.4 Network
 
@@ -1419,13 +1468,12 @@ OOM fork), and **persisted the contract and box receipts** so a reorg after a re
 cleanly instead of crashing mid-rollback. It made the persistence layer crash-atomic — `WriteBatch`
 commits for each store's mutations and undo journal, fsynced height-advancing writes, double-apply
 journal guards — bounded the vote field at consensus, and hardened the network path (a wall-clock
-deadline over a whole peer exchange, closing a slow-drip liveness drain; a bounded PEX pool;
+deadline over each scalar and bounded peer read, and an idle-plus-minimum-rate bound on `/sync`, closing slow-drip liveness drains; a bounded PEX pool;
 admission-time DNS verdicts off the request path; per-subnet admission accounting; a fail-closed
 ban list; 6to4/Teredo SSRF rejection; a 64 MiB aggregate cap per sync window) and the API, crypto
 and wallet (optional `RHIZOME_BIND_ADDRESS`/`RHIZOME_API_TOKEN`, per-client scan-registry caps with
 LRU eviction, a `Host` allowlist on reads, Ed25519 small-order/non-canonical key rejection,
-`--expect-chain-id` confirmation against a malicious chain swap, and domain-separated message
-signing). Node shutdown now closes the HTTP listener first and closes the stores under the engine
+`--expect-chain-id` confirmation against a malicious chain swap). Node shutdown now closes the HTTP listener first and closes the stores under the engine
 lock, because the newly fsynced writes had widened a close-time race that could abort the JVM.
 
 An **eleventh** pass tightened economics and the last VM fork surface. It rejected the entire
@@ -1434,10 +1482,10 @@ An **eleventh** pass tightened economics and the last VM fork surface. It reject
 every touch — `BOX_UPDATE`, `BOX_SPEND` and `BOX_COLLECT` — closing the free-re-arm loophole (§5.5).
 It **floored** the votable `storageFeeFactor` and `minValuePerByte` at 1 (§5.8), since a majority
 could otherwise vote permanent state free, and gave the mempool a **fee market**: a mainnet `minFee`
-of 0.001 PDN (testnet 0, contract gas budgets counting toward the floor) with greedy
+of 0.001 RHZ (testnet 0, contract gas budgets counting toward the floor) with greedy
 revenue-ordered block selection (§5.3). The request path gained a pre-decode admission gate on
 `/add_transaction` symmetric to `/submit` and a read/write inactivity timeout against slow-loris
-trickle (§7.3); the wallet enforces the recipient-address checksum on sends (with `--force` to
+trickle (§7.3, later bounded by a total per-body deadline and an in-flight budget, A-7); the wallet enforces the recipient-address checksum on sends (with `--force` to
 override); and `close()` waits out the network scheduler rather than closing a store under it (a
 RocksDB use-after-free that had been aborting the JVM in integration tests).
 
@@ -1445,7 +1493,7 @@ RocksDB use-after-free that had been aborting the JVM in integration tests).
 
 ## 8. Snapshot seeding
 
-Mainnet's genesis is an **explicit, pinned allocation**, not a Pandanite ledger import. Each
+Mainnet's genesis is an **explicit, pinned allocation**. Each
 network profile carries a fixed genesis supply `S₀` (`NetworkParameters.genesisSupply`, a
 consensus constant like `chainId` — never miner-voted, never environment-configured, never
 derived from the snapshot) which genesis construction checks exactly against the loaded
@@ -1456,11 +1504,11 @@ is built, so no call site can drift from another.
 
 Mainnet pins `S₀` **non-zero**, because the planned logarithmic emission curve (a future
 feature) is undefined at `S₀ = 0`. It ships a checked-in, classpath-loaded allocation artifact
-(`genesis/rhizome-mainnet.json`, existing `LedgerSnapshot` JSON format) as its default boot
-input — no `RHIZOME_SNAPSHOT` override required — recomputable and auditable by anyone from the
+(`genesis/rhizome-mainnet.json`, existing `LedgerSnapshot` JSON format) as its boot
+input when no `RHIZOME_SNAPSHOT` override is given (the node refuses mainnet on it while it is marked provisional) — recomputable and auditable by anyone from the
 published JSON alone (parse, sum, recompute the commitment, compare). **The shipped allocation
-is provisional**: a single balance at the unspendable empty address, `S₀ = 100M PDN` — about
-33.4% of the parent idea's target supply `S* = 299 792 458 PDN` — chosen as the calibration
+is provisional**: a single balance at the unspendable empty address, `S₀ = 100M RHZ` — about
+33.4% of the peak supply target `S*_peak = 299 792 458 RHZ` — chosen as the calibration
 anchor whose launch emission lands closest to today's rate, pending a recorded governance
 decision on the real recipients and amounts. Governance ratification replaces the artifact and
 the pin together, in lockstep; a regression test recomputes the shipped artifact's total on
@@ -1525,7 +1573,9 @@ end:
   already — no double-crediting.
 - **Weighting.** The referenced uncle work (`2^difficulty`) folds into the cumulative
   chain weight and survives pop and restart from the committed difficulties alone. The
-  block assembler cites eligible orphans automatically when producing a block.
+  block assembler cites eligible orphans automatically when producing a block, the
+  heaviest first (descending difficulty, then hash) when more qualify than the cap
+  allows — a producer's choice, not a validation rule.
 - **Rewards.** An included uncle pays its miner a fraction of the block reward
   (`uncleRewardNum/uncleRewardDen`, default 1/2) and the nephew a bonus per uncle
   (`miningReward/nephewRewardDivisor`, default 1/32), each **scaled to the uncle's proven
@@ -1585,11 +1635,6 @@ decision, ratified before launch by replacing the artifact and its pinned total 
 
 ## 10. References
 
-- Origin: [Pandanite (C++)](https://github.com/pandanite-crypto/pandanite)
-- Historical consensus bugs: Pandanite issues #2 (lastBlockHash), #19/#22 (timestamp),
-  #29 (Merkle), #37 (Ed25519 malleability), #52 (rate-limiter leak).
-- Fossilised incidents: `pandanite/invalid.json`, `blacklist.txt`, `config.cpp`
-  `bannedHashes`, the `blockchain.cpp` difficulty hack (blocks 536100–536200).
 - Design lineage: [Ergo](https://github.com/ergoplatform/ergo) — the extended-UTXO
   **box** model (adapted to account-based **data boxes**, §5.5), the **authenticated
   state root** with light-client proofs (an AVL+ tree there, a sparse Merkle tree here,

@@ -61,6 +61,26 @@
       ]
     },
     {
+      "type": "ch.qos.logback.core.hook.DefaultShutdownHook",
+      "allPublicConstructors": true,
+      "allPublicMethods": true
+    },
+    {
+      "type": "ch.qos.logback.classic.AsyncAppender",
+      "allPublicConstructors": true,
+      "allPublicMethods": true
+    },
+    {
+      "type": "ch.qos.logback.core.ConsoleAppender",
+      "allPublicConstructors": true,
+      "allPublicMethods": true
+    },
+    {
+      "type": "ch.qos.logback.classic.encoder.PatternLayoutEncoder",
+      "allPublicConstructors": true,
+      "allPublicMethods": true
+    },
+    {
       "type": "com.sun.crypto.provider.AESCipher$General",
       "methods": [
         {
@@ -552,6 +572,9 @@
     },
     {
       "glob": "logback.xml"
+    },
+    {
+      "glob": "rhizome-build.properties"
     },
     {
       "module": "java.base",

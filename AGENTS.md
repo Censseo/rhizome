@@ -2,7 +2,7 @@
 
 Read `CLAUDE.md` first — it covers architecture, module boundaries, and consensus invariants.
 Read `WHITEPAPER.md` before touching anything consensus-related (difficulty, PoW, uncles,
-reorgs); each rule exists to fix a specific Pandanite bug.
+reorgs); each rule exists to close a known failure mode of earlier designs.
 
 ## Commands (JDK 25 required, Gradle toolchain enforces it)
 
@@ -15,8 +15,8 @@ RHIZOME_NETWORK=testnet RHIZOME_MINER=<addr> RHIZOME_BLOCK_INTERVAL_MS=1000 \
   ./gradlew :app-node:run                                          # local node, UI on :3000
 ```
 
-No CI is active — `.github/ci-workflow.yml.example` must be copied into
-`.github/workflows/` by a maintainer. Verify changes locally with `./gradlew build`.
+CI runs from `.github/workflows/ci.yml` (build and full test suite on push/PR to master).
+Verify changes locally with `./gradlew build`.
 
 ## Things agents get wrong
 
@@ -44,7 +44,8 @@ No CI is active — `.github/ci-workflow.yml.example` must be copied into
   (~1 min) and they assert only what an outside observer sees. Mining is instant at 3 bits, so the
   producer's `blockInterval` IS the block rate — set it too low and two nodes fork past the reorg
   window before any sync round fires, which looks like a consensus bug and is a test bug.
-- Dependency pins in root `build.gradle` are deliberate (ActiveJ v7.0.0, BouncyCastle 1.85.2,
+- Dependency pins in root `build.gradle` are deliberate (ActiveJ v7.0.0 fork, pinned by commit
+  `7d4e948…` rather than the mutable tag; BouncyCastle 1.85.2,
   logback ≥1.5.13 — the legacy ASM force is gone, neither ActiveJ graph resolves one).
   Do not "upgrade/downgrade to stable" — the comments explain why.
 - Node config is environment variables only (`RHIZOME_*`, table in README.md) — there is no

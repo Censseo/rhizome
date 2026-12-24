@@ -1,12 +1,19 @@
 package rhizome.node;
 
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongFunction;
+
 import io.activej.bytebuf.ByteBuf;
+import io.activej.csp.supplier.ChannelSupplier;
 import io.activej.csp.supplier.ChannelSuppliers;
 import io.activej.http.ContentTypes;
 import io.activej.http.HttpHeaderValue;
 import io.activej.http.HttpHeaders;
 import io.activej.http.HttpRequest;
 import io.activej.http.HttpResponse;
+import io.activej.promise.Promise;
 
 import rhizome.core.block.BlockCodec;
 import rhizome.core.common.Constants;
@@ -39,6 +46,10 @@ import static rhizome.node.ApiResponses.parseLong;
  * the highest-caution body here: it is read by other nodes with typed accessors
  * ({@code HttpPeerSource.snapshotInfo()} — {@code getLong}/{@code getString}/{@code getInt}),
  * preserved exactly below.
+ *
+ * <p>Every block and header read takes the consensus lock, so the window handlers run on the
+ * sync worker pool and their streamed bodies pull each element through it as well: a long lock
+ * holder then delays the peer's download without parking the event loop.
  */
 final class SyncApi {
 
@@ -68,44 +79,35 @@ final class SyncApi {
             .build();
     }
 
-    static HttpResponse sync(NodeService node, HttpRequest req) {
+    static Promise<HttpResponse> sync(NodeService node, HttpRequest req, Executor pool) {
         if (node.isReorgInProgress()) {
-            return busyDuringReorg();
+            return Promise.of(busyDuringReorg());
         }
         long start = parseLong(req.getQueryParameter("start"));
         long end = parseLong(req.getQueryParameter("end"));
         if (start < 1 || end < start) {
-            return badRequest("invalid range");
+            return Promise.of(badRequest("invalid range"));
         }
         if (end - start + 1 > Constants.BLOCKS_PER_FETCH) {
-            return badRequest("range too large (max " + Constants.BLOCKS_PER_FETCH + ")");
+            return Promise.of(badRequest("range too large (max " + Constants.BLOCKS_PER_FETCH + ")"));
         }
-        // Pruned node: the requested range dips into bodies we have discarded. Answer 410 GONE
-        // with the watermark so the caller sources these blocks (or a snapshot) from an archive.
-        long prunedBelow = node.prunedBelow();
-        if (prunedBelow > 0 && start < prunedBelow) {
-            return gone(prunedBelow);
-        }
-        long cappedEnd = Math.min(end, node.blockCount());
-        // Stream the window block-by-block instead of buffering it (audit M5): materialising up to
-        // BLOCKS_PER_FETCH × MAX_BLOCK_SIZE in a ByteArrayOutputStream and then copying it again via
-        // toByteArray() peaked at ~2× the window in memory on the event loop, so a few concurrent
-        // full-window /sync requests could OOM the node. Each block is encoded lazily as the response
-        // is flushed; the on-the-wire bytes are the identical self-framing concatenation the client
-        // (BlockCodec.decodeStreamed) already parses. Bounded to one block in memory at a time.
-        java.util.Iterator<ByteBuf> blocks = new java.util.Iterator<>() {
-            private long h = start;
-            @Override public boolean hasNext() {
-                return h <= cappedEnd;
+        // The watermark and the tip height both take the consensus lock, so they are read on the pool.
+        return NodeApi.pooledThen(pool, () -> new long[] {node.prunedBelow(), node.blockCount()}, window -> {
+            // Pruned node: the requested range dips into bodies we have discarded. Answer 410 GONE
+            // with the watermark so the caller sources these blocks (or a snapshot) from an archive.
+            long prunedBelow = window[0];
+            if (prunedBelow > 0 && start < prunedBelow) {
+                return Promise.of(gone(prunedBelow));
             }
-            @Override public ByteBuf next() {
-                return ByteBuf.wrapForReading(BlockCodec.encode(node.block(h++)));
-            }
-        };
-        return HttpResponse.ok200()
-            .withHeader(HttpHeaders.CONTENT_TYPE, "application/octet-stream")
-            .withBodyStream(ChannelSuppliers.ofIterator(blocks))
-            .build();
+            // Stream the window block-by-block instead of buffering it (audit M5): materialising up to
+            // BLOCKS_PER_FETCH × MAX_BLOCK_SIZE in a ByteArrayOutputStream and then copying it again via
+            // toByteArray() peaked at ~2× the window in memory on the event loop, so a few concurrent
+            // full-window /sync requests could OOM the node. Each block is encoded lazily as the response
+            // is flushed; the on-the-wire bytes are the identical self-framing concatenation the client
+            // (BlockCodec.decodeStreamed) already parses. Bounded to one block in memory at a time.
+            return streamWindow(pool, start, Math.min(end, window[1]),
+                h -> BlockCodec.encode(node.block(h)));
+        });
     }
 
     /**
@@ -113,37 +115,94 @@ final class SyncApi {
      * the cheap path a headers-first peer validates before downloading any body. Bounded to
      * {@code BLOCK_HEADERS_PER_FETCH}.
      */
-    static HttpResponse headers(NodeService node, HttpRequest req) {
+    static Promise<HttpResponse> headers(NodeService node, HttpRequest req, Executor pool) {
         if (node.isReorgInProgress()) {
-            return busyDuringReorg();
+            return Promise.of(busyDuringReorg());
         }
         long start = parseLong(req.getQueryParameter("start"));
         long end = parseLong(req.getQueryParameter("end"));
         if (start < 1 || end < start) {
-            return badRequest("invalid range");
+            return Promise.of(badRequest("invalid range"));
         }
         if (end - start + 1 > Constants.BLOCK_HEADERS_PER_FETCH) {
-            return badRequest("range too large (max " + Constants.BLOCK_HEADERS_PER_FETCH + ")");
+            return Promise.of(badRequest("range too large (max " + Constants.BLOCK_HEADERS_PER_FETCH + ")"));
         }
-        long cappedEnd = Math.min(end, node.blockCount());
-        // Stream header-by-header instead of buffering the whole window and copying it again via
-        // toByteArray() (the same ~2×-window-on-the-event-loop pattern the M5 fix removed from
-        // /sync). Headers are small, so the impact was modest, but the streaming form is bounded to
-        // one header in memory at a time and matches /sync (audit net F3). The wire bytes are the
-        // identical self-framing concatenation the client (HeaderCodec.decodeAll) already parses.
-        java.util.Iterator<ByteBuf> headers = new java.util.Iterator<>() {
-            private long h = start;
-            @Override public boolean hasNext() {
-                return h <= cappedEnd;
-            }
-            @Override public ByteBuf next() {
-                return ByteBuf.wrapForReading(rhizome.core.block.HeaderCodec.encode(node.header(h++)));
-            }
-        };
+        return NodeApi.pooledThen(pool, node::blockCount, tip -> {
+            // Stream header-by-header instead of buffering the whole window and copying it again via
+            // toByteArray() (the same ~2×-window-on-the-event-loop pattern the M5 fix removed from
+            // /sync). Headers are small, so the impact was modest, but the streaming form is bounded to
+            // one header in memory at a time and matches /sync (audit net F3). The wire bytes are the
+            // identical self-framing concatenation the client (HeaderCodec.decodeAll) already parses.
+            return streamWindow(pool, start, Math.min(end, tip),
+                h -> rhizome.core.block.HeaderCodec.encode(node.header(h)));
+        });
+    }
+
+    /**
+     * The 200 response streaming {@code from..to} (inclusive). The first element is handed to the pool
+     * before the status line is built, so a saturated pool still answers 429 rather than a 200 with a
+     * broken body. A failed read of any element, the first included, aborts the body, as it did when
+     * the loop read every element inline; an empty window streams nothing.
+     */
+    private static Promise<HttpResponse> streamWindow(Executor pool, long from, long to,
+                                                      LongFunction<byte[]> encode) {
+        if (from > to) {
+            return Promise.of(octetStream(pooledWindow(pool, null, from, to, encode)));
+        }
+        final Promise<ByteBuf> first;
+        try {
+            first = readElement(pool, from, encode);
+        } catch (RejectedExecutionException e) {
+            return errorJson(429, "server busy").toPromise();
+        }
+        return Promise.of(octetStream(pooledWindow(pool, first, from + 1, to, encode)));
+    }
+
+    private static HttpResponse octetStream(ChannelSupplier<ByteBuf> body) {
         return HttpResponse.ok200()
             .withHeader(HttpHeaders.CONTENT_TYPE, "application/octet-stream")
-            .withBodyStream(ChannelSuppliers.ofIterator(headers))
+            .withBodyStream(body)
             .build();
+    }
+
+    /**
+     * Supplies {@code first} (already submitted, or {@code null}) and then elements {@code from..to},
+     * each read on {@code pool} (inline when it is {@code null}, as in the tests). A refused submission
+     * or a failed read fails the supplier, so the body is aborted with an error instead of ending early:
+     * the status line is already out by then.
+     */
+    private static ChannelSupplier<ByteBuf> pooledWindow(Executor pool, Promise<ByteBuf> first, long from, long to,
+                                                        LongFunction<byte[]> encode) {
+        AtomicReference<Promise<ByteBuf>> head = new AtomicReference<>(first);
+        long[] next = {from};
+        return ChannelSuppliers.ofAsyncSupplier(() -> {
+            Promise<ByteBuf> ready = head.getAndSet(null);
+            if (ready != null) {
+                return ready;
+            }
+            long h = next[0];
+            if (h > to) {
+                return Promise.of(null);
+            }
+            next[0] = h + 1;
+            try {
+                return readElement(pool, h, encode);
+            } catch (RejectedExecutionException e) {
+                return Promise.ofException(e);
+            }
+        });
+    }
+
+    /** Reads element {@code h} on {@code pool}, or inline when it is {@code null}; a refused submission throws. */
+    private static Promise<ByteBuf> readElement(Executor pool, long h, LongFunction<byte[]> encode) {
+        if (pool == null) {
+            try {
+                return Promise.of(ByteBuf.wrapForReading(encode.apply(h)));
+            } catch (RuntimeException e) {
+                return Promise.ofException(e);
+            }
+        }
+        return NodeApi.submit(pool, () -> ByteBuf.wrapForReading(encode.apply(h)));
     }
 
     /**

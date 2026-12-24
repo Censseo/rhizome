@@ -61,7 +61,7 @@ class WalletCliArgumentParsingTest {
             args[0] + ": expected a message containing \"" + expectedFragment + "\", got: " + message);
     }
 
-    // ---- send: recipient checksum and PDN amounts ----
+    // ---- send: recipient checksum and RHZ amounts ----
 
     @Test
     void sendRefusesARecipientWhoseChecksumDoesNotMatch() {
@@ -73,7 +73,7 @@ class WalletCliArgumentParsingTest {
 
     @Test
     void sendRefusesANonNumericAmount() {
-        assertRefused("invalid PDN amount", "send", NODE, keyfile, address, "ten");
+        assertRefused("invalid RHZ amount", "send", NODE, keyfile, address, "ten");
     }
 
     @Test
@@ -84,7 +84,7 @@ class WalletCliArgumentParsingTest {
 
     @Test
     void sendRefusesANegativeFee() {
-        assertRefused("invalid PDN amount", "send", NODE, keyfile, address, "1.0", "-1.0");
+        assertRefused("invalid RHZ amount", "send", NODE, keyfile, address, "1.0", "-1.0");
     }
 
     // ---- deploy / call: the gas pair ----
@@ -109,7 +109,7 @@ class WalletCliArgumentParsingTest {
 
     @Test
     void boxCreateRefusesANonNumericValue() {
-        assertRefused("invalid PDN amount", "box-create", NODE, keyfile, "lots");
+        assertRefused("invalid RHZ amount", "box-create", NODE, keyfile, "lots");
     }
 
     @Test

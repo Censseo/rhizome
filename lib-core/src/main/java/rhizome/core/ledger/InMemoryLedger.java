@@ -19,6 +19,7 @@ public final class InMemoryLedger implements Ledger {
 
     private final Map<PublicAddress, Long> balances = new HashMap<>();
     private final Map<Long, List<LedgerOp>> journals = new HashMap<>();
+    private long journalsPrunedBelow;
 
     @Override
     public boolean hasWallet(PublicAddress wallet) {
@@ -94,6 +95,12 @@ public final class InMemoryLedger implements Ledger {
     @Override
     public void pruneJournals(long minHeight) {
         journals.keySet().removeIf(h -> h < minHeight);
+        journalsPrunedBelow = Math.max(journalsPrunedBelow, minHeight);
+    }
+
+    @Override
+    public long journalsPrunedBelow() {
+        return journalsPrunedBelow;
     }
 
     private void add(PublicAddress wallet, TransactionAmount amt) {

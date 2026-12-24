@@ -228,6 +228,25 @@ class ContractConsensusTest {
         assertEquals(1, engine.nextNonce(sender));
     }
 
+    @Test
+    void aMaximumSizeCallToAnAddressWithNoContractPaysTheMinerForItsBytes() {
+        // POOL-13: the pool ranks a CALL by its gas price per byte, and the block pays the miner only
+        // gasUsed × gasPrice. A 128 KiB CALL that reverts at once used to pay the flat CALL_BASE (500),
+        // so it outranked every minimum-fee transfer for a thousandth of its rank; its input bytes
+        // are now part of the intrinsic gas, so the block pays at least one base unit per byte.
+        byte[] payload = new byte[128 * 1024];
+        long reward = params.miningReward(engine.height() + 1);
+
+        assertEquals(ExecutionStatus.SUCCESS, mineBlock(List.of(
+            callTx(0, PublicAddress.random(), payload, TransactionKind.CALL))));
+
+        // The miner has no wallet before this block, so everything it holds came from it.
+        long paidForTheCall = ledger.getWalletValue(miner).amount() - reward;
+        assertTrue(paidForTheCall >= payload.length,
+            "the miner is paid at least gasPrice 1 per input byte, got " + paidForTheCall);
+        assertEquals(GasSchedule.CALL_BASE + payload.length * GasSchedule.PER_BYTE, paidForTheCall);
+    }
+
     private Transaction callTxWithGasLimit(long nonce, PublicAddress contract, long gasLimit) {
         Transaction t = TransactionImpl.builder()
             .from(sender).to(contract)

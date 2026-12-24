@@ -1,5 +1,6 @@
 package rhizome.wallet;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -7,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -64,7 +66,7 @@ class WalletCliWiringTest {
     @Test
     void sendOnFirstUseHonoursTheStatedNetworkAndRefusesAMismatchedNode(@TempDir Path dir) throws Exception {
         String keyfile = newKey(dir);
-        String to = PublicAddress.random().toHexString();
+        String to = Wallet.create().address().toHexString(); // sends refuse a bad checksum
         int testnet = NetworkParameters.testnet().chainId();
         var sent = new AtomicReference<byte[]>();
         HttpServer good = stub(testnet, 0, sent);
@@ -83,11 +85,37 @@ class WalletCliWiringTest {
         }
     }
 
+    /**
+     * A key file that already carries a sealed pin for the named chain is not rewritten by the next
+     * {@code send --network}: the faucet passes it on every send from a read-only credentials
+     * directory. The mtime is set far in the past so any rewrite, even of identical bytes, shows.
+     */
+    @Test
+    void aLaterSendNamingTheNetworkAgainDoesNotRewriteThePinnedKeyFile(@TempDir Path dir) throws Exception {
+        String keyfile = newKey(dir);
+        Path key = Path.of(keyfile);
+        HttpServer node = stub(NetworkParameters.testnet().chainId(), 0, new AtomicReference<>());
+        try {
+            String[] send = {"send", url(node), keyfile, Wallet.create().address().toHexString(), "1",
+                "--network", "testnet"};
+            assertEquals(0, WalletCli.dispatch(send), "first use pins the named chain");
+            byte[] pinned = Files.readAllBytes(key);
+            FileTime longAgo = FileTime.fromMillis(1_000_000_000_000L);
+            Files.setLastModifiedTime(key, longAgo);
+
+            assertEquals(0, WalletCli.dispatch(send), "the second send signs against the pin");
+            assertArrayEquals(pinned, Files.readAllBytes(key));
+            assertEquals(longAgo, Files.getLastModifiedTime(key), "the key file was rewritten");
+        } finally {
+            node.stop(0);
+        }
+    }
+
     /** WALLET-09 -- {@code send} runs the cross-check and honours {@code --nonce}. */
     @Test
     void sendCrossChecksTheNonceAndHonoursTheOverride(@TempDir Path dir) throws Exception {
         String keyfile = newKey(dir);
-        String to = PublicAddress.random().toHexString();
+        String to = Wallet.create().address().toHexString(); // sends refuse a bad checksum
         int testnet = NetworkParameters.testnet().chainId();
         var sent = new AtomicReference<byte[]>();
         HttpServer primary = stub(testnet, 8, sent);   // hostile: real+1

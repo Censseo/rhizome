@@ -25,7 +25,7 @@ done
 ALICE="$(addr_of "$ALICE_KEY")"; BOB="$(addr_of "$BOB_KEY")"; ATT="$(addr_of "$ATT_KEY")"
 
 # Dotation : la batterie a besoin d'un compte solvable (chemins nominaux) et d'un compte
-# pauvre (dépassement de solde). 40 PDN suffisent largement.
+# pauvre (dépassement de solde). 40 RHZ suffisent largement.
 if (( $(balance_units "$VICTIM" "$ALICE") < 400000 )); then
   echo "dotation d'alice depuis les mineurs ..."
   fund_from_miners "$ALICE" 20
@@ -56,7 +56,7 @@ echo "== chemins nominaux =="
 n0="$(next_nonce "$VICTIM" "$ALICE")"
 bob_before="$(balance_units "$REMOTE" "$BOB")"
 r="$(submit_tx "$VICTIM" "$(sign_send "$ALICE_KEY" "$BOB" 25000 "$PROFILE_FEE" "$PROFILE_CHAIN" "$n0")")"
-expect_reject TX-01-admission SUCCESS 200 "$r" "transfert 2,5 PDN admis"
+expect_reject TX-01-admission SUCCESS 200 "$r" "transfert 2,5 RHZ admis"
 wait_nonce_advance "$VICTIM" "$ALICE" "$n0" 240 || true
 expect_eq TX-01-remote-credit "$((bob_before + 25000))" "$(balance_units "$REMOTE" "$BOB")" \
   "solde de bob vu du nœud $REMOTE"
@@ -65,7 +65,7 @@ expect_eq TX-01-remote-credit "$((bob_before + 25000))" "$(balance_units "$REMOT
 n1="$(next_nonce "$VICTIM" "$ALICE")"
 alice_before="$(balance_units "$VICTIM" "$ALICE")"
 r="$(submit_tx "$VICTIM" "$(sign_send "$ALICE_KEY" "$BOB" 10000 5000 "$PROFILE_CHAIN" "$n1")")"
-expect_reject TX-02-admission SUCCESS 200 "$r" "transfert 1 PDN + 0,5 PDN de frais"
+expect_reject TX-02-admission SUCCESS 200 "$r" "transfert 1 RHZ + 0,5 RHZ de frais"
 wait_nonce_advance "$VICTIM" "$ALICE" "$n1" 240 || true
 expect_eq TX-02-fee-debit "$((alice_before - 15000))" "$(balance_units "$VICTIM" "$ALICE")" \
   "débit = montant + frais"
@@ -157,10 +157,14 @@ expect_eq REPLAY-02-not-credited "$att_before" "$(balance_units "$VICTIM" "$ATT"
 echo
 echo "== INFL — arithmétique du grand livre =="
 n="$(next_nonce "$VICTIM" "$ALICE")"
-expect_reject INFL-01-negative-amount INVALID_TRANSACTION_AMOUNT 400 \
-  "$(submit_tx "$VICTIM" "$(sign_send "$ALICE_KEY" "$BOB" -100000 "$PROFILE_FEE" "$PROFILE_CHAIN" "$n")")" "montant négatif"
-expect_reject INFL-02-negative-fee INVALID_TRANSACTION_AMOUNT 400 \
-  "$(submit_tx "$VICTIM" "$(sign_send "$ALICE_KEY" "$BOB" 10000 -5000 "$PROFILE_CHAIN" "$n")")" "frais négatifs"
+# Le décodeur JSON (Transaction.fromJson, CODEC-11) refuse une quantité négative AVANT le consensus :
+# 400 générique, sans statut applicatif (même forme que CODEC-01..03), donc statut vide attendu ici.
+expect_reject INFL-01-negative-amount "" 400 \
+  "$(submit_tx "$VICTIM" "$(sign_send "$ALICE_KEY" "$BOB" -100000 "$PROFILE_FEE" "$PROFILE_CHAIN" "$n")")" \
+  "montant négatif refusé par le décodeur, avant le consensus"
+expect_reject INFL-02-negative-fee "" 400 \
+  "$(submit_tx "$VICTIM" "$(sign_send "$ALICE_KEY" "$BOB" 10000 -5000 "$PROFILE_CHAIN" "$n")")" \
+  "frais négatifs refusés par le décodeur, avant le consensus"
 expect_reject INFL-03-long-max BALANCE_TOO_LOW 400 \
   "$(submit_tx "$VICTIM" "$(sign_send "$ALICE_KEY" "$BOB" $LONG_MAX "$PROFILE_FEE" "$PROFILE_CHAIN" "$n")")" "montant Long.MAX"
 expect_reject INFL-04-overdraft BALANCE_TOO_LOW 400 \

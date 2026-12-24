@@ -9,32 +9,8 @@ import java.nio.charset.StandardCharsets;
 
 import org.junit.jupiter.api.Test;
 
-/** Domain-separated message signing (audit F9) and pinned UTF-8 string signing (audit F7). */
+/** Pinned UTF-8 string signing (audit F7). */
 class CryptoTest {
-
-    @Test
-    void signMessageRoundTripsThroughVerifyMessage() {
-        var pair = generateKeyPairTyped();
-        PrivateKey privateKey = pair.privateKey();
-        PublicKey publicKey = pair.publicKey();
-
-        byte[] signature = Crypto.signMessage(privateKey, "hello rhizome".getBytes(StandardCharsets.UTF_8));
-        assertTrue(Crypto.verifyMessage(publicKey, "hello rhizome".getBytes(StandardCharsets.UTF_8), signature));
-        assertFalse(Crypto.verifyMessage(publicKey, "goodbye".getBytes(StandardCharsets.UTF_8), signature));
-    }
-
-    @Test
-    void messageSignatureDoesNotVerifyAgainstTheRawMessage() {
-        // The domain prefix keeps the two signing domains apart: a signMessage output must not
-        // double as a raw (transaction-domain) signature over the same bytes.
-        var pair = generateKeyPairTyped();
-        PrivateKey privateKey = pair.privateKey();
-        PublicKey publicKey = pair.publicKey();
-
-        byte[] message = "transfer everything".getBytes(StandardCharsets.UTF_8);
-        byte[] signature = Crypto.signMessage(privateKey, message);
-        assertFalse(Crypto.checkSignature(message, signature, publicKey));
-    }
 
     @Test
     void stringSigningIsUtf8RegardlessOfPlatformCharset() {

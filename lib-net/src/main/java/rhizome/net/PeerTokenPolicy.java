@@ -26,7 +26,7 @@ import java.util.Set;
 public final class PeerTokenPolicy {
 
     private final String token;
-    /** Canonicalized configured peers; null marks the legacy trust-all policy. */
+    /** Canonicalized configured peers; null marks the test-only trust-all policy (unsafeTrustAllForTests). */
     private final Set<String> trusted;
 
     /**
@@ -46,7 +46,7 @@ public final class PeerTokenPolicy {
         }
     }
 
-    private PeerTokenPolicy(String token, boolean legacy) {
+    private PeerTokenPolicy(String token) {
         this.token = token == null || token.isEmpty() ? null : token;
         this.trusted = null;
     }
@@ -69,7 +69,7 @@ public final class PeerTokenPolicy {
      * or {@link #none()}; there is no supported way back to trust-all.
      */
     static PeerTokenPolicy unsafeTrustAllForTests(String token) {
-        return new PeerTokenPolicy(token, true);
+        return new PeerTokenPolicy(token);
     }
 
     /**

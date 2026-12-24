@@ -116,14 +116,10 @@ final class ContractApi {
     /**
      * Live contract-log push over Server-Sent Events: a heartbeat comment per applied
      * block and one {@code data:} event per log (see {@link SseLogHub} for the format
-     * and the slow-subscriber contract). 503 when streaming is not wired or full.
+     * and the slow-subscriber contract). 503 when streaming is not wired or full. The
+     * {@code subnetKey} is the site-aggregate tier key (IPv6 /48 or IPv4 /24 — audit F5
+     * and the SSE v4 gap).
      */
-    static HttpResponse logStream(SseLogHub sse, String clientKey) {
-        return logStream(sse, clientKey, clientKey);
-    }
-
-    /** As {@link #logStream(SseLogHub, String)}, with the site-aggregate tier key (IPv6 /48 or
-     *  IPv4 /24 — audit F5 and the SSE v4 gap). */
     static HttpResponse logStream(SseLogHub sse, String clientKey, String subnetKey) {
         var stream = sse == null ? null : sse.subscribe(clientKey, subnetKey);
         if (stream == null) {

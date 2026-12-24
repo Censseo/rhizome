@@ -221,13 +221,7 @@ const RzMd = (() => {
     return tag(name, align ? { style: 'text-align:' + align } : null);
   }
 
-  /** First level-1 heading, used as a document title when the manifest has none. */
-  function title(markdown) {
-    const m = /^#\s+(.*)$/m.exec(String(markdown));
-    return m ? m[1].trim() : null;
-  }
-
-  return { render, title, slugify };
+  return { render, slugify };
 })();
 
 if (typeof module !== 'undefined') module.exports = RzMd;

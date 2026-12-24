@@ -23,7 +23,9 @@ import java.util.function.LongSupplier;
  * per-endpoint, and only a peer that keeps offending ACROSS endpoints (port
  * rotation) accumulates toward an address-wide ban at an escalated threshold —
  * the two concerns (isolating one bad node vs. stopping an address that is bad
- * everywhere) no longer share a key.
+ * everywhere) no longer share a key. An https hostname is keyed on its name and port
+ * instead, and escalates no address: its connection resolves the name again, so no
+ * address is known to be the one that misbehaved (NET-19).
  *
  * <p>The escalation demands genuine ROTATION, on both counts, because escalating
  * on points alone would rebuild the very eclipse the endpoint keying removes, one
@@ -166,9 +168,11 @@ public final class PeerBanList {
 
     /**
      * As {@link #endpointKey(PeerId)}, keyed on {@code dialledIp} — the address the registry
-     * resolved and DIALLED at admission — when it is non-null. Re-resolving here keyed bans on
+     * last pinned a connection to — when it is non-null. Re-resolving here keyed bans on
      * whatever DNS said at ban time, so a name that flipped its A record after admission banned
-     * (and was checked against) a different address than the one that misbehaved.
+     * (and was checked against) a different address than the one that misbehaved. An https
+     * hostname is keyed on its {@link #nameKey} whatever is passed: its dial resolves the name
+     * again, and its owner can answer us with a victim's address while connecting us to its own.
      */
     static String endpointKey(PeerId peer, String dialledIp) {
         if (!peer.isValid()) {
@@ -180,6 +184,9 @@ public final class PeerBanList {
             String host = uri.getHost();
             if (host != null && !host.isEmpty()) {
                 int port = portOf(uri);
+                if (PeerHosts.reResolvesOnDial(uri)) {
+                    return nameKey(peer); // no address is known to be the one an https connection reached
+                }
                 if (dialledIp != null) {
                     return dialledIp + ":" + port;
                 }
@@ -222,7 +229,7 @@ public final class PeerBanList {
         return addressKey(peer, null);
     }
 
-    /** As {@link #addressKey(PeerId)}, keyed on the admission-time dialled IP when given. */
+    /** As {@link #addressKey(PeerId)}, keyed on the dialled IP when given. */
     static String addressKey(PeerId peer, String dialledIp) {
         if (!peer.isValid()) {
             return "addr:";
@@ -255,7 +262,8 @@ public final class PeerBanList {
      * networks they are the correct granularity anyway.
      */
     private static boolean escalationApplies(PeerId peer, String dialledIp) {
-        if (!peer.isValid()) {
+        // An https name blames no address (see endpointKey), so it escalates none either.
+        if (!peer.isValid() || PeerHosts.reResolvesOnDial(URI.create(peer.canonical()))) {
             return false;
         }
         if (dialledIp != null) {
@@ -306,7 +314,7 @@ public final class PeerBanList {
 
     /**
      * As {@link #misbehave(PeerId, int)}, scoring the address the registry actually dialled
-     * ({@code dialledIp}, resolved ONCE at admission) instead of re-resolving the hostname now.
+     * ({@code dialledIp}, the address the last pinned connection went to) instead of re-resolving the hostname now.
      * Null falls back to resolving (tests, callers with no registry entry).
      */
     public boolean misbehave(PeerId peer, int points, String dialledIp) {
@@ -416,6 +424,7 @@ public final class PeerBanList {
                 entry.bannedUntil = now + banMillis;
                 entry.score = 0; // start clean once the ban lifts
                 entry.rotatedEndpoints.clear(); // rotation must be re-proven after the ban
+                mirrorToName(peer, entry.bannedUntil, now); // a flipped name must not dodge the address ban
                 return true;
             }
             return false;
@@ -461,7 +470,7 @@ public final class PeerBanList {
         return isBanned(peer, null);
     }
 
-    /** As {@link #isBanned(PeerId)}, against the admission-time dialled IP (never re-resolved). */
+    /** As {@link #isBanned(PeerId)}, against the dialled IP (never re-resolved). */
     public boolean isBanned(PeerId peer, String dialledIp) {
         long now = nowMillis.getAsLong();
         Entry byEndpoint = entries.get(endpointKey(peer, dialledIp));

@@ -51,7 +51,7 @@ state tree and accepts it only when it reproduces the root committed in a PoW-va
 
 | Domain | Byte | Contents |
 |---|---|---|
-| `LEDGER` | `0x01` | native PDN balances |
+| `LEDGER` | `0x01` | native RHZ balances |
 | `BOX` | `0x02` | data boxes |
 | `TOKEN_META` | `0x03` | token metadata + supply |
 | `TOKEN_BALANCE` | `0x04` | per-`(token, address)` balances |
@@ -131,11 +131,12 @@ state entries against the root like any other.
 
 ### S-7 — Genesis snapshot seeding *(implemented)*
 
-The genesis state is an **explicit, authored allocation** — not an import of the Pandanite chain.
+The genesis state is an **explicit, authored allocation**.
 Mainnet ships its allocation as a checked-in classpath artifact
 ([`genesis/rhizome-mainnet.json`](../../lib-core/src/main/resources/genesis/rhizome-mainnet.json))
-in the existing `LedgerSnapshot` JSON format (version 1), and that artifact is the default boot
-input when `RHIZOME_SNAPSHOT` is unset; testnet and devnet keep the empty default snapshot.
+in the existing `LedgerSnapshot` JSON format (version 1), and that artifact is the boot input when
+`RHIZOME_SNAPSHOT` is unset. While it is marked provisional, `NodeConfig.fromEnv` refuses mainnet
+without an operator `RHIZOME_SNAPSHOT` (API-23); testnet and devnet keep the empty default snapshot.
 `SnapshotLoader.forBoot(snapshotPath, params)` is the single entry point: operator override →
 per-network shipped resource (`NetworkParameters.genesisSnapshotResource()`) → empty. The
 classpath path carries the *same* decode-time bounds as the file path (512 MiB cap, depth-64 JSON
@@ -176,14 +177,14 @@ no boot path.
 
 | Variable | Purpose |
 |---|---|
-| `RHIZOME_SNAPSHOT` | snapshot file seeding the genesis; overrides the network's shipped default (mainnet: the classpath allocation artifact; testnet/devnet: empty). Subject to the same pinned-total check — there is no operator flag that weakens it |
+| `RHIZOME_SNAPSHOT` | snapshot file seeding the genesis; overrides the network's shipped default (mainnet: the classpath allocation artifact, provisional, so mainnet refuses to start without this variable; staging: its own shipped allocation; testnet/devnet: empty). Subject to the same pinned-total check — there is no operator flag that weakens it |
 | `RHIZOME_SYNC=snap` | bootstrap from a peer's snapshot pivot |
 | `RHIZOME_SNAPSHOT_EVERY` | materialisation interval in blocks (server side) |
 
 ## Open items
 
 - The shipped mainnet allocation is **provisional**: one balance at the unspendable empty address,
-  total 100M PDN, chosen as a calibration anchor rather than as policy. The final recipients and
+  total 100M RHZ, chosen as a calibration anchor rather than as policy. The final recipients and
   total are a recorded, still-open governance decision; ratification swaps the artifact and the
   pinned constant in lockstep (a partial edit fails the build).
 

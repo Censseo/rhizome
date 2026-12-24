@@ -4,15 +4,22 @@ import org.junit.jupiter.api.Test;
 
 import rhizome.core.blockchain.NetworkParameters;
 import rhizome.core.ledger.PublicAddress;
+import rhizome.core.state.PruneCadence;
 import rhizome.core.token.DefaultTokenProcessor;
 import rhizome.core.token.InMemoryTokenStore;
 import rhizome.core.token.TokenPayload;
 import rhizome.core.transaction.TransactionKind;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -123,6 +130,49 @@ class RetentionBoundaryTest {
         processor.pruneToChainTip(tip + 1);
         assertTrue(processor.changes(oldest).isEmpty(),
             "an appended tip+1 prunes the height that falls out of the window");
+    }
+
+    /**
+     * A reorg window suspends the prunes, so the box store holds a receipt row for every height it
+     * applied (up to MAX_HEADER_WINDOW). The first block applied after it prunes them all at once,
+     * under the engine lock: the interval range delete is due and covers them, so the per-height
+     * synced receipt deletes are skipped instead of being paid on top of it.
+     */
+    @Test
+    void theFirstPruneAfterALongReorgWindowIsOneRangeDeleteNotOnePointDeletePerHeight() {
+        var inner = new InMemoryBoxStore();
+        Map<String, Integer> calls = new HashMap<>();
+        BoxStore counting = (BoxStore) Proxy.newProxyInstance(BoxStore.class.getClassLoader(),
+            new Class<?>[] {BoxStore.class}, (proxy, method, args) -> {
+                calls.merge(method.getName(), 1, Integer::sum);
+                try {
+                    return method.invoke(inner, args);
+                } catch (InvocationTargetException e) {
+                    throw e.getCause();
+                }
+            });
+        var processor = new DefaultBoxProcessor(counting, PARAMS, RETAIN);
+        PublicAddress owner = PublicAddress.random();
+
+        long tip = RETAIN + 2 * PruneCadence.INTERVAL;
+        for (long height = 1; height <= tip; height++) {
+            createBox(processor, owner, height);
+            processor.commit(height); // no pruneToChainTip: the window is open
+        }
+        long cutoff = tip - RETAIN;
+        assertNotNull(inner.getReceipts(1), "the window held every height it applied");
+
+        processor.pruneToChainTip(tip);
+
+        assertEquals(1, calls.get("pruneJournals"), "one range delete covers the whole backlog");
+        assertNull(calls.get("deleteReceipts"), "no per-height delete is paid on top of it");
+        for (long height = 1; height < cutoff; height++) {
+            assertNull(inner.getReceipts(height), "height " + height + " is below the range delete's end");
+        }
+        for (long height = cutoff + 1; height <= tip; height++) {
+            assertNotNull(inner.getReceipts(height), "height " + height + " is inside the reorg window");
+        }
+        assertEquals(RETAIN, countRetainedFrom(processor, tip), "the RAM index is back to retainDepth too");
     }
 
     @Test

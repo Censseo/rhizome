@@ -33,6 +33,9 @@ import rhizome.core.transaction.TransactionImpl;
  */
 class BlockUnclesTest {
 
+    /** These blocks were never captured by a reorg: the trusted restore gets no proof of work for them. */
+    private static final ChainEngine.RestoreProof NO_PROOF = ChainEngine.RestoreProof.NONE;
+
     private NetworkParameters params;
     private ChainEngine engine;
     private InMemoryLedger ledger;
@@ -126,7 +129,7 @@ class BlockUnclesTest {
         // The orphan was never registered on b, so full validation cannot find it...
         assertEquals(ExecutionStatus.INVALID_UNCLES, b.addBlock(nephew));
         // ...but restoreBlock trusts the already-validated refs and recovers the suffix.
-        assertEquals(ExecutionStatus.SUCCESS, b.restoreBlock(nephew));
+        assertEquals(ExecutionStatus.SUCCESS, b.restoreBlock(nephew, NO_PROOF));
         assertEquals(3, b.height());
         // The uncle miner was still paid from the committed reference (reward is ref-derived, not
         // pool-derived), so the restore is exact, not a work/reward-losing shortcut.
@@ -156,19 +159,19 @@ class BlockUnclesTest {
         UncleRef good = ref(orphan);
         // Inflated: a ref claiming more difficulty than the nephew block itself carries.
         assertEquals(ExecutionStatus.INVALID_UNCLES, b.restoreBlock(mineNextFor(b,
-            List.of(new UncleRef(orphan.hash(), b.difficulty() + 1, minerOf(orphan))))));
+            List.of(new UncleRef(orphan.hash(), b.difficulty() + 1, minerOf(orphan)))), NO_PROOF));
         // Worthless: a ref below minDifficulty (free "work").
         assertEquals(ExecutionStatus.INVALID_UNCLES, b.restoreBlock(mineNextFor(b,
-            List.of(new UncleRef(orphan.hash(), params.minDifficulty() - 1, minerOf(orphan))))));
+            List.of(new UncleRef(orphan.hash(), params.minDifficulty() - 1, minerOf(orphan)))), NO_PROOF));
         // Duplicated: the same uncle credited twice.
-        assertEquals(ExecutionStatus.INVALID_UNCLES, b.restoreBlock(mineNextFor(b, List.of(good, good))));
+        assertEquals(ExecutionStatus.INVALID_UNCLES, b.restoreBlock(mineNextFor(b, List.of(good, good)), NO_PROOF));
         // Over the count cap (maxUnclesPerBlock = 2).
         assertEquals(ExecutionStatus.INVALID_UNCLES, b.restoreBlock(mineNextFor(b,
             List.of(good,
                 new UncleRef(SHA256Hash.random(), params.minDifficulty(), PublicAddress.random()),
-                new UncleRef(SHA256Hash.random(), params.minDifficulty(), PublicAddress.random())))));
+                new UncleRef(SHA256Hash.random(), params.minDifficulty(), PublicAddress.random()))), NO_PROOF));
         // The honest restore still succeeds afterwards — the bounds reject only what addBlock would.
-        assertEquals(ExecutionStatus.SUCCESS, b.restoreBlock(mineNextFor(b, List.of(good))));
+        assertEquals(ExecutionStatus.SUCCESS, b.restoreBlock(mineNextFor(b, List.of(good)), NO_PROOF));
         assertEquals(3, b.height());
     }
 
@@ -392,6 +395,104 @@ class BlockUnclesTest {
         b.merkleRoot(tree.getRootHash());
         b.nonce(Miner.mineNonce(b.hash(), b.difficulty(), p.powAlgorithm()));
         return b;
+    }
+
+    /** A difficulty-5 profile with minDifficulty 3, so orphans of difficulty 3..5 are all eligible. */
+    private static NetworkParameters spreadParams() {
+        return NetworkParameters.testnet().toBuilder()
+            .powAlgorithm(PowAlgorithm.SHA256).genesisDifficulty(5).minDifficulty(3).build();
+    }
+
+    /** A chain of height 2 on {@code p}: orphan siblings of the tip are eligible uncles of height 3. */
+    private static ChainEngine spreadEngine(NetworkParameters p, AtomicLong clk) {
+        ChainEngine eng = ChainEngine.boot(
+                p, TestNodeStores.inMemory(), new LedgerSnapshot("t", 0, p.chainId()))
+            .clock(clk::get)
+            .build();
+        assertEquals(ExecutionStatus.SUCCESS, eng.addBlock(mineAt(eng, p, clk, 2, eng.tipHash(),
+            List.of(), 7, PublicAddress.random(), eng.difficulty())));
+        return eng;
+    }
+
+    /** A mined, NOT yet registered orphan sibling of the tip, at the given difficulty. */
+    private static BlockImpl siblingOfTip(ChainEngine eng, NetworkParameters p, AtomicLong clk,
+                                          int difficulty) {
+        return mineAt(eng, p, clk, eng.height(), eng.blockAt(eng.height() - 1).hash(), List.of(), 500,
+            PublicAddress.random(), difficulty);
+    }
+
+    /**
+     * UNCLE-11: when more orphans are eligible than the block may carry, the producer keeps the
+     * heaviest ones. The old pool-order truncation let two floor-difficulty orphans registered
+     * first take both slots (maxUnclesPerBlock = 2) ahead of the honest, harder ones.
+     */
+    @Test
+    void selectUnclesKeepsTheHeaviestEligibleOrphansWhenMoreThanTheCapQualify() {
+        NetworkParameters p = spreadParams();
+        AtomicLong clk = new AtomicLong(3_000_000L);
+        ChainEngine eng = spreadEngine(p, clk);
+
+        // The cheap orphans are registered first, so pool order puts them ahead of the heavy ones.
+        BlockImpl light1 = siblingOfTip(eng, p, clk, 3);
+        BlockImpl light2 = siblingOfTip(eng, p, clk, 3);
+        BlockImpl mid = siblingOfTip(eng, p, clk, 4);
+        BlockImpl heavy = siblingOfTip(eng, p, clk, 5);
+        for (BlockImpl orphan : List.of(light1, light2, mid, heavy)) {
+            eng.registerOrphan(orphan);
+        }
+
+        assertEquals(List.of(heavy.hash(), mid.hash()),
+            eng.selectUncles().stream().map(UncleRef::hash).toList(),
+            "the two heaviest eligible orphans, heaviest first, not the first two in pool order");
+    }
+
+    /**
+     * UNCLE-11: equal work is ordered by hash ascending, so the selection is a pure function of the
+     * eligible set. The orphans are registered largest-hash first, which is exactly the order a
+     * pool-order truncation would follow.
+     */
+    @Test
+    void selectUnclesBreaksEqualDifficultyTiesByHashNotByPoolOrder() {
+        NetworkParameters p = spreadParams();
+        AtomicLong clk = new AtomicLong(3_000_000L);
+        ChainEngine eng = spreadEngine(p, clk);
+
+        List<BlockImpl> tied = new java.util.ArrayList<>(List.of(
+            siblingOfTip(eng, p, clk, 5), siblingOfTip(eng, p, clk, 5), siblingOfTip(eng, p, clk, 5)));
+        tied.sort(java.util.Comparator.comparing(BlockImpl::hash));
+        for (BlockImpl orphan : tied.reversed()) {
+            eng.registerOrphan(orphan);
+        }
+
+        assertEquals(List.of(tied.get(0).hash(), tied.get(1).hash()),
+            eng.selectUncles().stream().map(UncleRef::hash).toList(),
+            "a tie straddling the cap keeps the smallest hashes, in hash order");
+    }
+
+    /**
+     * UNCLE-11: the selection is a producer choice, not a validation rule. A block carrying any
+     * valid subset, here the two lightest of four eligible orphans, is still accepted.
+     */
+    @Test
+    void aBlockCarryingALighterUncleSelectionStillValidates() {
+        NetworkParameters p = spreadParams();
+        AtomicLong clk = new AtomicLong(3_000_000L);
+        ChainEngine eng = spreadEngine(p, clk);
+
+        BlockImpl light1 = siblingOfTip(eng, p, clk, 3);
+        BlockImpl light2 = siblingOfTip(eng, p, clk, 3);
+        BlockImpl mid = siblingOfTip(eng, p, clk, 4);
+        BlockImpl heavy = siblingOfTip(eng, p, clk, 5);
+        for (BlockImpl orphan : List.of(light1, light2, mid, heavy)) {
+            eng.registerOrphan(orphan);
+        }
+        assertEquals(List.of(heavy.hash(), mid.hash()),
+            eng.selectUncles().stream().map(UncleRef::hash).toList());
+
+        List<UncleRef> lighter = List.of(ref(light1), ref(light2));
+        assertEquals(ExecutionStatus.SUCCESS, eng.addBlock(mineAt(eng, p, clk, 3, eng.tipHash(),
+            lighter, 7, PublicAddress.random(), eng.difficulty())));
+        assertEquals(3, eng.height());
     }
 
     /**

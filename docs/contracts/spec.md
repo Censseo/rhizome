@@ -75,16 +75,21 @@ Schedule ([GasSchedule.java](../../lib-vm/src/main/java/rhizome/vm/GasSchedule.j
 | `STORAGE_WRITE_BASE` / `_PER_BYTE` | 200 / 256 |
 | `OUTPUT_BASE` / `PER_BYTE` | 5 / 1 |
 | `LOG_BASE` | 100 |
-| `CALL_BASE` | 500 |
+| `CALL_BASE` | 500 (+ `PER_BYTE` per input byte: see below) |
 | `DEPLOY_BASE` / `_PER_CODE_BYTE` | 500 / 256 (the storage byte rate) |
 | `FRAME_SLOT` | 1 per param+local slot of each activation |
 | `TABLE_ENTRY` | 1 per declared minimum table entry |
 | `MODULE_PARSE_BASE` / `_PER_BYTE` | 500 / 32 |
 | `BOX_READ_BASE` | 100 |
 
-`CALL_BASE` is charged as an **intrinsic before dispatch** on every call *and* every read-only dry
-run, so a call that fails before metering begins (unknown contract, gas limit too small for one
-instruction) still costs the validator and can never be free repeatable load. The module-parse cost
+A top-level call is charged an **intrinsic `CALL_BASE + input bytes × PER_BYTE` before dispatch** on
+every call *and* every read-only dry run, so a call that fails before metering begins (unknown
+contract, gas limit too small for one instruction) still costs the validator and can never be free
+repeatable load, and a call that reverts at once still pays for the input bytes it made every node
+carry: the mempool ranks a call by its gas price per byte, and a block pays the miner `gasUsed ×
+gasPrice`, so a call always pays at least `gasPrice × (500 + input bytes)`. A gas limit below the
+intrinsic cost fails as out of gas, consuming the whole limit and changing no state. A nested
+`call_contract` pays `CALL_BASE + (callee address + input bytes) × PER_BYTE` when it is made. The module-parse cost
 is levied on **every** call, cache hit or miss, so a warm/cold module cache cannot change `gasUsed`.
 
 ### V-3 — Cross-contract calls *(implemented)*

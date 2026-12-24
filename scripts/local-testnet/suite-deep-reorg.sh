@@ -15,7 +15,9 @@
 # la non-guérison du cas profond (et non un défaut de plomberie quelconque).
 #
 # Ancrage : docs/adversarial/spec.md, famille REORG — REORG-02 « rewrite history deeper than the
-# finality window » (BOUNDED) et REORG-03 « leave the victim … unable to keep mining » (DEFENDED).
+# finality window » (BOUNDED) et REORG-03 « leave the victim … unable to keep mining » (GAP : la
+# batterie ne corrobore que le refus REORG_TOO_DEEP, avant tout apply de bloc pair ; l'abandon
+# d'un reorg APRÈS apply est le défaut H1, que rien ici n'exerce).
 # Preuves JUnit déjà au catalogue : HardeningTest#reorgDeeperThanFinalityWindowIsRefused,
 # ReorgAttackTest (les deux bornes exactes de la fenêtre), RhizomeNodeTest#aDeepForkedPeerIsRefusedButNeverBanned.
 # Cette batterie les corrobore sur de vrais processus, de vraies sockets, du vrai PoW — pas un

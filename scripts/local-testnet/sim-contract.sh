@@ -12,7 +12,7 @@
 # mais le wallet CLI le REFUSE (« invalid gasPrice: 0, must be between 1 and 1e11 ») — un
 # garde-fou côté client contre une tx qu'aucun mineur n'aurait intérêt à inclure. On travaille
 # donc à gasPrice 1, ce qui impose de dimensionner gasLimit : le montant RÉSERVÉ à l'admission
-# est gasLimit × gasPrice (MemPool L378), soit 100 000 unités de base = 10 PDN ici. À ~2,78 PDN
+# est gasLimit × gasPrice (MemPool L378), soit 100 000 unités de base = 10 RHZ ici. À ~2,78 RHZ
 # de récompense par bloc, un gasLimit de plusieurs millions dépasserait le solde du
 # portefeuille et le simulateur se ferait refuser pour insuffisance de fonds sans jamais
 # atteindre la VM. Le portefeuille est doté par plusieurs mineurs pour la même raison.
@@ -82,7 +82,7 @@ wait_nonce() {
 
 # Dote le portefeuille de contrats. Chaque appel réserve gasLimit × gasPrice à l'admission :
 # sans solde, la tx est refusée avant même d'atteindre la VM. On tire sur PLUSIEURS mineurs
-# parce qu'un seul ne gagne que ~2,78 PDN par bloc produit.
+# parce qu'un seul ne gagne que ~2,78 RHZ par bloc produit.
 fund_owner() {
   local me=$1 need=$2 m units got=0
   for m in "${SIM_MINERS[@]}"; do
@@ -99,14 +99,14 @@ fund_owner() {
     "$WALLET_BIN" send "$(node_url "$m")" "$MINER_KEYS_DIR/miner-$m.key" "$me" "$FUND" "$FEE" >/dev/null 2>&1 \
       && got=$((got + FUND))
   done
-  echo "dotation du portefeuille de contrats : $got PDN demandés à ${#SIM_MINERS[@]} mineurs"
+  echo "dotation du portefeuille de contrats : $got RHZ demandés à ${#SIM_MINERS[@]} mineurs"
   local deadline=$((SECONDS + 300))
   while (( SECONDS < deadline )); do
     units="$(wallet_units 0 "$me")"
     [[ -n "$units" ]] && (( units >= need * 10000 )) && return 0
     sleep 3
   done
-  echo "ERREUR: portefeuille de contrats non doté (besoin ${need} PDN)" >&2
+  echo "ERREUR: portefeuille de contrats non doté (besoin ${need} RHZ)" >&2
   return 1
 }
 
@@ -115,7 +115,7 @@ deploy_all() {
   [[ -f "$KEY" ]] || "$WALLET_BIN" keygen "$KEY" --plaintext >/dev/null
   local me nonce out counter token
   me="$("$WALLET_BIN" address "$KEY")"
-  # Réserve nécessaire : gasLimit × gasPrice unités de base, converties en PDN, avec de la
+  # Réserve nécessaire : gasLimit × gasPrice unités de base, converties en RHZ, avec de la
   # marge pour enchaîner déploiements et appels sans re-doter à chaque tour.
   fund_owner "$me" "$(( GAS_LIMIT * GAS_PRICE / 10000 * 4 + 1 ))"
 

@@ -1,5 +1,8 @@
 plugins {
     id 'java-library'
+    // PeerDnsFixture: lets app-node's sync tests flip a name's resolution mid-exchange (NET-19). Test-only,
+    // so it stays out of the runtime jar.
+    id 'java-test-fixtures'
 }
 
 dependencies {

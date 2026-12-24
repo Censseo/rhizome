@@ -174,6 +174,7 @@ class E2ECurveBoundaryTest {
                     victim.syncRound();
                 }
 
+                liar.assertReached("/headers");
                 assertTrue(victim.engine().height() >= victimHeightBefore,
                     "the victim lost chain height to a hostile peer");
                 assertFalse(victim.engine().isDegraded(),
@@ -195,7 +196,7 @@ class E2ECurveBoundaryTest {
      * boundary. Verified: the restarted node reloads its exact pre-restart tip and committed
      * supply, and it stays in exact consensus — same committed supply at the settled height — with
      * a peer that was never restarted at all. Mirrors the difficulty-recomputation-on-restart bug
-     * class {@code CLAUDE.md} calls out explicitly for Pandanite, applied to the emission table.
+     * class {@code CLAUDE.md} calls out explicitly, applied to the emission table.
      */
     @Test
     void aRestartExactlyAtTheActivationHeightReloadsTheSameHistoricalRewardsAndContinuesMiningWithTheCurveActive()

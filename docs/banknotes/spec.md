@@ -177,8 +177,7 @@ The transaction envelope has exactly one signature slot
 so the chip and machine signatures travel **inside the payload** and are verified by the processor,
 not by the batch verifier. Each is `Crypto.checkSignature`
 ([Crypto.java:62-74](../../lib-crypto/src/main/java/rhizome/crypto/Crypto.java#L62-L74)) over a
-domain-tagged preimage, following the existing `RHIZOME_MSG\0` convention
-([Crypto.java:88](../../lib-crypto/src/main/java/rhizome/crypto/Crypto.java#L88)):
+domain-tagged preimage, one tag per message kind:
 
 ```
 redeem   : "RZNOTE_REDEEM\0" ‖ chainId(4) ‖ noteId(32) ‖ dest(25)        — chip key

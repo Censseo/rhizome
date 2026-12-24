@@ -253,7 +253,9 @@ public final class AdversarialChain {
          * random one. Scenarios that need a deterministic, reproducible chain (selfish-mining
          * revenue simulation, chiefly) cannot tolerate a per-build random miner address: it lands
          * in the coinbase transaction, which is a Merkle leaf, so a random miner makes every block
-         * hash — and therefore every tie-break outcome — non-reproducible run to run.
+         * hash — and therefore every tie-break outcome — non-reproducible run to run. The nonce is
+         * the other half of the tie-break key (the proof-of-work digest), so a fixed miner alone is
+         * not enough: see {@link BlockForge#sealReproducibly()}.
          */
         public Builder miner(PublicAddress miner) {
             this.miner = miner;

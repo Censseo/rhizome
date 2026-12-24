@@ -417,7 +417,7 @@ final class SnapshotBootstrap {
      * heap). Backed by positional reads on the already-open channel, which the caller closes
      * after the import completes.
      */
-    private static final class SpooledChunks extends java.util.AbstractList<SnapshotChunk> {
+    static final class SpooledChunks extends java.util.AbstractList<SnapshotChunk> {
         private final java.nio.channels.FileChannel channel;
         private final long[] offsets;
         private final long[] lengths;
@@ -437,10 +437,8 @@ final class SnapshotBootstrap {
             }
             java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(Math.toIntExact(lengths[index]));
             try {
-                while (buf.hasRemaining()) {
-                    if (channel.read(buf, offsets[index] + buf.position()) < 0) {
-                        throw new java.io.EOFException("spool truncated at chunk " + index);
-                    }
+                if (!SpoolChunkReader.readFully(channel, buf, offsets[index])) {
+                    throw new java.io.EOFException("spool truncated at chunk " + index);
                 }
             } catch (java.io.IOException e) {
                 throw new IllegalStateException("snapshot spool read failed at chunk " + index, e);

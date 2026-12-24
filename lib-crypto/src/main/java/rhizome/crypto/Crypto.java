@@ -35,7 +35,7 @@ public class Crypto {
      * Signs a raw digest. RESERVED for transaction hashes (consensus): it applies no domain
      * separation, so it must never be exposed as a general signing oracle over attacker-chosen
      * messages — a signature over a chosen message could be replayed as a transaction signature
-     * (audit F9). Use {@link #signMessage} for anything that is not a transaction hash.
+     * (audit F9).
      */
     public static byte[] signWithPrivateKey(String content, PrivateKey privateKey) {
         // Pin UTF-8: the platform default charset varies by host, so the same string could sign
@@ -45,12 +45,11 @@ public class Crypto {
 
     /**
      * Signs a raw digest. RESERVED for transaction hashes (consensus); see the note on
-     * {@link #signWithPrivateKey(String, PrivateKey)}. Use {@link #signMessage} for general
-     * message signing. Routed through the scheme table's Ed25519 row, not an inline signer
-     * (constat 43b): every implemented scheme signs Ed25519, and a {@link PrivateKey} is
-     * scheme-less — a future scheme with a different primitive must thread its scheme through
-     * this call site, exactly as verification already does (see the checkSignature overload
-     * taking a {@link SignatureScheme}).
+     * {@link #signWithPrivateKey(String, PrivateKey)}. Routed through the scheme table's Ed25519
+     * row, not an inline signer (constat 43b): every implemented scheme signs Ed25519, and a
+     * {@link PrivateKey} is scheme-less — a future scheme with a different primitive must thread
+     * its scheme through this call site, exactly as verification already does (see the
+     * checkSignature overload taking a {@link SignatureScheme}).
      */
     public static byte[] signWithPrivateKey(byte[] message, PrivateKey privateKey) {
         try {
@@ -71,9 +70,8 @@ public class Crypto {
     }
 
     /**
-     * Scheme-less verification, for the off-chain message path ({@link #verifyMessage}) where no
-     * transaction declares a scheme: delegates with {@link SignatureScheme#ED25519}, the scheme
-     * every message signature is produced under.
+     * Scheme-less verification, for callers where no transaction declares a scheme: delegates with
+     * {@link SignatureScheme#ED25519}, the scheme every such signature is produced under.
      */
     public static boolean checkSignature(byte[] bytes, byte[] signature, PublicKey publicKey) {
         return checkSignature(bytes, signature, publicKey, SignatureScheme.ED25519);
@@ -113,31 +111,6 @@ public class Crypto {
         AsymmetricCipherKeyPair pair = generateKeyPair();
         return new KeyPair(PrivateKey.of(pair.getPrivate()),
             PublicKey.of(pair.getPublic()));
-    }
-
-    /**
-     * Domain separator for general-purpose message signing. Transaction signatures deliberately
-     * stay raw (consensus), so off-chain message signing frames the message with this prefix to
-     * keep the two domains apart: a message signature can never be replayed as a transaction
-     * signature, and vice versa (audit F9).
-     */
-    private static final byte[] MESSAGE_DOMAIN = "RHIZOME_MSG\u0000".getBytes(StandardCharsets.UTF_8);
-
-    /** Signs {@code "RHIZOME_MSG\x00" ‖ message}; verify with {@link #verifyMessage}. */
-    public static byte[] signMessage(PrivateKey privateKey, byte[] message) {
-        return signWithPrivateKey(domainFramed(message), privateKey);
-    }
-
-    /** Verifies a signature produced by {@link #signMessage}. */
-    public static boolean verifyMessage(PublicKey publicKey, byte[] message, byte[] signature) {
-        return checkSignature(domainFramed(message), signature, publicKey);
-    }
-
-    private static byte[] domainFramed(byte[] message) {
-        byte[] framed = new byte[MESSAGE_DOMAIN.length + message.length];
-        System.arraycopy(MESSAGE_DOMAIN, 0, framed, 0, MESSAGE_DOMAIN.length);
-        System.arraycopy(message, 0, framed, MESSAGE_DOMAIN.length, message.length);
-        return framed;
     }
 
     /**

@@ -1,11 +1,10 @@
 # Example nginx reverse-proxy config: TLS termination in front of a Rhizome node bound to
 # loopback (RHIZOME_BIND_ADDRESS=127.0.0.1, RHIZOME_PORT=3000 — see node.env.example).
 #
-# NOT VALIDATED AGAINST A LIVE nginx: `command -v nginx` on the authoring box found nothing
-# (the repo's own scripts/local-testnet/tools/tls_proxy.py notes the same: "Aucun de
-# nginx/caddy/socat/stunnel n'est installé sur cette machine" — none of nginx/caddy/socat/
-# stunnel is installed here). This file was reviewed by hand against nginx's documented
-# directive syntax, not run through `nginx -t`. Run `nginx -t` yourself after installing it.
+# CHECKED OFFLINE, NOT ON A LIVE HOST: `nginx -t` passes on nginx 1.28 (the official image,
+# run with the http{} lines below and stub certificates for the two ssl_certificate paths).
+# Nothing here has been behind a real certificate or a live upstream. Run the pre-deploy
+# check in docs/operations/runbooks.md RB-08 on the target host before reloading nginx.
 #
 # Install (Debian/Ubuntu): apt-get install nginx; then
 #   install -o root -g root -m 0644 nginx-rhizome.conf.example /etc/nginx/sites-available/rhizome
@@ -21,21 +20,29 @@
 # limits, push-strike tables and scan ownership on the RIGHT-most hop of the X-Forwarded-For
 # header (NodeApi.resolveXffHop reads everything after the last comma) instead of the TCP
 # socket address that actually connected to it. That is only safe if THIS PROXY IS THE ONLY
-# THING THAT CAN SET THAT HEADER'S FIRST HOP — i.e. the node's port is reachable ONLY from
-# this proxy (loopback bind, or a firewall/security-group that admits only this host).
+# THING THAT CAN REACH THE NODE'S PORT — i.e. the node's port is reachable ONLY from this
+# proxy (loopback bind, or a firewall/security-group that admits only this host). The
+# right-most hop is the one the proxy writes; anything a client sent can only sit to its left,
+# where the node does not look.
 #
 # nginx's common shorthand `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`
 # APPENDS to whatever X-Forwarded-For the client already sent (producing
-# "<client-supplied-value>, <real-client-ip>") — so the FIRST hop the node reads would still
-# be whatever an attacker put there. That defeats RHIZOME_TRUST_XFF entirely: it would look
-# like the safety condition above is met (traffic only arrives via this proxy) while actually
-# handing the attacker exactly the spoofing vector the flag is meant to close. This config
-# therefore OVERWRITES the header with nginx's own view of the client address instead:
+# "<client-supplied-value>, <real-client-ip>"). It would still put the real client last, so
+# the node would read the right address, but it keeps the attacker's own value in the header
+# the node receives. So this config OVERWRITES the header with nginx's own view of the
+# client address instead:
 #     proxy_set_header X-Forwarded-For $remote_addr;
-# — discarding anything the client sent, so the first (only) hop the node ever sees is one
-# nginx itself observed. Enable RHIZOME_TRUST_XFF on the node only once you have confirmed
-# (e.g. with `ss -tlnp` — see suite-tls.sh's XFF-03 case for the pattern) that the node's port
-# is genuinely unreachable except through this proxy. README.md's own words on this flag:
+# — discarding anything the client sent, so the header the node receives holds exactly one
+# hop, the one nginx itself observed. Never configure the node to read the LEFT-most hop:
+# that is the one value a client can forge.
+#
+# Behind this proxy RHIZOME_TRUST_XFF is not optional: a loopback-bound
+# node advertised under this server_name refuses to start without it, token or no token,
+# because every proxied client would otherwise arrive from 127.0.0.1 as ONE identity (and
+# with no RHIZOME_API_TOKEN it also needs RHIZOME_ALLOW_OPEN_API=true). So enable it — but
+# only once you have confirmed (e.g. with `ss -tlnp` — see suite-tls.sh's XFF-03 case for the
+# pattern) that the node's port is genuinely unreachable except through this proxy.
+# README.md's own words on this flag:
 # "Dangerous when the port is directly reachable — clients could spoof the header to evade
 # per-IP limits; enable only when the socket can solely be reached from the trusted proxy."
 # ============================================================================================
@@ -45,7 +52,11 @@
 # The limit_conn/limit_req lines below reference the zones and fail `nginx -t` without them:
 #   server_tokens off;
 #   limit_conn_zone $binary_remote_addr zone=rhz_conn:10m;
+#   limit_conn_zone $binary_remote_addr zone=rhz_sse:1m;
 #   limit_req_zone $binary_remote_addr zone=rhz_req:10m rate=50r/s;
+# rhz_sse is kept apart from rhz_conn on purpose: limit_conn counts every connection a client
+# holds in the zone it names, so long-lived event streams in the shared zone would use up the
+# API's per-client budget.
 
 # Catch-all for unknown Host headers: drop the request with no response (444 is nginx-only).
 # On 443 there is no certificate for an unknown name, so the TLS handshake is refused instead
@@ -142,8 +153,9 @@ server {
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
 
-        # Stricter than `/`: at most 2 concurrent streams per client.
-        limit_conn rhz_conn 2;
+        # Stricter than `/`: at most 2 concurrent streams per client, counted in its own zone
+        # (rhz_sse) so streams never draw on, or get refused by, the API's rhz_conn budget.
+        limit_conn rhz_sse 2;
 
         proxy_buffering off;
         proxy_cache off;

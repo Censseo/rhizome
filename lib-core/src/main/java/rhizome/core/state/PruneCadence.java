@@ -5,12 +5,16 @@ package rhizome.core.state;
  * processor.
  *
  * <p>The per-height point deletes keep the RAM maps and their durable rows at exactly the
- * retention depth on every appended block; the interval deleteRange is only the backstop for
+ * retention depth on every appended block; the interval deleteRange is the backstop for
  * rows committed before a restart (the RAM maps are empty then, so nothing points the
  * per-height deletes at them). Running it every block paid ~2 synced range-tombstone fsyncs
  * per block for rows that rarely exist (audit perf), so it is paid every {@link #INTERVAL}
- * blocks instead. The reorg window is unaffected: per-height deletes cover it exactly, and
- * the interval prune only ever lags them — never leads them.
+ * blocks instead. On the block where it is due it covers the durable rows the per-height
+ * deletes would reach (a store whose range excludes its end leaves the row at the cutoff for
+ * the next interval prune, see {@code DefaultBoxProcessor}), so a processor skips those then:
+ * after a reorg window the cutoff has jumped by up to {@code MAX_HEADER_WINDOW}, and one range
+ * delete replaces one synced point delete per retained height under the engine lock. The reorg
+ * window is unaffected: the prunes only ever lag the exact per-height schedule — never lead it.
  *
  * <p>Callers invoke {@link #due} under the engine lock; the state is a single long and is
  * never shared across threads.

@@ -1,9 +1,10 @@
 package rhizome.vm;
 
 /**
- * Fixed gas costs. Deliberately simple and integer-only for determinism; the
- * numbers are placeholders to be tuned once real contracts and fee economics
- * exist. What matters now is that compute and storage both cost gas.
+ * Fixed gas costs. Deliberately simple and integer-only for determinism. The values
+ * are consensus-pinned: changing one changes what a block costs and so whether it is
+ * valid. Constants with a calibration note say what they were measured or derived
+ * against. Compute and storage both cost gas.
  */
 public final class GasSchedule {
 
@@ -57,7 +58,13 @@ public final class GasSchedule {
     /** Emitting an event log: a base cost plus per byte of topic + data. */
     public static final long LOG_BASE = 100L;
 
-    /** Calling another contract: a base cost plus per byte of input and copied output. */
+    /**
+     * Calling a contract: a base cost plus {@link #PER_BYTE} per byte of input (and, for a nested call, of
+     * the callee address and the copied output). A top-level CALL and its dry run pay
+     * {@code CALL_BASE + input bytes × PER_BYTE} as an intrinsic charge before anything runs, so the bytes
+     * of a transaction that reverts at once are paid for too: the mempool ranks a CALL by the gas price it
+     * pays per byte, and the block pays the miner {@code gasUsed × gasPrice}.
+     */
     public static final long CALL_BASE = 500L;
 
     /**

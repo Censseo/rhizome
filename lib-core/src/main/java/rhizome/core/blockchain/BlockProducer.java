@@ -2,6 +2,7 @@ package rhizome.core.blockchain;
 
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
@@ -40,8 +41,11 @@ public final class BlockProducer {
     private final LongSupplier nowMillis;
     private final long targetIntervalMs;
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private volatile long lastRefusalLogMs = Long.MIN_VALUE;
     private volatile Consumer<Block> onProduced;
     private volatile int vote = VoteableParams.ABSTAIN;
+    /** Whether the node may mine at all right now; see {@link #setProductionGate}. */
+    private volatile BooleanSupplier mayProduce = () -> true;
     private Thread thread;
 
     public BlockProducer(ChainEngine engine, MemPool mempool, PublicAddress miner, LongSupplier nowMillis) {
@@ -74,7 +78,9 @@ public final class BlockProducer {
         // addBlock's reorg-window guard closes the residual race. Likewise a DEGRADED engine
         // (failed post-pop peripheral revert or failed restore): local state is suspect, addBlock
         // would refuse the block with NODE_DEGRADED anyway, and mining on it would waste the PoW.
-        if (engine.isReorgInProgress() || engine.isDegraded()) {
+        // Likewise a node that has not yet synced (the production gate): a block it mines on a tip
+        // it has not compared with the network's is a capture lever of its own.
+        if (!mayProduce.getAsBoolean() || engine.isReorgInProgress() || engine.isDegraded()) {
             return Optional.empty();
         }
         Block candidate = BlockAssembler.assemble(engine, mempool, miner, nowMillis.getAsLong());
@@ -83,7 +89,20 @@ public final class BlockProducer {
         // The stamp dry-run commits BOTH header values — the exact (burn-aware) supply and, when
         // the accumulator is on, the state root — from one execution of this candidate, before
         // the PoW binds them into the header hash (009 T051: assemble -> dry-run -> stamp -> mine).
-        engine.stampStateRoot(block);
+        // A refused stamp leaves the header unstamped and addBlock would refuse the very same
+        // candidate, so it is never mined: the PoW would be spent on a block no node accepts.
+        ExecutionStatus stamp = engine.stampStateRoot(block);
+        if (stamp != ExecutionStatus.SUCCESS) {
+            // IS_SYNCING is the ordinary race with a header-sync round. Anything else is the engine
+            // refusing the producer's own candidate — a poisoned mempool or a producer bug — which
+            // used to surface as a rejected mined block and must not go quiet at the default level.
+            if (stamp == ExecutionStatus.IS_SYNCING) {
+                log.debug("candidate at height {} refused by its own dry run ({}); not mined", block.id(), stamp);
+            } else if (refusalLogDue()) {
+                log.warn("candidate at height {} refused by its own dry run ({}); not mined", block.id(), stamp);
+            }
+            return Optional.empty();
+        }
         // Abandon the search once the tip is no longer this candidate's parent: the block could only
         // become an orphan, and the loop then re-assembles on the new tip instead of grinding a
         // dead candidate to completion (an interrupted stop() also ends the search).
@@ -110,9 +129,33 @@ public final class BlockProducer {
         return Optional.of(block);
     }
 
+    /**
+     * Whether a refused-candidate warning may be logged now: at most one per
+     * {@link #PRODUCE_FAILURE_LOG_INTERVAL_MS}, the first always. With pacing disabled the loop
+     * retries a refused candidate immediately, so an unthrottled line would flood the log.
+     */
+    private boolean refusalLogDue() {
+        long now = nowMillis.getAsLong();
+        long last = lastRefusalLogMs;
+        if (last != Long.MIN_VALUE && now - last < PRODUCE_FAILURE_LOG_INTERVAL_MS) {
+            return false;
+        }
+        lastRefusalLogMs = now;
+        return true;
+    }
+
     /** Sets a listener called with each block this producer mines (e.g. to gossip it). */
     public void setOnProduced(Consumer<Block> listener) {
         this.onProduced = listener;
+    }
+
+    /**
+     * Sets the condition under which this producer may mine at all; while it is false
+     * {@link #produce()} stands down. Default: always. The node closes it until its first sync round
+     * has completed, so it never mines on a tip it has not yet compared with the network's.
+     */
+    public void setProductionGate(BooleanSupplier mayProduce) {
+        this.mayProduce = mayProduce;
     }
 
     /**

@@ -168,6 +168,21 @@ public interface LedgerContract {
     }
 
     /**
+     * The engine boots its retention floor from the highest prune cutoff, so a later, lower one —
+     * the prune after a tip that shrank — must not lower it: the journals below the first are gone.
+     */
+    @Test
+    default void journalsPrunedBelowKeepsTheHighestCutoffEvenWhenALaterOneIsLower() throws Exception {
+        Ledger ledger = newLedger();
+        assertEquals(0L, ledger.journalsPrunedBelow(), "nothing pruned yet");
+
+        ledger.pruneJournals(30);
+        ledger.pruneJournals(20);
+
+        assertEquals(30L, ledger.journalsPrunedBelow());
+    }
+
+    /**
      * The journal-path twin of {@link #applyThenRevertRestoresTheWholeLedgerByteForByte}: the
      * executor records each block's mutations with {@link Ledger#applyBlock} and a reorg replays
      * them through {@link Ledger#revertBlock} — WITHDRAW mapped to a credit, DEPOSIT to a debit,

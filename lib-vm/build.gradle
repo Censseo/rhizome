@@ -17,7 +17,9 @@ dependencies {
     // PINNED at 1.7.5: WasmVm.preScanModule mirrors this exact version's parser internals
     // (OpCode.signature table, section decoders, count-sized pre-allocations). Bumping Chicory
     // without re-verifying the mirror silently reopens the poison-DEPLOY allocation vector —
-    // see the preScanModule javadoc and WasmPreScanCountsTest.
+    // see the preScanModule javadoc and WasmPreScanCountsTest. A bump also needs a new run of the
+    // gas cost benchmark (./gradlew :lib-vm:test -Dbench=on --tests "rhizome.vm.GasCostBenchmark"):
+    // module validation is priced per byte from measurements of this version.
     // `implementation`, not `api`: no public signature in lib-vm mentions a Chicory type
     // (WasmVm's public surface is byte[]/HostState/GasMeter, and the two ChicoryException
     // subclasses are package-private). Exporting it put the parser on the compile classpath of

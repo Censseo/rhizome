@@ -14,6 +14,11 @@ import rhizome.core.blockchain.Issuance;
 import rhizome.core.blockchain.Miner;
 import rhizome.core.blockchain.NetworkParameters;
 import rhizome.core.blockchain.TestNodeStores;
+import rhizome.core.box.Box;
+import rhizome.core.box.BoxPayload;
+import rhizome.core.box.BoxProcessor;
+import rhizome.core.box.DefaultBoxProcessor;
+import rhizome.core.box.InMemoryBoxStore;
 import rhizome.core.ledger.InMemoryLedger;
 import rhizome.core.ledger.LedgerSnapshot;
 import rhizome.core.ledger.PublicAddress;
@@ -21,6 +26,8 @@ import rhizome.core.mempool.ExecutionStatus;
 import rhizome.core.merkletree.MerkleTree;
 import rhizome.core.transaction.Transaction;
 import rhizome.core.transaction.TransactionAmount;
+import rhizome.core.transaction.TransactionImpl;
+import rhizome.core.transaction.TransactionKind;
 import rhizome.crypto.PrivateKey;
 import rhizome.crypto.PublicKey;
 import rhizome.crypto.SHA256Hash;
@@ -35,9 +42,9 @@ import static rhizome.crypto.Crypto.generateKeyPairTyped;
  * scenario here is one con varied: a miner claiming a burn its body never performed (BURN-01),
  * burning past the debt to undershoot the live target (BURN-02), claiming a NEGATIVE burn to
  * over-mint (BURN-03), or routing revenue into a channel hoping the pool never hears of it
- * (BURN-04). The reversal and the economics close the family: a reorg across a burning block must
- * not mis-restore (BURN-05), and burning to raise the subsidy must stay unprofitable below full
- * hashrate (BURN-06).
+ * (BURN-04) or through a rent collection (BURN-08). The reversal and the economics close the
+ * family: a reorg across a burning block must not mis-restore (BURN-05), and burning to raise the
+ * subsidy must stay unprofitable below full hashrate (BURN-06).
  *
  * <p>Fixture: the shared curve-active profile with the target lowered so a funded chain sits
  * ABOVE the live target from genesis — the regime where the burn is live. Blocks are hand-mined
@@ -57,16 +64,21 @@ class BurnAttackTest {
                          PublicAddress sender, PublicAddress miner) {}
 
     private Chain chain() {
+        return chain(params(), 50_000_000L, null);
+    }
+
+    /** As {@link #chain()}, over {@code p}, a sender funded with {@code funded}, and optional boxes. */
+    private Chain chain(NetworkParameters p, long funded, BoxProcessor boxes) {
         AtomicLong clock = new AtomicLong(1_000_000L);
         var pair = generateKeyPairTyped();
         PublicAddress sender = PublicAddress.of(pair.publicKey());
-        LedgerSnapshot snapshot = new LedgerSnapshot("t", 0, params().chainId());
-        snapshot.put(sender, new TransactionAmount(50_000_000L));
+        LedgerSnapshot snapshot = new LedgerSnapshot("t", 0, p.chainId());
+        snapshot.put(sender, new TransactionAmount(funded));
         InMemoryLedger ledger = new InMemoryLedger();
         InMemoryChainStore store = new InMemoryChainStore();
-        ChainEngine engine = ChainEngine.boot(params(), TestNodeStores.mixing(ledger, store), snapshot)
-            .clock(clock::get)
-            .build();
+        ChainEngine.Boot boot = ChainEngine.boot(p, TestNodeStores.mixing(ledger, store), snapshot)
+            .clock(clock::get);
+        ChainEngine engine = (boxes == null ? boot : boot.boxes(boxes)).build();
         return new Chain(engine, clock, pair.publicKey(), pair.privateKey(), sender,
             PublicAddress.random());
     }
@@ -377,5 +389,116 @@ class BurnAttackTest {
             feeTx(honest, honestFee, 0));
         assertEquals(ExecutionStatus.SUCCESS, honest.engine().addBlock(otherBranch),
             "a valid burning block is not misbehaviour on its own branch");
+    }
+
+    /**
+     * The BURN-08 fixture profile: a 3-block storage period at a rent factor large enough that the
+     * rent of one period (about 8 200 base units for an empty box) is a visible burn.
+     */
+    private static NetworkParameters rentParams() {
+        return params().toBuilder().storagePeriodBlocks(3).storageFeeFactor(100).minValuePerByte(1).build();
+    }
+
+    /**
+     * What one rent-collecting block did: the box rent it pooled, the burn it performed and the debt
+     * it carried.
+     */
+    private record Collected(long rent, long burned, long debt) {}
+
+    /**
+     * Creates a box at height 2, lets it expire over heights 3 and 4, then collects it at height 5
+     * through a block whose {@code BOX_COLLECT} names a THIRD-PARTY recipient (an address of the
+     * miner's other wallet, the way a miner would try to keep the rent out of the pool). First the
+     * block that under-delivers the burn is refused, with nothing moved, then the honest block
+     * applies, and a pop restores everything byte for byte before the honest block re-applies.
+     */
+    private Collected collectRentAt(long funded) {
+        NetworkParameters p = rentParams();
+        Chain c = chain(p, funded, new DefaultBoxProcessor(new InMemoryBoxStore(), p));
+        byte[] boxId = Box.deriveId(c.sender(), 0);
+        Transaction create = TransactionImpl.builder()
+            .from(c.sender()).to(c.sender()).signingKey(c.key())
+            .amount(new TransactionAmount(50_000L)).fee(new TransactionAmount(0))
+            .chainId(p.chainId()).nonce(0).timestamp(c.clock().get())
+            .kind(TransactionKind.BOX_CREATE).data(BoxPayload.encodeCreate(java.util.List.of()))
+            .gasLimit(0).gasPrice(0).build();
+        create.sign(c.priv());
+        assertEquals(ExecutionStatus.SUCCESS, c.engine().addBlock(unburnedBlock(c, create)));
+        assertEquals(ExecutionStatus.SUCCESS, c.engine().addBlock(unburnedBlock(c)));
+        assertEquals(ExecutionStatus.SUCCESS, c.engine().addBlock(unburnedBlock(c)));
+        assertEquals(4, c.engine().height());
+
+        Box boxBefore = c.engine().box(boxId);
+        long rent = 100 * boxBefore.serializedSize(); // height 5: exactly one 3-block period elapsed
+        PublicAddress collector = PublicAddress.random();
+        Transaction collect = TransactionImpl.builder()
+            .kind(TransactionKind.BOX_COLLECT).from(PublicAddress.empty()).to(collector)
+            .amount(new TransactionAmount(0)).fee(new TransactionAmount(0)).isTransactionFee(false)
+            .chainId(p.chainId()).nonce(0).timestamp(c.clock().get())
+            .data(BoxPayload.encodeTarget(boxId)).build();
+
+        long parent = parentSupplyOf(c);
+        long minted = Issuance.minted(p, 5, parent, c.engine().difficulty(), java.util.List.of());
+        long debt = Burn.debt(p, 5, parent, minted);
+        long burned = Burn.burned(p, 5, rent, debt);
+        assertTrue(burned > 0, "fixture sanity: the collected rent really burns");
+        long minerBefore = c.engine().confirmedBalance(c.miner());
+
+        // The miner's escape: collect the rent into another address and commit no burn.
+        assertEquals(ExecutionStatus.INVALID_SUPPLY,
+            c.engine().addBlock(blockWith(c, parent + minted, collect)),
+            "rent collected by a BOX_COLLECT is pooled: a block that burns none of it is a forgery");
+        assertEquals(4, c.engine().height(), "the refusal must not extend the chain");
+        assertEquals(boxBefore, c.engine().box(boxId), "the refused block moved no box state");
+        assertEquals(minerBefore, c.engine().confirmedBalance(c.miner()));
+        assertEquals(0, c.engine().confirmedBalance(collector));
+
+        Block honest = blockWith(c, parent + minted - burned, collect);
+        assertEquals(ExecutionStatus.SUCCESS, c.engine().addBlock(honest));
+        assertEquals(parent + minted - burned, c.engine().headerAt(5).supply(),
+            "the burn is min(share of the rent, debt), the rent included");
+        assertEquals(minerBefore + p.miningReward(5, parent) + rent - burned,
+            c.engine().confirmedBalance(c.miner()),
+            "the miner is paid the rent and burns out of it, like rent paid by an update or a spend");
+        assertEquals(0, c.engine().confirmedBalance(collector), "the named recipient is paid no rent");
+        assertEquals(boxBefore.value() - rent, c.engine().box(boxId).value());
+
+        rhizome.core.blockchain.ChainEngineTestAccess.popBlock(c.engine());
+        assertEquals(parent, c.engine().headerAt(c.engine().height()).supply());
+        assertEquals(minerBefore, c.engine().confirmedBalance(c.miner()));
+        assertEquals(boxBefore, c.engine().box(boxId), "the pop restores the box exactly");
+        assertEquals(ExecutionStatus.SUCCESS, c.engine().addBlock(honest));
+        assertEquals(parent + minted - burned, c.engine().headerAt(5).supply(),
+            "the re-applied block destroys the identical amount");
+        return new Collected(rent, burned, debt);
+    }
+
+    /** A block with no fee flow, so no burn: committed supply is the unburned ceiling. */
+    private Block unburnedBlock(Chain c, Transaction... txs) {
+        long parent = parentSupplyOf(c);
+        long minted = Issuance.minted(c.engine().params(), c.engine().height() + 1, parent,
+            c.engine().difficulty(), java.util.List.of());
+        return blockWith(c, parent + minted, txs);
+    }
+
+    /**
+     * BURN-08 — Take rent out of the burn pool: a miner that collects an expired box with
+     * {@code BOX_COLLECT}, naming another of its own addresses, hoping the rent reaches that
+     * address as released value (the pool is only what is credited to the miner) and the burn
+     * never sees it. The rent is paid to the miner and pooled whichever address the collect names,
+     * so the burn destroys {@code min(⌊rent × share⌋, debt)} out of it: a block that commits
+     * nothing burned for it dies on the exact identity, the honest block applies, and the pop
+     * restores the box, both balances and the supply exactly. Run in both regimes — the share
+     * binding (debt far above it) and the debt binding (supply barely above the target).
+     */
+    @Test
+    void rentCollectedThroughABoxCollectIsPooledWhoeverTheCollectNamesAsRecipient() {
+        Collected shareBound = collectRentAt(50_000_000L);
+        assertEquals(shareBound.rent() / 2, shareBound.burned(), "far above target: the share binds");
+        assertTrue(shareBound.debt() > shareBound.burned());
+
+        Collected debtBound = collectRentAt(rentParams().supplyTarget());
+        assertEquals(debtBound.debt(), debtBound.burned(), "barely above target: the debt binds");
+        assertTrue(debtBound.burned() < debtBound.rent() / 2);
     }
 }

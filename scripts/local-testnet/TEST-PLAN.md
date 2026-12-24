@@ -37,7 +37,7 @@ binaire-là.
 ### Pourquoi 30 nœuds et 10 mineurs
 
 1. **Partition en deux camps égaux de 15**, 5 mineurs chacun : la forme qui fabrique l'égalité
-   de travail que le départage par tip hash doit trancher (S7/S15), avec assez de mineurs par
+   de travail que le départage par condensat de PoW doit trancher (S7/S15), avec assez de mineurs par
    camp pour que les deux branches avancent à cadence comparable.
 2. **Les mineurs sont répartis régulièrement sur l'anneau** (indices `k·N/M` = 0, 3, 6, … 27),
    pas groupés : un bloc miné traverse plusieurs sauts de gossip avant d'atteindre le mineur
@@ -60,7 +60,7 @@ testnet multi-machines, coût de validation.
 
 > **Ce que devnet ne peut PAS exercer, par construction.** À difficulté plancher (6) le retarget,
 > la défense timewarp et les bornes de difficulté (POW/TIME) sont inertes ; et comme `devnet()`
-> démarre à supply ~0 sous une cible S\* ≈300M PDN, la dette de burn reste 0 pour toujours — donc
+> démarre à supply ~0 sous une cible S\* ≈300M RHZ, la dette de burn reste 0 pour toujours — donc
 > **le burn, le franchissement de cible, le plancher R_min et la décroissance (BURN/DECAY/SUPPLY/
 > FLOOR, features 008/009) ne se déclenchent jamais** sur ce réseau. Ces familles ne sont prouvées
 > qu'en JUnit (`TestNetwork.CURVE_ACTIVE`). L'analyse complète des manques est dans la section
@@ -256,8 +256,8 @@ avance avant l'envoi suivant. La cadence s'auto-régule sur celle des blocs — 
 transactions valides, jamais un flot de doublons invalides qui ferait pénaliser le pair.
 
 - **`sim-tx.sh`** — 8 portefeuilles dotés chacun par un mineur *différent* (la récompense est
-  de ~2,78 PDN par bloc : un seul mineur mettrait des minutes à financer 8 portefeuilles),
-  puis transferts de 0,001 PDN vers un pair tiré au hasard, **soumis à un nœud tiré au
+  de ~2,78 RHZ par bloc : un seul mineur mettrait des minutes à financer 8 portefeuilles),
+  puis transferts de 0,001 RHZ vers un pair tiré au hasard, **soumis à un nœud tiré au
   hasard** — c'est ce qui teste le gossip à l'échelle du réseau plutôt qu'un seul mempool.
   Journal CSV : `.testnet/sim/tx.csv`.
 - **`sim-contract.sh`** — déploie `counter.wasm` et `token.wasm` (les templates du dashboard),
@@ -267,7 +267,7 @@ transactions valides, jamais un flot de doublons invalides qui ferait pénaliser
   `statecheck.py` compare l'état sur les 30 nœuds.
   - Le gaz : le protocole accepte `gasPrice 0` mais **le wallet CLI le refuse** (garde-fou
     client). On travaille donc à `gasPrice 1`, ce qui impose de dimensionner `gasLimit` : le
-    montant réservé à l'admission est `gasLimit × gasPrice`, soit 10 PDN pour la valeur par
+    montant réservé à l'admission est `gasLimit × gasPrice`, soit 10 RHZ pour la valeur par
     défaut (100 000). Un `gasLimit` de plusieurs millions dépasserait le solde du portefeuille
     et la transaction serait refusée pour insuffisance de fonds **sans jamais atteindre la VM**.
     Coût mesuré d'un déploiement : ~22 700 unités de gaz.
@@ -389,8 +389,9 @@ Notation : hauteur du nœud `i` = `h_i` (via `curl -s http://127.0.0.1:$((BASE+i
 1. Partition, en visant l'égalité **stricte** de `totalWork` entre les deux camps.
 2. Relever les deux tips, puis rebrancher.
 3. **Passe si** : la convergence se fait en un round ; un seul camp reorg ; le camp gagnant est
-   celui dont le `tipHash` est **lexicographiquement le plus petit** ; aucune oscillation
-   ensuite.
+   celui dont le condensat de PoW `H(hash‖nonce)` est le plus petit (non-signé), et non plus
+   celui dont le `tipHash` l'est — le hash exclut le nonce, donc se prévisualise sans travail ;
+   aucune oscillation ensuite.
    *Limite connue* : sous course de minage, le camp qui produit le bloc suivant gagne par le
    travail avant que le départage n'ait à trancher. L'égalité stricte doit être capturée au
    moment exact du pontage, sinon le résultat n'est pas attribuable au départage — le test
@@ -449,9 +450,11 @@ Notation : hauteur du nœud `i` = `h_i` (via `curl -s http://127.0.0.1:$((BASE+i
    montant/destinataire/nonce altérés **sous signature**, expéditeur et clé de signature
    échangés, rejeu d'une transaction déjà minée, double dépense au même nonce, corps malformés
    et surdimensionnés, POST cross-site et forme DNS-rebinding.
-2. **Passe si** : chaque refus porte le **statut exact** attendu (`INVALID_TRANSACTION_AMOUNT`,
-   `BALANCE_TOO_LOW`, `INVALID_CHAIN_ID`, `INVALID_SIGNATURE`, `WALLET_SIGNATURE_MISMATCH`,
-   `INVALID_TRANSACTION_NONCE`) et non un « refusé » générique ; le nonce futur est admis mais
+2. **Passe si** : chaque refus porte le **statut exact** attendu (`BALANCE_TOO_LOW`,
+   `INVALID_CHAIN_ID`, `INVALID_SIGNATURE`, `WALLET_SIGNATURE_MISMATCH`,
+   `INVALID_TRANSACTION_NONCE`) et non un « refusé » générique — sauf une quantité négative
+   (montant, frais), que le décodeur JSON refuse avant le consensus (CODEC-11) : 400 sans statut
+   applicatif, comme les corps malformés ; le nonce futur est admis mais
    **ne déplace ni solde ni nonce** tant que le trou n'est pas comblé ; et le refus est
    **gratuit** — le nœud victime continue de produire, une transaction valide de la même source
    passe encore, `degraded` reste `null`.
@@ -846,7 +849,7 @@ c'est le restant de l'« à reporter dans l'outillage versionné » de campagne 
    sain (zéro pénalité depuis, plusieurs heures) ; à réexaminer si ça revient. La convergence
    s'est faite quand même au relancement suivant.
 4. Financement des sims : dotés AVANT le lancement des simulateurs depuis la clé de genèse
-   staging `hot` (allocation : 10M PDN) — 8×50 PDN (workers) + 500 PDN (portefeuille de
+   staging `hot` (allocation : 10M RHZ) — 8×50 RHZ (workers) + 500 RHZ (portefeuille de
    contrats), frais `MIN_FEE`, nonce attendu entre chaque envoi. Les `fund_workers`/`fund_owner`
    des sims détectent « déjà doté » et passent : ni attente de maturité des coinbases, ni
    dépendance aux clés de mineurs, ni faucet.
@@ -929,14 +932,14 @@ item de la liste « testable maintenant » a été couvert, produit sans défaut
   portant le filigrane**, 200 au-dessus. Nœud arrêté et purgé après le test.
 - **Boxes** : flux complet sur staging (create avec registres i64/bytes/bool, show, list par
   propriétaire, update topup+registres, spend) — cohérence `/box` **5/5 nœuds identiques** au
-  même tip, comptabilité exacte (spend libère 7 PDN pile, frais décomptés), livre de loyer
+  même tip, comptabilité exacte (spend libère 7 RHZ pile, frais décomptés), livre de loyer
   vivant (`rentPaidHeight`, `expiresAtHeight`). Au passage : `box-update` **remplace** la liste
   entière des registres (perte des non-mentionnés, 103→93 octets) — sémantique à connaître.
 - **Tokens natifs** : mint (TSTN, 1 M, déc. 4), transfer, burn — tous minés, soldes exacts
   (999 700/300/999 600) et `totalSupply` décrémenté par le burn (999 900), identiques sur les
   nœuds interrogés. Piège de mesure rencontré (encore) : lire un solde avant le minage de la tx
   suivante fausse le verdict — l'attente de nonce doit être re-ancrée avant CHAQUE envoi.
-- **Faucet contre le réseau réel** : drip nominal miné à travers le maillage multi-hôtes (1 PDN
+- **Faucet contre le réseau réel** : drip nominal miné à travers le maillage multi-hôtes (1 RHZ
   confirmé on-chain), cooldown 429, adresse malformée 400, challenge à usage unique 400 au
   rejeu, budget quotidien décompté. Un 503 sur envoi très rapproché = course de nonce entre
   drips (le faucet ne sérialise pas ses `wallet send`) — à usage humain, sans effet ; noté.
@@ -958,8 +961,8 @@ item de la liste « testable maintenant » a été couvert, produit sans défaut
 
 **Port des suites vers un profil arbitraire + première exécution tx/wallet/net/contract sur le
 réseau réel (2026-09-28 soir).** Le port identifié plus haut a été fait et prouvé dans les deux
-sens. Ce qui a changé : `suite_fee_pdn()` dans suite-common (frais minimaux du profil au format
-PDN ; devnet = 0.0000 → comportement inchangé), `fund_from_miners` paie ses envois, les défauts
+sens. Ce qui a changé : `suite_fee_rhz()` dans suite-common (frais minimaux du profil au format
+RHZ ; devnet = 0.0000 → comportement inchangé), `fund_from_miners` paie ses envois, les défauts
 de `sign_send` (suite-tx) et les littéraux de site dérivent de `profile_get CHAIN_ID/MIN_FEE`
 (les valeurs DÉLIBÉRÉES restent : chaîne étrangère 999, frais 5000 du TX-02, débordements),
 suite-net/contract forgent avec le chainId du profil, suite-wallet paie ses `send`/`box-*`/
@@ -1171,7 +1174,7 @@ orthographié localhost (devnet) ; la propriété réelle — quatre orthographe
 identité — est désormais ce que le test affirme (≤1). **VM-T09/VM-T15** : `REMOTE=NODES-1`
 vaut 29 par défaut (flotte devnet) — sur staging il faut `RHIZOME_TESTNET_NODES=5` (REMOTE=4).
 **suite-contract sur staging** : la dotation devnet est insuffisante (frais de stockage à la
-période pleine — ~1 an — des déploiements wasm), re-doté 500 PDN/clé depuis `hot` ; et les
+période pleine — ~1 an — des déploiements wasm), re-doté 500 RHZ/clé depuis `hot` ; et les
 re-passes rapprochées culbutent sur les nonces en vol — attendre la stabilisation du nonce et
 un mempool vide entre deux passes. Dernière leçon opérationnelle : **une passe de suite
 affame l'API des petits nœuds** (boucle d'événements occupée par le service peer — même
@@ -1271,12 +1274,12 @@ rôle du nœud. Hash de genesis lu via `GET /block?blockId=1` :
 ### Faucet (chantier 5), exercé pour la première fois
 
 Clé de répétition générale dédiée (jamais celle du genesis, inaccessible), financée depuis la
-coinbase d'un mineur (3 PDN, frais 0,5 PDN ≥ `minFee`). `faucet.py` lancé contre le réseau réel
+coinbase d'un mineur (3 RHZ, frais 0,5 RHZ ≥ `minFee`). `faucet.py` lancé contre le réseau réel
 (`--pow-difficulty-bits 8` pour un temps de résolution raisonnable en test) :
 
 | cas | résultat |
 |---|---|
-| drip nominal (challenge résolu, adresse fraîche) | `200 SUCCESS`, tx minée, solde du destinataire confirmé à 1 PDN |
+| drip nominal (challenge résolu, adresse fraîche) | `200 SUCCESS`, tx minée, solde du destinataire confirmé à 1 RHZ |
 | second drip, même adresse, immédiat | `429 address in cooldown` |
 | adresse malformée | `400 invalid address`, aucune transaction émise |
 | challenge invalide/rejoué | `400 invalid, expired or already-used challenge` |
@@ -1302,7 +1305,7 @@ aucune fausse alerte, ce qui est le résultat attendu sur un réseau convergé e
 
 ### CI (chantier 7)
 
-`.github/workflows/ci.yml` activé (copié depuis `.github/ci-workflow.yml.example`, resté inactif
+`.github/workflows/ci.yml` activé (copié depuis l'exemple `.github/ci-workflow.yml.example`, supprimé depuis, resté inactif
 faute de permission `workflows` sur le compte qui l'avait généré) : build + suite complète sur
 push/PR vers `master`, plus revue de dépendances sur PR.
 
@@ -1880,8 +1883,8 @@ calendrier imposé fait descendre la difficulté 18 → 15 → 11 → 7 → **6,
 
 **Redémarrage.** Au sommet de la montée du balayage (difficulté 18, valeur non triviale), la victime
 est redémarrée : elle revient avec la **même** difficulté et le **même** tip. La difficulté est donc
-bien reconstruite depuis les horodatages stockés, jamais lue dans un cache — le défaut Pandanite qui
-avait forcé une exception codée en dur sur les blocs 536100-536200.
+bien reconstruite depuis les horodatages stockés, jamais lue dans un cache — le défaut classique d'une
+difficulté en cache, périmée après un pop, qui force une exception codée en dur par hauteur.
 
 ### Timewarp : la médiane de 3, prise sur le fait
 
@@ -2161,7 +2164,7 @@ wallet CLI et produit des échecs qui n'étaient pas ceux du nœud. À vérifier
 
 Restent hors de portée de ce testnet, inchangé depuis la campagne 6 — mais désormais **vérifié plutôt
 qu'affirmé** : **BURN/DECAY/SUPPLY/FLOOR** (la batterie `chain` mesure `burnDebt=0`, `burned=0` : la
-dette ne peut pas naître sous une cible de ~300 M PDN), **POW/TIME** (difficulté relevée à 6 sur les
+dette ne peut pas naître sous une cible de ~300 M RHZ), **POW/TIME** (difficulté relevée à 6 sur les
 728 blocs balayés, donc retarget, timewarp et bornes de difficulté inertes). Restent non exercés :
 **snap-sync** et **pruning**, **REORG_TOO_DEEP** et les checkpoints, le **minage égoïste/grinding**
 (exige un mineur tricheur), https/`RHIZOME_PEER_TOKEN`/`RHIZOME_PROTECT_READS`, et la **reversal
@@ -2198,8 +2201,8 @@ JUnit `E2E`. Le plancher composant `./gradlew adversarial` était **vert** avant
 | S3 PEX | **PASS** | 18 pairs par nœud (cap anti-éclipse), sans doublon |
 | S5 panne mineur | **PASS** | miner-9 arrêté, observateur node10 croît 296→302 |
 | S6 resync | **PASS** | miner-9 relancé → h=311, degraded null, reorgInProgress false |
-| S7 partition 15/15 + guérison | **PASS** | partition **étanche** (0 pair cross-camp mesuré via `/peers`) ; camp A travail=27776 vs camp B=27584 ; après **2 ponts** `/add_peer` croisés, retour à tip unique en **~40 s** ; camp B a `REORGED` sur la branche A la plus lourde ; solde miner-27 **identique** (299,1364 PDN) vu des deux ex-camps (annulation par journaux d'undo) ; **aucun ban** (`syncPeersBanned=0` partout), degraded null tout du long ; convergence finale h=274 écart=0 tip unique sur 30 |
-| S8 wallet E2E | **PASS** | 2,5 PDN via node 3 → solde identique lu sur node 29 distant ; token natif (mint 1e6 RHZT, transfert 250, soldes 999750/250 sur node 20 distant) et box natif (valeur 1 PDN, registre str, visible node 25 distant) exercés en plus |
+| S7 partition 15/15 + guérison | **PASS** | partition **étanche** (0 pair cross-camp mesuré via `/peers`) ; camp A travail=27776 vs camp B=27584 ; après **2 ponts** `/add_peer` croisés, retour à tip unique en **~40 s** ; camp B a `REORGED` sur la branche A la plus lourde ; solde miner-27 **identique** (299,1364 RHZ) vu des deux ex-camps (annulation par journaux d'undo) ; **aucun ban** (`syncPeersBanned=0` partout), degraded null tout du long ; convergence finale h=274 écart=0 tip unique sur 30 |
+| S8 wallet E2E | **PASS** | 2,5 RHZ via node 3 → solde identique lu sur node 29 distant ; token natif (mint 1e6 RHZT, transfert 250, soldes 999750/250 sur node 20 distant) et box natif (valeur 1 RHZ, registre str, visible node 25 distant) exercés en plus |
 | S9 contrats distribués | **PASS** | `sim-contract.sh check` : 1 état par groupe de tip (compteur + token WASM), 0 divergence d'exécution |
 | **S18** burn natif *(BURN/SUPPLY/FLOOR, nouveau)* | **PASS** | supply amorcée au-dessus de la cible par snapshot ; burn capturé en direct (bloc 121 `burned=35000`, bloc 122 `burned=15000`) ; supply tirée sous son genesis ; 3 nœuds bit-à-bit + 4ᵉ nœud neuf convergent sur la chaîne brûlée. Détail plus bas |
 | **S19** crash `kill -9` + recovery *(PERS/A6, nouveau)* | **PASS** | SIGKILL d'un mineur en pleine prod ×3 : base rouverte sans corruption, non tronquée, nonce non régressé, témoin bit-à-bit (17500/0), survivants continuent. Détail plus bas |
@@ -2215,9 +2218,9 @@ valide nonce-0 ensuite = `SUCCESS`), et `degraded` est resté null.
 
 | Famille | Attaque | Statut renvoyé | Verdict |
 |---|---|---|---|
-| INFL | montant négatif (−100000) | `INVALID_TRANSACTION_AMOUNT` (400) | rejeté |
+| INFL | montant négatif (−100000) | 400 sans statut : refusé par le décodeur JSON avant le consensus (CODEC-11 ; `INVALID_TRANSACTION_AMOUNT` avant L47) | rejeté |
 | INFL | montant `Long.MAX` | `BALANCE_TOO_LOW` (400) | rejeté |
-| INFL | dépense > solde (100 PDN d'un compte 5 PDN) | `BALANCE_TOO_LOW` (400) | rejeté |
+| INFL | dépense > solde (100 RHZ d'un compte 5 RHZ) | `BALANCE_TOO_LOW` (400) | rejeté |
 | SIG | chainId=999 (rejeu inter-réseau) | `INVALID_CHAIN_ID` (400) | rejeté |
 | SIG | montant altéré sous signature (abordable) | `INVALID_SIGNATURE` (400) | rejeté |
 | SIG | destinataire altéré sous signature | `INVALID_SIGNATURE` (400) | rejeté |
@@ -2265,7 +2268,7 @@ sache où se trouve la frontière, et pour ne pas laisser « 30 nœuds, tout PAS
 couverture qu'il n'a pas. Deux propositions de scénarios (S18, S19) en sortent, listées en fin.
 
 **A. Le burn 008/009 sur le binaire natif — était un trou, désormais couvert par S18.**
-`devnet()` hérite `supplyTarget = 2 997 924 580 000` (≈300M PDN) et démarre à une supply ~0, donc
+`devnet()` hérite `supplyTarget = 2 997 924 580 000` (≈300M RHZ) et démarre à une supply ~0, donc
 `debt = max(0, supply − S*(h))` reste **0 pour toujours** en régime normal (il faudrait miner ~100M
 blocs pour croiser S\*) : le burn/décroissance ne se déclenche jamais sur un devnet *ordinaire*.
 **Correction d'une affirmation trop forte d'une version antérieure de cette section** : le burn
@@ -2400,8 +2403,8 @@ campagne** (0 occurrence sur ~1950 lignes de `monitor.csv`).
 | S4 Churn (31ᵉ nœud) | **PASS** | Nœud 30 rattrape la hauteur commune en **15-20 s**, 18 pairs, `degraded=null` |
 | S5 Panne d'un mineur | **PASS** | Mineur 3 arrêté ~2,5 min : les 29 restants croissent sans arrêt (h 18→25), écart=0, zéro `degraded`, zéro ban, zéro éclipse |
 | S6 Redémarrage | **PASS** | Le nœud 3 rattrape en **~20 s**, `reorgInProgress` reste `false` (retard, pas divergence) |
-| S7 Partition 15/15 | **PASS** | Partition étanche (pairs de chaque camp confirmés 100 % internes via `/peers`) ; camp B (15-29) en tête de 6 blocs / 576 unités de travail au moment du pont ; guérison en **< 20 s** après quelques ponts croisés seulement (pas un pont exhaustif) ; `tips distincts: 1`, `écart=0` sur les 30 nœuds, aucun `degraded`, aucun ban ; soldes de miner-0 et miner-27 **identiques bit-à-bit** (35,1099 PDN et 33,5923 PDN) vus depuis un nœud de chaque ancien camp |
-| S8 Wallet E2E | **PASS** | 1,5 PDN émis via le nœud 3 (`app-wallet send`) vers l'adresse du mineur 9, confirmé sur le nœud 29 en **~12 s**, `status: SUCCESS` |
+| S7 Partition 15/15 | **PASS** | Partition étanche (pairs de chaque camp confirmés 100 % internes via `/peers`) ; camp B (15-29) en tête de 6 blocs / 576 unités de travail au moment du pont ; guérison en **< 20 s** après quelques ponts croisés seulement (pas un pont exhaustif) ; `tips distincts: 1`, `écart=0` sur les 30 nœuds, aucun `degraded`, aucun ban ; soldes de miner-0 et miner-27 **identiques bit-à-bit** (35,1099 RHZ et 33,5923 RHZ) vus depuis un nœud de chaque ancien camp |
+| S8 Wallet E2E | **PASS** | 1,5 RHZ émis via le nœud 3 (`app-wallet send`) vers l'adresse du mineur 9, confirmé sur le nœud 29 en **~12 s**, `status: SUCCESS` |
 | S9 Contrat distribué | **PASS** | Compteur + token déployés et exercés en continu (simulateur relancé après un incident d'outillage, voir correctifs) ; `sim-contract.sh check` : 4 groupes de tip (décalage de gossip normal sous charge), **exactement 1 état par groupe** — aucune divergence d'exécution |
 | S10 Supervision | **PASS** | `monitor.csv` : `degraded` reste `"null"` sur les ~1950 lignes couvrant toute la campagne (vérifié par lecture directe des valeurs distinctes de la colonne, pas par estimation) |
 | S11 Pair perdu en reorg (P1) | **PASS** | Nœud vanguard (5) bridgé en tête-à-tête avec sa seule source (nœud 20) ; guet `grep`-pur sur `reorgInProgress` : source tuée à l'instant exact où la fenêtre s'ouvre (`reorgInProgress:true` capté) → hauteur du vanguard **44 → 59** après coup (pas de troncature), `degraded=null`, `reorgInProgress=false` retombé, `mempool=1`, `peers=18` — reprise complète via un autre pair |
@@ -2427,7 +2430,7 @@ découvrir à chaque campagne.
 genesis.** `deploy_all` → `fund_owner` a un délai de dotation de 300 s ; juste après le genesis,
 aucun mineur n'a encore gagné assez pour doter le portefeuille de contrats, `fund_owner` retourne
 1, et sous `set -e` cela tuait tout le `start` en arrière-plan avec une seule ligne de log
-(« dotation … : 0 PDN demandés ») et rien d'autre — la même classe de silence que les boucles de
+(« dotation … : 0 RHZ demandés ») et rien d'autre — la même classe de silence que les boucles de
 `sim-tx.sh` et le `loop()` de ce même script avaient déjà appris à éviter (voir correctifs de la
 campagne 3). Corrigé (voir Correctifs livrés) ; contournement immédiat pendant cette campagne :
 déploiement manuel via `app-wallet` une fois le réseau à hauteur suffisante.
@@ -2484,7 +2487,7 @@ toute la campagne** (0 occurrence sur 5330+ lignes de `monitor.csv`).
 | S5 Panne d'un mineur | **PASS** | Mineur 3 arrêté 3 min : les 29 restants croissent sans arrêt (274→282), `stallR` max=2, zéro `degraded`, zéro ban, zéro alerte de scission |
 | S6 Redémarrage | **PASS** | Le nœud 3 rattrape en **< 20 s**, `reorgInProgress` reste `false` (retard, pas divergence), tip rejoint |
 | S7 Partition 15/15 | **PASS** | Partition étanche (0 pair hors camp, vérifié via `/peers`) ; guérison en **< 15 s** après les ponts croisés (plus rapide que les 32,5 s de la campagne 3) ; `degraded` resté `null`, aucun ban ; soldes des 4 mineurs testés (0, 3, 15, 27) **identiques bit-à-bit** vus depuis les deux anciens camps |
-| S8 Wallet E2E | **PASS** | 1,5 PDN émis via le nœud 3, confirmé sur le nœud 29 en **3 s** |
+| S8 Wallet E2E | **PASS** | 1,5 RHZ émis via le nœud 3, confirmé sur le nœud 29 en **3 s** |
 | S9 Contrat distribué | **PASS** | Compteur + solde token : un seul état par groupe de tip à chaque contrôle (avant et après S7), y compris sur le contrôle final en fin de campagne |
 | S10 Supervision | **PASS** | `degraded` resté `null` sur les 30 nœuds sur l'intégralité de la campagne ; l'alerte « RÉSEAU SCINDÉ » n'est apparue que pendant les fenêtres de partition volontaires (S7, S15), jamais en régime stable, confirmé en croisant les horodatages du CSV avec les fenêtres de test |
 | S11 Pair perdu en reorg (P1) | **PASS** | Guet resserré (grep pur, sans interpréteur, ~50 ms/poll) sur `reorgInProgress` : source (nœud 5) tuée en pleine fenêtre de reorg du nœud 20 après une divergence locale de 150 s (paire isolée 20+21) → **aucune troncature** (progression continue 699→705→707→715 au `monitor.csv`), `degraded=null`, reprise via d'autres pairs après ajout |
@@ -2557,7 +2560,7 @@ nœuds**, soit 75 à 100 Mo par nœud — un nœud JVM équivalent en occupe 350
 | S5 Panne d'un mineur | **PASS** | Mineur 3 arrêté 3 min : les 29 restants croissent sans arrêt (écart 1 bloc), zéro `degraded`, zéro éclipse, zéro stall, zéro ban |
 | S6 Redémarrage | **PASS** | Le nœud 3 rattrape **36 blocs en 15 s**, `reorgInProgress` reste `false` (retard, pas divergence), tip rejoint |
 | S7 Partition 15/15 | **PASS** | Partition étanche (0 pair hors camp, un tip par camp) ; divergence A+20 / B+26 blocs depuis h=243 ; **guérison en 32,5 s** par `/add_peer` croisés ; `reorgInProgress` observé sur 4 nœuds du camp perdant ; aucun `degraded`, aucun ban ; bloc 250 identique sur les deux camps après coup ; soldes des mineurs cohérents **dans chaque groupe de tip** (journaux d'undo corrects) |
-| S8 Wallet E2E | **PASS** | 1,5 PDN émis via le nœud 3, confirmé sur le nœud 29 en **8 s** |
+| S8 Wallet E2E | **PASS** | 1,5 RHZ émis via le nœud 3, confirmé sur le nœud 29 en **8 s** |
 | S9 Contrat distribué | **PASS** | Compteur + solde token : **un seul état sur les 30 nœuds** d'un même tip, avant comme **après la reorg S7** — les journaux d'undo de la VM se rejouent exactement |
 | S10 Supervision | **PASS** | `degraded` resté `null` sur les 30 pendant toute la campagne ; l'alerte « RÉSEAU SCINDÉ » apparaît pendant et seulement pendant les fenêtres de partition ; le monitor tient désormais la durée (voir correctifs d'outillage) |
 | S11 Pair perdu en reorg (P1) | **PASS** | Guet à 50 ms : la source (nœud 20) tuée en pleine fenêtre de reorg du nœud 5 → **aucune troncature** (h 352 → 355), `degraded=null`, fenêtre refermée, 18 pairs conservés |
@@ -2644,8 +2647,8 @@ réseau reconstruit.
 | S5 Panne d'un mineur | **PASS** | 15/15 croissent sans arrêt, aucun `degraded`/éclipse/stall/ban — le rejeu du bug 1 ne reproduit plus rien |
 | S6 Redémarrage | **PASS** | Rattrape en 7-14 s selon le moment, `reorgInProgress` reste false (retard, pas divergence) |
 | S7 Partition 8/8 | **PASS** | Partition isolée (0 pair hors-camp), 2 branches à hauteurs proches ; guérison en **28,8 s** avec fenêtre de reorg observée, aucun `degraded`, aucun ban ; soldes des mineurs identiques sur les 5 nœuds sondés (journaux d'undo corrects) |
-| S8 Wallet E2E | **PASS** | +100 PDN via nœud 3, confirmé +100 sur le nœud 15 |
-| S9 Contrat distribué | **PASS** | Token PDN2 miné via nœud 0 : état identique (symbole, supply, createdHeight) sur 0/3/7/8/15, solde 1000 partout |
+| S8 Wallet E2E | **PASS** | +100 RHZ via nœud 3, confirmé +100 sur le nœud 15 |
+| S9 Contrat distribué | **PASS** | Token RHZ2 miné via nœud 0 : état identique (symbole, supply, createdHeight) sur 0/3/7/8/15, solde 1000 partout |
 | S10 Supervision | **PASS partiel** | `degraded` resté `null` sur les 16 pendant toute la campagne ; zéro ban hors scénarios ; alertes scission correctes via status.sh sur les fenêtres S7/S11/S15. Le monitor en arrière-plan meurt dans cet environnement (lancement background instable) — tourne parfaitement au premier plan (213 lignes CSV/70 s, zéro fausse alerte) |
 | S11 Pair perdu en reorg (P1) | **PASS** | Watcher 50 ms : reorg détecté à h=200, source (nœud 7) tuée en plein flux ; nœud 12 intact (aucune troncature, `degraded=null`), reprise par un autre pair (nœud 3) et convergence complète sur le camp A |
 | S12 Éclipse registre vide (P2) | **PASS** | `syncEclipsed: true`, `peers: 0`, compteur de stall qui monte, WARN « sync eclipsed » au log. Nuance : un nœud seul AVEC seeds n'est pas éclipsé (seeds toujours tentées, jamais « skipped as banned ») — l'éclipse est la forme « registre vide » |
@@ -2710,7 +2713,7 @@ Base 4100 (ports 3000/3002 occupés par des outils de dev), 10 nœuds devnet, 2 
 | S5 Panne du seed | **ÉCHEC** | Bug 1 ci-dessous |
 | S6 Redémarrage | **PASS** | Resync + reorg propre en < 30 s |
 | S7 Partition/reorg | **ÉCHEC partiel** | Bug 2 ci-dessous ; la reorg elle-même fonctionne (~250 blocs, soldes identiques, journaux d'undo corrects) |
-| S8 Wallet E2E | **PASS** | 50 PDN via nœud 3, confirmé +50 sur le nœud 8 |
+| S8 Wallet E2E | **PASS** | 50 RHZ via nœud 3, confirmé +50 sur le nœud 8 |
 | S9 Contrat distribué | **PASS** | Counter déployé via nœud 2, état identique sur 1/5/8 |
 | S10 Supervision | **PASS partiel** | Fenêtres de reorg jamais observées (250 blocs en < 2 s, plus court que le pas de sondage) |
 

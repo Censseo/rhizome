@@ -4,11 +4,11 @@ import java.net.http.HttpRequest;
 
 /**
  * Optional bearer token attached to OUTBOUND peer-to-peer requests (env
- * {@code RHIZOME_PEER_TOKEN}): when a node gates its ingest routes behind
- * {@code RHIZOME_API_TOKEN}, gossip and sync between operators of the same deployment
- * still need to authenticate, or every cross-node POST ({@code /submit},
- * {@code /add_transaction}, {@code /add_peer}) is refused with 401 and the mesh
- * silently stops converging (audit: token-gated node breaks gossip).
+ * {@code RHIZOME_PEER_TOKEN}): when a node runs with {@code RHIZOME_PROTECT_READS}, which
+ * gates its routes behind {@code RHIZOME_API_TOKEN}, gossip and sync between operators of the
+ * same deployment still need to authenticate, or the cross-node pushes to those gated routes
+ * are refused with 401 and the mesh silently stops converging (audit: token-gated node breaks
+ * gossip).
  *
  * <p>The token is a shared secret, never logged and never served back: it is only
  * ever written into the {@code Authorization} header of requests this node initiates.

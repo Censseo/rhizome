@@ -39,7 +39,7 @@ class LedgerSnapshotTest {
 
     @Test
     void jsonRoundTrip() {
-        LedgerSnapshot snapshot = new LedgerSnapshot("pandanite", 536000, 1);
+        LedgerSnapshot snapshot = new LedgerSnapshot("legacy", 536000, 1);
         snapshot.put(addr(ADDR_A), new TransactionAmount(500_000L));
         snapshot.put(addr(ADDR_B), new TransactionAmount(1L));
 
@@ -47,7 +47,7 @@ class LedgerSnapshotTest {
         LedgerSnapshot restored = LedgerSnapshot.fromJson(json);
 
         assertEquals(2, restored.size());
-        assertEquals("pandanite", restored.source());
+        assertEquals("legacy", restored.source());
         assertEquals(536000, restored.sourceHeight());
         assertEquals(1, restored.chainId());
         assertEquals(500_000L, restored.balances().get(addr(ADDR_A)).amount());
@@ -60,7 +60,7 @@ class LedgerSnapshotTest {
         // long, and the ledger treats balances as signed 64-bit — such a snapshot entry must be
         // rejected at decode, not seeded as a negative genesis balance.
         long unsignedValue = 0xFFFFFFFFFFFFFFFFL; // -1 signed, 18446744073709551615 unsigned
-        LedgerSnapshot snapshot = new LedgerSnapshot("pandanite", 0, 1);
+        LedgerSnapshot snapshot = new LedgerSnapshot("legacy", 0, 1);
         snapshot.put(addr(ADDR_A), new TransactionAmount(unsignedValue));
 
         JSONObject json = snapshot.toJson();
@@ -96,7 +96,7 @@ class LedgerSnapshotTest {
     void genesisLedgerRejectsNegativeSeededBalances() {
         // audit F3: even a programmatically built snapshot (bypassing fromJson's guard) must not
         // seed a negative balance into the ledger.
-        LedgerSnapshot snapshot = new LedgerSnapshot("pandanite", 0, 1);
+        LedgerSnapshot snapshot = new LedgerSnapshot("legacy", 0, 1);
         snapshot.put(addr(ADDR_A), new TransactionAmount(-1L));
         assertThrows(IllegalArgumentException.class,
             () -> GenesisLedger.seed(new InMemoryLedger(), snapshot));
@@ -104,7 +104,7 @@ class LedgerSnapshotTest {
 
     @Test
     void totalSupplySums() {
-        LedgerSnapshot snapshot = new LedgerSnapshot("pandanite", 0, 1);
+        LedgerSnapshot snapshot = new LedgerSnapshot("legacy", 0, 1);
         snapshot.put(addr(ADDR_A), new TransactionAmount(500_000L));
         snapshot.put(addr(ADDR_B), new TransactionAmount(250_000L));
         assertEquals(750_000L, snapshot.totalSupply());
@@ -120,7 +120,7 @@ class LedgerSnapshotTest {
         assertEquals(NetworkParameters.cleanMainnet().genesisSupply(), artifact.totalSupply());
         assertEquals(NetworkParameters.cleanMainnet().chainId(), artifact.chainId());
         // Provenance honesty (contracts/genesis-allocation-format.md §1): the shipped mainnet
-        // allocation is an explicit, authored artifact, never claimed as a Pandanite dump.
+        // allocation is an explicit, authored artifact, and its source field says so.
         assertEquals("genesis-allocation:provisional", artifact.source());
     }
 
@@ -244,7 +244,7 @@ class LedgerSnapshotTest {
      */
     @Test
     void totalSupplyThrowsInsteadOfWrapping() {
-        LedgerSnapshot snapshot = new LedgerSnapshot("pandanite", 1, 1);
+        LedgerSnapshot snapshot = new LedgerSnapshot("legacy", 1, 1);
         snapshot.put(addr(ADDR_A), new TransactionAmount(Long.MAX_VALUE));
         snapshot.put(addr(ADDR_B), new TransactionAmount(1L));
         assertThrows(ArithmeticException.class, snapshot::totalSupply);

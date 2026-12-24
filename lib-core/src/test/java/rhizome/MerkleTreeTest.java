@@ -5,7 +5,6 @@ import org.junit.jupiter.api.Test;
 import rhizome.crypto.SHA256Hash;
 import rhizome.core.merkletree.MerkleTree;
 import rhizome.core.transaction.Transaction;
-import rhizome.core.user.User;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -18,7 +17,7 @@ class MerkleTreeTest {
     @Test
     void singleNodeRootIsTheLeafItself() {
         MerkleTree m = new MerkleTree();
-        User miner = User.create();
+        TestParty miner = TestParty.create();
         Transaction a = miner.mine();
         List<Transaction> items = new ArrayList<>();
         items.add(a);
@@ -31,11 +30,11 @@ class MerkleTreeTest {
     @Test
     void threeItemsFoldToTheExpectedRoot() {
         MerkleTree m = new MerkleTree();
-        User miner = User.create();
-        User receiver = User.create();
+        TestParty miner = TestParty.create();
+        TestParty receiver = TestParty.create();
         Transaction a = miner.mine();
-        Transaction b = miner.send(receiver, 50);
-        Transaction c = miner.send(receiver, 50);
+        Transaction b = miner.send(receiver, 500_000);
+        Transaction c = miner.send(receiver, 500_000);
         List<Transaction> items = new ArrayList<>();
         items.add(a);
         items.add(b);
@@ -63,7 +62,7 @@ class MerkleTreeTest {
     void leafAndNodeDomainsAreSeparated() {
         // A 64-byte internal-node preimage must not be reinterpretable as a leaf (second-preimage,
         // audit M5): the leaf and node hashes of the same bytes must differ.
-        User miner = User.create();
+        TestParty miner = TestParty.create();
         SHA256Hash h = miner.mine().hash();
         assertNotEquals(MerkleTree.leafHash(h), MerkleTree.nodeHash(h, h));
     }
@@ -73,11 +72,11 @@ class MerkleTreeTest {
         // Reordering the same set of transactions must change the root, otherwise a
         // reordered variant of a valid block would share its hash (and PoW) yet be
         // validated differently — an order-dependent consensus split.
-        User miner = User.create();
-        User receiver = User.create();
+        TestParty miner = TestParty.create();
+        TestParty receiver = TestParty.create();
         Transaction a = miner.mine();
-        Transaction b = miner.send(receiver, 50);
-        Transaction c = miner.send(receiver, 60);
+        Transaction b = miner.send(receiver, 500_000);
+        Transaction c = miner.send(receiver, 600_000);
 
         MerkleTree m1 = new MerkleTree();
         m1.setItems(new ArrayList<>(List.of(a, b, c)));
@@ -90,12 +89,12 @@ class MerkleTreeTest {
     @Test
     void largerTreeFoldsToADefinedRoot() {
         MerkleTree m = new MerkleTree();
-        User miner = User.create();
-        User receiver = User.create();
+        TestParty miner = TestParty.create();
+        TestParty receiver = TestParty.create();
 
         List<Transaction> items = new ArrayList<>();
         for (int i = 0; i < 4000; i++) {
-            items.add(miner.send(receiver, i));
+            items.add(miner.send(receiver, i * 10_000L));
         }
         m.setItems(items);
         assertNotEquals(SHA256Hash.empty(), m.getRootHash());

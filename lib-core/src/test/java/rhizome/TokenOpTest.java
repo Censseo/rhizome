@@ -72,7 +72,7 @@ class TokenOpTest {
 
     private Transaction mint(long amount, long nonce) {
         return tokenTx(TransactionKind.TOKEN_MINT, sender,
-            TokenPayload.encodeMint(amount, 2, "PNDA", "Panda"), 0, nonce);
+            TokenPayload.encodeMint(amount, 2, "TKNA", "Token"), 0, nonce);
     }
 
     private Transaction transfer(TokenId tokenId, PublicAddress to, long amount, long nonce) {
@@ -105,7 +105,7 @@ class TokenOpTest {
         assertEquals(ExecutionStatus.SUCCESS, execute(block(2, coinbase(2), mint(1_000_000, 0))));
         TokenId id = TokenMeta.deriveId(sender, 0);
         TokenMeta meta = tokens.meta(id);
-        assertEquals("PNDA", meta.symbol());
+        assertEquals("TKNA", meta.symbol());
         assertEquals(1_000_000, meta.totalSupply());
         assertEquals(1_000_000, tokens.balance(TokenBalanceKey.of(id, sender)));
     }
@@ -194,7 +194,7 @@ class TokenOpTest {
         // A mint to a recipient != minter must credit the whole supply to the recipient and leave the
         // minter holding zero (the setBalance(id, to, amount) path — audit: untested).
         var mintToBob = tokenTx(TransactionKind.TOKEN_MINT, bob,
-            TokenPayload.encodeMint(777, 2, "PNDA", "Panda"), 0, 0);
+            TokenPayload.encodeMint(777, 2, "TKNA", "Token"), 0, 0);
         assertEquals(ExecutionStatus.SUCCESS, execute(block(2, coinbase(2), mintToBob)));
         TokenId id = TokenMeta.deriveId(sender, 0);
         assertEquals(777, tokens.balance(TokenBalanceKey.of(id, bob)), "recipient holds the full mint");
@@ -204,7 +204,7 @@ class TokenOpTest {
 
     @Test
     void rejectsNonzeroGasAndAmount() {
-        // Nonzero PDN amount on a token tx.
+        // Nonzero RHZ amount on a token tx.
         var badAmount = TransactionImpl.builder()
             .from(sender).to(sender).signingKey(senderKey)
             .amount(new TransactionAmount(5)).fee(new TransactionAmount(0))

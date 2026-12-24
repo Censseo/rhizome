@@ -1,5 +1,6 @@
 package rhizome.adversarial;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
@@ -15,6 +16,8 @@ import rhizome.core.ledger.PublicAddress;
 import rhizome.core.merkletree.MerkleTree;
 import rhizome.core.transaction.Transaction;
 import rhizome.core.transaction.TransactionAmount;
+import rhizome.crypto.Crypto;
+import rhizome.crypto.PowAlgorithm;
 import rhizome.crypto.SHA256Hash;
 
 /**
@@ -176,6 +179,29 @@ public final class BlockForge {
         block.nonce(Miner.mineNonce(block.hash(), block.difficulty(),
             params.powAlgorithm(), params.powCostsAt(block.id())));
         return block;
+    }
+
+    /**
+     * As {@link #seal()}, but the nonce is the first solution found counting up from zero, so the
+     * whole block — nonce included — is a pure function of its content. {@link #seal()} starts
+     * every solve from a random nonce, which is right for a miner and wrong for a measurement: the
+     * fork-choice tie-break orders tips by their proof-of-work digest {@code H(hash || nonce)}, so
+     * with a random nonce two runs of the same seeded scenario break their ties differently.
+     */
+    public Block sealReproducibly() {
+        assemble();
+        boolean pufferfish = params.powAlgorithm() == PowAlgorithm.PUFFERFISH2;
+        SHA256Hash target = block.hash();
+        byte[] counter = new byte[SHA256Hash.SIZE];
+        for (long attempt = 0; ; attempt++) {
+            ByteBuffer.wrap(counter).putLong(SHA256Hash.SIZE - Long.BYTES, attempt);
+            SHA256Hash nonce = SHA256Hash.of(counter);
+            if (Crypto.verifyHash(target, nonce, block.difficulty(), pufferfish, false,
+                    params.powCostsAt(block.id()))) {
+                block.nonce(nonce);
+                return block;
+            }
+        }
     }
 
     /**

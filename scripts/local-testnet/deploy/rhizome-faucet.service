@@ -1,11 +1,15 @@
 # systemd unit for the staging-testnet faucet (scripts/local-testnet/faucet/faucet.py).
 #
-# faucet.py exists in this repo and every flag below is verified against its argparse
-# (parse_args): --node-url, --key-file, --port. The faucet's own RHIZOME_FAUCET_* env vars
-# are its argparse defaults; this unit passes the three flags it needs explicitly.
+# Every flag below is verified against faucet.py's argparse (parse_args): --node-url,
+# --key-file, --state-file, --port, --wallet-bin, --network. The hardening directives are the
+# same as rhizome-node.service's (the app-wallet subprocess is a JVM, so it runs under the same
+# limits); test_faucet.py compares them and the working directory.
 #
-# NOT VALIDATED AGAINST A LIVE HOST: only `systemd-analyze verify` was run on this file. The
-# install path /opt/rhizome/faucet/faucet.py is an assumed deploy layout, not a repo fact.
+# Not run on a host, and no `systemd-analyze verify` run is recorded for it: test_faucet.py checks
+# its directives offline, and nothing here has been started under systemd. The install paths
+# /opt/rhizome/faucet/faucet.py and /opt/rhizome/app-wallet/bin/app-wallet are assumed deploy
+# layouts, not repo facts: an operator installs the faucet and the wallet there, or edits
+# ExecStart to match.
 #
 # Key handling: the faucet's key is loaded via LoadCredential= (see below), so it never sits in
 # the process environment. systemd exports the credentials directory to the process as
@@ -15,11 +19,20 @@
 #
 # Install (key only; there is no faucet.env.example in the repo — write /etc/rhizome/faucet.env
 # by hand with FAUCET_NODE_URL and FAUCET_LISTEN_PORT):
+#   useradd --system --no-create-home --shell /usr/sbin/nologin rhizome-faucet   # once, if absent
 #   install -d -m 0750 -o root -g root /etc/rhizome
 #   install -m 0600 -o root -g root faucet.key /etc/rhizome/faucet.key   # app-wallet keygen file
+#
+# One-time chain-id pin, BEFORE the first start (not done by the unit): the wallet pins the chain
+# id into the key file on its first send, and the unit cannot write that file — LoadCredential
+# copies it into a credentials directory owned by root. Without the pin every drip would fail
+# with 503 "transfer failed". Run once as root against the source key, on the staging node:
+#   app-wallet send <node-url> /etc/rhizome/faucet.key <recipient address> 0.0001 0.001 --network staging
+# The recipient can be any valid address. The send is a real transaction: the key's account must
+# hold 0.0001 RHZ plus the fee. Look for "pinned chainId" on stderr; the key file is then pinned.
 
 [Unit]
-Description=Rhizome staging-testnet faucet (TEMPLATE — see header, not wired to a real script)
+Description=Rhizome staging-testnet faucet
 Documentation=https://github.com/rhizome/rhizome
 # The faucet talks to a Rhizome node over HTTP to submit funding transactions — it must not
 # start racing a node that is not there yet. Same-host convention assumed (After=, not a
@@ -38,6 +51,7 @@ Type=simple
 
 # FAUCET_NODE_URL and FAUCET_LISTEN_PORT are this unit's own variable names; ExecStart passes
 # them as flags (faucet.py's argparse). The key path is NOT in this file — see LoadCredential.
+# The network is fixed by this unit (staging), not by the env file.
 EnvironmentFile=/etc/rhizome/faucet.env
 
 # Key comes from /etc/rhizome/faucet.key, copied into the credentials directory for this unit.
@@ -46,10 +60,14 @@ LoadCredential=key:/etc/rhizome/faucet.key
 # --state-file: the script defaults to ~/.rhizome-faucet, unwritable under ProtectHome; %S is the
 # StateDirectory root (/var/lib), so the state lives in the unit's own StateDirectory below.
 # Python script at an assumed install path (not a repo fact — adjust to the real deploy layout).
+# --wallet-bin: the app-wallet CLI the faucet shells out to for every transfer. --network: the
+# wallet pins a key to its network on first use, so the faucet must name it on every send.
 ExecStart=/usr/bin/python3 /opt/rhizome/faucet/faucet.py \
     --node-url "${FAUCET_NODE_URL}" \
     --key-file %d/key \
     --state-file %S/rhizome-faucet/state.json \
+    --wallet-bin /opt/rhizome/app-wallet/bin/app-wallet \
+    --network staging \
     --port "${FAUCET_LISTEN_PORT}"
 
 Restart=on-failure
@@ -70,15 +88,21 @@ User=rhizome-faucet
 Group=rhizome-faucet
 StateDirectory=rhizome-faucet
 StateDirectoryMode=0750
+# A JVM hs_err dump (the wallet child) is written to the working directory and dumps the process
+# environment: pin it to the 0750 state directory, as rhizome-node.service does, not to / .
+WorkingDirectory=/var/lib/rhizome-faucet
 
 LimitNOFILE=65536
 
-# No capabilities needed (the port is above 1024); the faucet only talks HTTP to the node.
+# No capabilities needed (the port is above 1024); the faucet talks HTTP to the node and runs the wallet.
 CapabilityBoundingSet=
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 
-# Same baseline hardening posture as rhizome-node.service — see that unit's trailing comment
-# for what is deliberately left out and why.
+# Same hardening posture as rhizome-node.service (a test in test_faucet.py fails if the listed
+# directives drift). The node's SystemCallFilter=/MemoryDenyWriteExecute= are
+# left out on both units: a JVM child (the wallet) needs JIT memory, and neither was exercised here.
+# The network-facing allowance is AF_NETLINK, which the JDK uses to enumerate interfaces; the
+# node needs it for RHIZOME_ALLOWED_HOSTS discovery, and the wallet JVM is kept on the same footing.
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
@@ -92,6 +116,11 @@ RestrictSUIDSGID=yes
 RestrictRealtime=yes
 LockPersonality=yes
 RemoveIPC=yes
+RestrictNamespaces=yes
+PrivateDevices=yes
+SystemCallArchitectures=native
+UMask=0077
+ProtectProc=invisible
 
 [Install]
 WantedBy=multi-user.target

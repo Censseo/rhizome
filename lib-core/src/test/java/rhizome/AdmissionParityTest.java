@@ -1,6 +1,8 @@
 package rhizome;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static rhizome.crypto.Crypto.generateKeyPairTyped;
 
 import java.util.HashMap;
@@ -17,8 +19,19 @@ import rhizome.core.blockchain.Executor;
 import rhizome.core.blockchain.NetworkParameters;
 import rhizome.core.blockchain.SignatureVerifier;
 import rhizome.core.box.Box;
+import rhizome.core.box.BoxPayload;
 import rhizome.core.box.BoxProcessor;
+import rhizome.core.box.BoxRegister;
+import rhizome.core.box.DefaultBoxProcessor;
+import rhizome.core.box.InMemoryBoxStore;
 import rhizome.core.box.ScanPredicate;
+import rhizome.core.token.DefaultTokenProcessor;
+import rhizome.core.token.InMemoryTokenStore;
+import rhizome.core.token.TokenBalanceKey;
+import rhizome.core.token.TokenId;
+import rhizome.core.token.TokenMeta;
+import rhizome.core.token.TokenPayload;
+import rhizome.core.token.TokenProcessor;
 import rhizome.crypto.PrivateKey;
 import rhizome.crypto.PublicKey;
 import rhizome.crypto.SHA256Hash;
@@ -31,6 +44,7 @@ import rhizome.core.transaction.Transaction;
 import rhizome.core.transaction.TransactionAmount;
 import rhizome.core.transaction.TransactionImpl;
 import rhizome.core.transaction.TransactionKind;
+import rhizome.core.transaction.dto.TransactionDto;
 
 /**
  * Locks the parity between the two sides of the admission policy: {@link MemPool} admits a
@@ -265,5 +279,262 @@ class AdmissionParityTest {
         assertEquals(ExecutionStatus.INVALID_TRANSACTION_AMOUNT, Executor.executeBlock(b, ledger, h -> false, p,
             null, CONTRACT_STUB, BOX_STUB, null));
         assertEquals(1_000_000L, ledger.getWalletValue(k.address).amount(), "refusal moved no value");
+    }
+
+    // ---- per-kind payload caps (POOL-16) ----
+
+    /** The executor's side of the payload tests: a funded ledger under the real box and token processors. */
+    private static final class Chain {
+        final NetworkParameters params;
+        final InMemoryLedger ledger = new InMemoryLedger();
+        final BoxProcessor boxes;
+        final TokenProcessor tokens;
+        final PublicAddress miner = PublicAddress.random();
+        int height = 1;
+
+        Chain(NetworkParameters params, KeyHolder sender) {
+            this.params = params;
+            boxes = new DefaultBoxProcessor(new InMemoryBoxStore(), params);
+            tokens = new DefaultTokenProcessor(new InMemoryTokenStore(), params);
+            ledger.createWallet(sender.address);
+            ledger.deposit(sender.address, new TransactionAmount(PAYLOAD_BALANCE));
+        }
+
+        /** Executes one block of {@code txs}; a soft-reverted box or token op still returns SUCCESS. */
+        ExecutionStatus apply(Transaction... txs) {
+            height++;
+            var b = BlockImpl.builder().id(height).timestamp(5_000L).difficulty(params.genesisDifficulty())
+                .lastBlockHash(SHA256Hash.empty()).build();
+            b.addTransaction(Transaction.of(miner, new TransactionAmount(params.miningReward(height))));
+            for (Transaction t : txs) {
+                b.addTransaction(t);
+            }
+            return Executor.executeBlock(b, ledger, h -> false, params, null, null, boxes, tokens);
+        }
+    }
+
+    private static final long PAYLOAD_BALANCE = 10_000_000L;
+
+    /**
+     * A gas-less box or token transaction. {@code to} is the sender, who then owns the box it creates
+     * and holds the token it mints; only a transfer needs another recipient, a self-transfer being a no-op.
+     */
+    private static Transaction payloadTx(KeyHolder sender, NetworkParameters params, TransactionKind kind,
+                                         byte[] data, long amount, long nonce) {
+        Transaction t = TransactionImpl.builder()
+            .from(sender.address)
+            .to(kind == TransactionKind.TOKEN_TRANSFER ? PublicAddress.random() : sender.address)
+            .amount(new TransactionAmount(amount)).fee(new TransactionAmount(0))
+            .chainId(params.chainId()).nonce(nonce).signingKey(sender.key)
+            .kind(kind).data(data).gasLimit(0).gasPrice(0)
+            .build();
+        t.sign(sender.priv);
+        return t;
+    }
+
+    /** What a fresh pool over a funded sender, at this transaction's nonce, says about {@code tx}. */
+    private static ExecutionStatus poolVerdict(NetworkParameters params, Transaction tx) {
+        MutableAccounts accounts = new MutableAccounts();
+        accounts.balances.put(tx.from(), PAYLOAD_BALANCE);
+        accounts.nonces.put(tx.from(), tx.nonce());
+        return new MemPool(params, new SignatureVerifier(), accounts, 100).addTransaction(tx);
+    }
+
+    private static byte[] withLength(byte[] payload, int length) {
+        return java.util.Arrays.copyOf(payload, length); // truncates, or pads with zero bytes
+    }
+
+    /** Both profiles the box cap is read from: the default, and a small one that moves every bound. */
+    private static List<NetworkParameters> boxCapProfiles() {
+        return List.of(NetworkParameters.testnet(),
+            NetworkParameters.testnet().toBuilder().maxBoxSizeBytes(300).build());
+    }
+
+    /**
+     * POOL-16 — Carry the 128 KiB wire cap on a box create: the pool kept whatever the codec
+     * admitted for every kind but a transfer, though a box payload is the register count plus
+     * registers that must fit the box cap. The pool now refuses a CREATE payload past the largest
+     * one the processor can apply, and still admits that largest one, which the executor applies.
+     */
+    @Test
+    void boxCreatePayloadIsCappedAtTheLargestOneTheBoxCapAdmits() {
+        for (NetworkParameters p : boxCapProfiles()) {
+            KeyHolder sender = new KeyHolder();
+            // Box.HEADER_SIZE already counts the register-count byte, the first byte of the payload.
+            int largest = p.maxBoxSizeBytes() - Box.HEADER_SIZE + 1;
+            byte[] atCap = BoxPayload.encodeCreate(List.of(BoxRegister.bytes(new byte[largest - 4])));
+            byte[] pastCap = BoxPayload.encodeCreate(List.of(BoxRegister.bytes(new byte[largest - 3])));
+            assertEquals(largest, atCap.length);
+            assertEquals(largest + 1, pastCap.length);
+
+            Transaction fits = payloadTx(sender, p, TransactionKind.BOX_CREATE, atCap, 1_000_000L, 0);
+            assertEquals(ExecutionStatus.SUCCESS, poolVerdict(p, fits), "cap " + p.maxBoxSizeBytes());
+            Chain chain = new Chain(p, sender);
+            assertEquals(ExecutionStatus.SUCCESS, chain.apply(fits));
+            Box stored = chain.boxes.getCommitted(Box.deriveId(sender.address, 0));
+            assertNotNull(stored, "the largest legal payload is applied by the executor");
+            assertEquals(p.maxBoxSizeBytes(), stored.serializedSize());
+
+            for (byte[] oversized : List.of(pastCap, new byte[TransactionDto.MAX_DATA])) {
+                Transaction tx = payloadTx(sender, p, TransactionKind.BOX_CREATE, oversized, 1_000_000L, 0);
+                assertEquals(ExecutionStatus.BOX_PAYLOAD_INVALID, poolVerdict(p, tx), "len " + oversized.length);
+                Chain refusing = new Chain(p, sender);
+                assertEquals(ExecutionStatus.SUCCESS, refusing.apply(tx), "a soft revert keeps the block valid");
+                assertNull(refusing.boxes.getCommitted(Box.deriveId(sender.address, 0)),
+                    "the executor never applies it, so the pool has no reason to keep it");
+            }
+            assertEquals(ExecutionStatus.BOX_PAYLOAD_INVALID,
+                poolVerdict(p, payloadTx(sender, p, TransactionKind.BOX_CREATE, new byte[0], 1_000_000L, 0)),
+                "an empty payload has no register count to decode");
+        }
+    }
+
+    /** POOL-16 — As above for an update: the 32-byte box id, then the same registers. */
+    @Test
+    void boxUpdatePayloadIsCappedAtTheLargestOneTheBoxCapAdmits() {
+        for (NetworkParameters p : boxCapProfiles()) {
+            KeyHolder sender = new KeyHolder();
+            byte[] id = Box.deriveId(sender.address, 0);
+            int largest = 32 + p.maxBoxSizeBytes() - Box.HEADER_SIZE + 1;
+            byte[] atCap = BoxPayload.encodeUpdate(id, List.of(BoxRegister.bytes(new byte[largest - 36])));
+            byte[] pastCap = BoxPayload.encodeUpdate(id, List.of(BoxRegister.bytes(new byte[largest - 35])));
+            assertEquals(largest, atCap.length);
+            assertEquals(largest + 1, pastCap.length);
+            Transaction create = payloadTx(sender, p, TransactionKind.BOX_CREATE,
+                BoxPayload.encodeCreate(List.of(BoxRegister.i64(1))), 1_000_000L, 0);
+
+            Transaction fits = payloadTx(sender, p, TransactionKind.BOX_UPDATE, atCap, 0, 1);
+            assertEquals(ExecutionStatus.SUCCESS, poolVerdict(p, fits), "cap " + p.maxBoxSizeBytes());
+            Chain chain = new Chain(p, sender);
+            chain.apply(create);
+            assertEquals(ExecutionStatus.SUCCESS, chain.apply(fits));
+            assertEquals(p.maxBoxSizeBytes(), chain.boxes.getCommitted(id).serializedSize(),
+                "the largest legal payload is applied by the executor");
+
+            for (byte[] oversized : List.of(pastCap, new byte[TransactionDto.MAX_DATA])) {
+                Transaction tx = payloadTx(sender, p, TransactionKind.BOX_UPDATE, oversized, 0, 1);
+                assertEquals(ExecutionStatus.BOX_PAYLOAD_INVALID, poolVerdict(p, tx), "len " + oversized.length);
+                Chain refusing = new Chain(p, sender);
+                refusing.apply(create);
+                int before = refusing.boxes.getCommitted(id).serializedSize();
+                assertEquals(ExecutionStatus.SUCCESS, refusing.apply(tx));
+                assertEquals(before, refusing.boxes.getCommitted(id).serializedSize(),
+                    "the executor never applies it, so the pool has no reason to keep it");
+            }
+            assertEquals(ExecutionStatus.BOX_PAYLOAD_INVALID,
+                poolVerdict(p, payloadTx(sender, p, TransactionKind.BOX_UPDATE, new byte[32], 0, 1)),
+                "an update needs its register count after the box id");
+        }
+    }
+
+    /** POOL-16 — A spend names a box by its 32-byte id and nothing else: any other length is junk. */
+    @Test
+    void boxSpendPayloadIsExactlyABoxId() {
+        NetworkParameters p = NetworkParameters.testnet();
+        KeyHolder sender = new KeyHolder();
+        byte[] id = Box.deriveId(sender.address, 0);
+        Transaction create = payloadTx(sender, p, TransactionKind.BOX_CREATE,
+            BoxPayload.encodeCreate(List.of(BoxRegister.i64(1))), 1_000_000L, 0);
+
+        Transaction exact = payloadTx(sender, p, TransactionKind.BOX_SPEND, BoxPayload.encodeTarget(id), 0, 1);
+        assertEquals(ExecutionStatus.SUCCESS, poolVerdict(p, exact));
+        Chain chain = new Chain(p, sender);
+        chain.apply(create);
+        assertEquals(ExecutionStatus.SUCCESS, chain.apply(exact));
+        assertNull(chain.boxes.getCommitted(id), "the exact id is applied: the box is spent");
+
+        for (int length : new int[] {0, 31, 33, TransactionDto.MAX_DATA}) {
+            Transaction tx = payloadTx(sender, p, TransactionKind.BOX_SPEND,
+                withLength(BoxPayload.encodeTarget(id), length), 0, 1);
+            assertEquals(ExecutionStatus.BOX_PAYLOAD_INVALID, poolVerdict(p, tx), "len " + length);
+            Chain refusing = new Chain(p, sender);
+            refusing.apply(create);
+            assertEquals(ExecutionStatus.SUCCESS, refusing.apply(tx));
+            assertNotNull(refusing.boxes.getCommitted(id), "the executor never applies it: the box stays");
+        }
+    }
+
+    /** POOL-16 — A token transfer or burn is a 32-byte token id and an 8-byte amount, exactly. */
+    @Test
+    void tokenTransferAndBurnPayloadsAreExactlyAnIdAndAnAmount() {
+        NetworkParameters p = NetworkParameters.testnet();
+        KeyHolder sender = new KeyHolder();
+        TokenId token = TokenMeta.deriveId(sender.address, 0);
+        Transaction mint = payloadTx(sender, p, TransactionKind.TOKEN_MINT,
+            TokenPayload.encodeMint(1_000, 2, "TKNA", "Token"), 0, 0);
+        byte[] legal = TokenPayload.encodeAmount(token, 10);
+
+        for (TransactionKind kind : List.of(TransactionKind.TOKEN_TRANSFER, TransactionKind.TOKEN_BURN)) {
+            Transaction exact = payloadTx(sender, p, kind, legal, 0, 1);
+            assertEquals(ExecutionStatus.SUCCESS, poolVerdict(p, exact), kind.name());
+            Chain chain = new Chain(p, sender);
+            chain.apply(mint);
+            assertEquals(ExecutionStatus.SUCCESS, chain.apply(exact));
+            assertEquals(990, chain.tokens.balance(TokenBalanceKey.of(token, sender.address)),
+                kind + ": the exact payload is applied by the executor");
+
+            for (int length : new int[] {0, 39, 41, TransactionDto.MAX_DATA}) {
+                Transaction tx = payloadTx(sender, p, kind, withLength(legal, length), 0, 1);
+                assertEquals(ExecutionStatus.TOKEN_PAYLOAD_INVALID, poolVerdict(p, tx), kind + " len " + length);
+                Chain refusing = new Chain(p, sender);
+                refusing.apply(mint);
+                assertEquals(ExecutionStatus.SUCCESS, refusing.apply(tx));
+                assertEquals(1_000, refusing.tokens.balance(TokenBalanceKey.of(token, sender.address)),
+                    kind + ": the executor never applies it");
+            }
+        }
+    }
+
+    /**
+     * POOL-16 — A mint is amount, decimals and two length-prefixed strings. The largest legal one
+     * carries the longest symbol and name the profile allows; one byte more, or the 128 KiB wire
+     * cap, is a payload the decoder refuses whatever the strings say.
+     */
+    @Test
+    void tokenMintPayloadIsBoundedBySymbolAndNameLimits() {
+        for (NetworkParameters p : List.of(NetworkParameters.testnet(),
+                NetworkParameters.testnet().toBuilder().maxTokenSymbolBytes(4).maxTokenNameBytes(8).build())) {
+            KeyHolder sender = new KeyHolder();
+            byte[] atCap = TokenPayload.encodeMint(1_000, 18,
+                "S".repeat(p.maxTokenSymbolBytes()), "N".repeat(p.maxTokenNameBytes()));
+            assertEquals(8 + 1 + 1 + p.maxTokenSymbolBytes() + 1 + p.maxTokenNameBytes(), atCap.length);
+
+            Transaction fits = payloadTx(sender, p, TransactionKind.TOKEN_MINT, atCap, 0, 0);
+            assertEquals(ExecutionStatus.SUCCESS, poolVerdict(p, fits), "symbol cap " + p.maxTokenSymbolBytes());
+            Chain chain = new Chain(p, sender);
+            assertEquals(ExecutionStatus.SUCCESS, chain.apply(fits));
+            assertNotNull(chain.tokens.meta(TokenMeta.deriveId(sender.address, 0)),
+                "the largest legal payload is applied by the executor");
+
+            byte[] oneSymbolByteTooMany = TokenPayload.encodeMint(1_000, 18,
+                "S".repeat(p.maxTokenSymbolBytes() + 1), "N".repeat(p.maxTokenNameBytes()));
+            byte[] justMinimal = TokenPayload.encodeMint(1, 0, "", "");
+            for (byte[] junk : List.of(oneSymbolByteTooMany, withLength(atCap, atCap.length + 1),
+                    withLength(justMinimal, justMinimal.length - 1), new byte[TransactionDto.MAX_DATA])) {
+                Transaction tx = payloadTx(sender, p, TransactionKind.TOKEN_MINT, junk, 0, 0);
+                assertEquals(ExecutionStatus.TOKEN_PAYLOAD_INVALID, poolVerdict(p, tx), "len " + junk.length);
+                Chain refusing = new Chain(p, sender);
+                assertEquals(ExecutionStatus.SUCCESS, refusing.apply(tx));
+                assertNull(refusing.tokens.meta(TokenMeta.deriveId(sender.address, 0)),
+                    "the executor never applies it, so the pool has no reason to keep it");
+            }
+            assertEquals(ExecutionStatus.SUCCESS,
+                poolVerdict(p, payloadTx(sender, p, TransactionKind.TOKEN_MINT, justMinimal, 0, 0)),
+                "the smallest legal mint is admitted");
+        }
+    }
+
+    /**
+     * POOL-16 — The caps are for the kinds whose payload has a fixed grammar. A contract call or
+     * deploy keeps the codec's 128 KiB, since a contract's input has no layout the pool can bound.
+     */
+    @Test
+    void contractKindsKeepTheWireCapOnTheirPayload() {
+        NetworkParameters p = NetworkParameters.testnet();
+        KeyHolder sender = new KeyHolder();
+        for (TransactionKind kind : List.of(TransactionKind.CALL, TransactionKind.DEPLOY)) {
+            Transaction tx = payloadTx(sender, p, kind, new byte[TransactionDto.MAX_DATA], 0, 0);
+            assertEquals(ExecutionStatus.SUCCESS, poolVerdict(p, tx), kind.name());
+        }
     }
 }

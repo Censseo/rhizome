@@ -162,7 +162,7 @@ class DegradedBarrierTest {
         // never wedge — but the torn pop marked the engine restart-required: the restore
         // re-applied the suffix without rewinding the torn peripheral, so clearing is refused
         // and the barrier stays up until the operator restarts into boot recovery.
-        assertEquals(ExecutionStatus.SUCCESS, engine.restoreBlock(b2));
+        assertEquals(ExecutionStatus.SUCCESS, engine.restoreBlock(b2, ChainEngine.RestoreProof.NONE));
         assertEquals(2, engine.height());
         engine.clearDegraded();
         assertTrue(engine.isDegraded());

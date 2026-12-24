@@ -106,32 +106,35 @@ class ReorgWindowGuardTest {
     }
 
     @Test
-    void restoreSkipsPowOnlyForTheExactPoppedHeader() {
+    void restoreSkipsPowOnlyForTheExactCapturedHeader() {
+        // Applied through the trusted-PoW body path with a nonce that does NOT satisfy the PoW, so
+        // only the skip can put it back: that makes the skip observable.
         BlockImpl tip = mineNext();
-        assertEquals(ExecutionStatus.SUCCESS, engine.addBlock(tip)); // height 2
-        engine.popBlock();
+        do { tip.nonce(SHA256Hash.random()); } while (tip.verifyNonce(params.powAlgorithm()));
+        assertEquals(ExecutionStatus.SUCCESS, engine.addValidatedBody(tip)); // height 2
+        ReorgSupport.LocalBranch local = ReorgSupport.captureAndPop(engine, 1);
         assertEquals(1, engine.height());
 
-        // The exact popped object (hash AND proven nonce): the restore succeeds without
-        // re-running the memory-hard PoW — the (hash, nonce) pair was proven at first acceptance
-        // and PoW validity is tip-independent.
-        assertEquals(ExecutionStatus.SUCCESS, engine.restoreBlock(tip));
+        // The exact captured object (hash AND proven nonce): the restore succeeds without
+        // re-running the memory-hard PoW — the (hash, nonce) pair was accepted as proven when the
+        // block first landed, and PoW validity is tip-independent.
+        assertEquals(ExecutionStatus.SUCCESS, engine.restoreBlock(tip, local.proof()));
         assertEquals(2, engine.height());
         assertEquals(tip.hash(), engine.tipHash());
     }
 
     @Test
-    void restoreReVerifiesPowWhenTheHeaderIsNotThePoppedOne() {
+    void restoreReVerifiesPowWhenTheHeaderIsNotTheCapturedOne() {
         BlockImpl tip = mineNext();
         assertEquals(ExecutionStatus.SUCCESS, engine.addBlock(tip)); // height 2
-        engine.popBlock();
+        ReorgSupport.LocalBranch local = ReorgSupport.captureAndPop(engine, 1);
 
         // Mutate a hash-committed field (timestamp, kept within the time rules): the header no
-        // longer matches the popped entry, so the restore falls back to the full PoW check — and
+        // longer matches the captured entry, so the restore falls back to the full PoW check — and
         // the nonce, mined for the ORIGINAL hash, does not prove the mutated one.
         long ts = tip.timestamp();
         do { tip.timestamp(++ts); } while (tip.verifyNonce(params.powAlgorithm()));
-        assertEquals(ExecutionStatus.INVALID_NONCE, engine.restoreBlock(tip));
+        assertEquals(ExecutionStatus.INVALID_NONCE, engine.restoreBlock(tip, local.proof()));
         assertEquals(1, engine.height());
     }
 
@@ -139,13 +142,13 @@ class ReorgWindowGuardTest {
     void restoreReVerifiesPowWhenTheNonceIsNotTheProvenOne() {
         BlockImpl tip = mineNext();
         assertEquals(ExecutionStatus.SUCCESS, engine.addBlock(tip)); // height 2
-        engine.popBlock();
+        ReorgSupport.LocalBranch local = ReorgSupport.captureAndPop(engine, 1);
 
         // The hash preimage does NOT commit the nonce, so wiping it leaves the hash unchanged —
-        // but the popped entry stored the proven nonce alongside, so this swapped-nonce block
+        // but the capture stored the proven nonce alongside, so this swapped-nonce block
         // misses the gate and gets the full re-check, which the random nonce fails.
         do { tip.nonce(SHA256Hash.random()); } while (tip.verifyNonce(params.powAlgorithm()));
-        assertEquals(ExecutionStatus.INVALID_NONCE, engine.restoreBlock(tip));
+        assertEquals(ExecutionStatus.INVALID_NONCE, engine.restoreBlock(tip, local.proof()));
         assertEquals(1, engine.height());
     }
 

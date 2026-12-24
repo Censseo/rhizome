@@ -2,7 +2,7 @@
 # Simulateur de transactions : W portefeuilles indépendants qui s'envoient en boucle de
 # petits montants, chacun via un nœud tiré au hasard dans le réseau.
 #
-# Usage : sim-tx.sh start [-w <workers>] [-a <montant PDN>] [-f <dotation PDN>]
+# Usage : sim-tx.sh start [-w <workers>] [-a <montant RHZ>] [-f <dotation RHZ>]
 #         sim-tx.sh stop
 #         sim-tx.sh status
 #
@@ -28,9 +28,9 @@ FUND="${RHIZOME_SIM_FUND:-1}"
 # (WalletCli défaut à 0 si l'argument [fee] est omis) tombe sous underMinFee (FeePolicy.java) et le
 # mempool le rejette — contrairement à un appel de contrat, qui paie par gasLimit×gasPrice et non
 # par ce champ (voir sim-contract.sh, dont le budget de gaz dépasse déjà MIN_FEE d'un facteur
-# largement suffisant). Conversion base-units -> PDN exacte : MIN_FEE est un entier, et
+# largement suffisant). Conversion base-units -> RHZ exacte : MIN_FEE est un entier, et
 # DECIMAL_SCALE_FACTOR=10000 donne toujours au plus 4 décimales, la précision qu'accepte
-# pdnBaseUnits.
+# rhzBaseUnits.
 FEE="${RHIZOME_SIM_FEE:-$(awk -v mf="$(profile_get MIN_FEE)" 'BEGIN { printf "%.4f", mf / 10000 }')}"
 # FEE en unités de base, pour les gardes de solde ci-dessous (bash ne fait que de l'arithmétique
 # entière — reconvertir FEE en base units serait une perte de précision inutile, cette valeur
@@ -81,7 +81,7 @@ ensure_keys() {
 }
 
 # Dote chaque portefeuille de simulation depuis un mineur DIFFÉRENT (round-robin sur SIM_MINERS) :
-# la récompense est de ~2,78 PDN par bloc, un seul mineur mettrait des minutes à financer 8
+# la récompense est de ~2,78 RHZ par bloc, un seul mineur mettrait des minutes à financer 8
 # portefeuilles. On attend que le mineur ait le solde avant de tirer dessus — au démarrage du
 # réseau les coinbases ne sont pas encore mûres.
 fund_workers() {
@@ -106,7 +106,7 @@ fund_workers() {
     done
     "$WALLET_BIN" send "$(node_url "$m")" "$MINER_KEYS_DIR/miner-$m.key" "$addr" "$FUND" "$FEE" >/dev/null \
       || { echo "ERREUR: dotation de sim-$k depuis le mineur $m refusée" >&2; return 1; }
-    echo "sim-$k doté de $FUND PDN par le mineur $m"
+    echo "sim-$k doté de $FUND RHZ par le mineur $m"
   done
   # Attente de confirmation : un worker qui démarre sans solde échouerait ses premiers envois.
   # 5 min : au démarrage du réseau les blocs arrivent par rafales (un mineur au plancher de
@@ -189,7 +189,7 @@ start() {
       "$0" worker "$k" >> "$SIM_DIR/worker-$k.log" 2>&1 &
     for _ in $(seq 1 20); do [[ -s "$(sim_pid "$k")" ]] && break; sleep 0.1; done
   done
-  echo "simulateur de transactions démarré : $WORKERS workers, $AMOUNT PDN par envoi."
+  echo "simulateur de transactions démarré : $WORKERS workers, $AMOUNT RHZ par envoi."
   echo "journal : $CSV — arrêt : $0 stop"
 }
 

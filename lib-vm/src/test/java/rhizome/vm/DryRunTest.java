@@ -1,6 +1,7 @@
 package rhizome.vm;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -80,5 +81,48 @@ class DryRunTest {
         WasmContractProcessor proc = new WasmContractProcessor(new WasmVm(), contracts);
         ContractResult r = proc.dryRun(PublicAddress.random(), PublicAddress.random(), new byte[0], 0, GAS);
         assertTrue(!r.success());
+    }
+
+    @Test
+    void dryRunReportsTheGasTheRealCallUsesIncludingItsInputBytes() {
+        // A dry run exists to price a call before sending it, so it must charge the intrinsic cost
+        // (CALL_BASE plus PER_BYTE per input byte) exactly as the real call does. The counter ignores
+        // its input; the dry run persists nothing, so the real call that follows sees the same state.
+        InMemoryContractStore contracts = new InMemoryContractStore();
+        WasmContractProcessor proc = new WasmContractProcessor(new WasmVm(), contracts);
+        PublicAddress deployer = PublicAddress.random();
+        PublicAddress caller = PublicAddress.random();
+        proc.begin();
+        proc.run(deployer, TransactionKind.DEPLOY, PublicAddress.empty(), COUNTER, 0, GAS, 0);
+        proc.commit(1);
+        PublicAddress contract = Contracts.deriveAddress(deployer, 0);
+
+        byte[] input = new byte[5_000];
+        ContractResult dry = proc.dryRun(caller, contract, input, 0, GAS);
+        ContractResult emptyDry = proc.dryRun(caller, contract, new byte[0], 0, GAS);
+        proc.begin();
+        ContractResult real = proc.run(caller, TransactionKind.CALL, contract, input, 0, GAS, 1);
+
+        assertTrue(dry.success() && real.success());
+        assertEquals(real.gasUsed(), dry.gasUsed(), "dry run and real call report the same gas");
+        assertEquals(input.length * GasSchedule.PER_BYTE, dry.gasUsed() - emptyDry.gasUsed(),
+            "the input bytes are in the dry run's gas");
+    }
+
+    @Test
+    void dryRunBelowTheIntrinsicCostOfItsInputIsOutOfGasAndPaysItsLimit() {
+        // Same failure as the real call: the whole limit is consumed, nothing is run.
+        InMemoryContractStore contracts = new InMemoryContractStore();
+        WasmContractProcessor proc = new WasmContractProcessor(new WasmVm(), contracts);
+        byte[] input = new byte[128 * 1024];
+        long intrinsic = GasSchedule.CALL_BASE + (long) input.length * GasSchedule.PER_BYTE;
+
+        ContractResult below = proc.dryRun(PublicAddress.random(), PublicAddress.random(), input, 0, intrinsic - 1);
+        assertEquals(ContractResult.Status.OUT_OF_GAS, below.status());
+        assertEquals(intrinsic - 1, below.gasUsed());
+
+        ContractResult at = proc.dryRun(PublicAddress.random(), PublicAddress.random(), input, 0, intrinsic);
+        assertEquals(ContractResult.Status.REVERTED, at.status(), "no contract at the address");
+        assertEquals(intrinsic, at.gasUsed(), "a large call to nowhere is priced like the real one");
     }
 }

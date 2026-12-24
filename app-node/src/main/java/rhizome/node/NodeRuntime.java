@@ -23,6 +23,7 @@ record NodeRuntime(
     HttpServer httpServer,
     ExecutorService apiWorkers,
     ExecutorService ingestWorkers,
+    ExecutorService syncWorkers,
     BlockProducer producer,
     ScheduledExecutorService syncScheduler,
     PeerDiscovery discovery) {

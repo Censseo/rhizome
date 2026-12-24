@@ -25,4 +25,23 @@ public final class ChainEngineTestAccess {
     public static void popBlock(ChainEngine engine) {
         engine.popBlock();
     }
+
+    /**
+     * Raises the degraded barrier exactly as {@link ChainEngine#markDegraded} does — tests only,
+     * for a node whose peers must be shown not to pay for the state it is in. With
+     * {@code restartRequired} the mark survives {@link #clearDegraded}, as a torn pop's does.
+     */
+    public static void markDegraded(ChainEngine engine, String reason, boolean restartRequired) {
+        engine.markDegraded(reason, restartRequired);
+    }
+
+    /** Lifts a restore-failure mark as a successful full restore does ({@link ChainEngine#clearDegraded}) — tests only. */
+    public static void clearDegraded(ChainEngine engine) {
+        engine.clearDegraded();
+    }
+
+    /** The ring-based median-time-past, read under the engine's lock — tests only. */
+    public static long medianTimePast(ChainEngine engine) {
+        return engine.medianTimePastForTest();
+    }
 }

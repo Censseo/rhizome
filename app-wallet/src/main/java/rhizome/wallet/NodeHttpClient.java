@@ -21,8 +21,8 @@ import rhizome.net.PeerExchange;
 /**
  * Blocking JDK-client transport for a node's HTTP API, used by the wallet CLI. Unlike
  * {@code HttpPeerSource} — which speaks the peer-sync protocol and treats transport failures
- * as peer misbehaviour — this client returns the node's response body as-is on any status
- * code (the API answers 4xx with a JSON status/error the caller wants to surface), and
+ * as peer misbehaviour — this client returns the node's status and response body as-is on any
+ * status code (the API answers 4xx with a JSON status/error the caller wants to surface), and
  * every read is bounded so a hostile or broken endpoint can never hand back an unbounded
  * body. The whole-exchange deadline and the bounded read come from lib-net's shared
  * {@link BodyReadDeadline} / {@link PeerExchange} machinery.
@@ -111,18 +111,22 @@ public final class NodeHttpClient {
         return null;
     }
 
-    public String baseUrl() {
-        return baseUrl;
+    /** A node's answer: the HTTP status, and the body as UTF-8 text with control characters removed. */
+    public record Reply(int status, String body) {
+        /** True for a 2xx status. */
+        public boolean ok() {
+            return status >= 200 && status < 300;
+        }
     }
 
-    /** GET returning the response body (any status) as UTF-8 text. */
-    public String get(String path) {
+    /** GET returning the response (any status). */
+    public Reply get(String path) {
         return send(PeerAuth.withToken(HttpRequest.newBuilder(URI.create(baseUrl + path)), bearerToken)
             .timeout(Duration.ofSeconds(15)).GET().build());
     }
 
-    /** POST of a JSON body returning the response body (any status) as UTF-8 text. */
-    public String postJson(String path, String jsonBody) {
+    /** POST of a JSON body returning the response (any status). */
+    public Reply postJson(String path, String jsonBody) {
         return send(PeerAuth.withToken(HttpRequest.newBuilder(URI.create(baseUrl + path)), bearerToken)
             .timeout(Duration.ofSeconds(30))
             .header("Content-Type", "application/json")
@@ -130,8 +134,8 @@ public final class NodeHttpClient {
             .build());
     }
 
-    /** POST of a binary body returning the response body (any status) as UTF-8 text. */
-    public String postBinary(String path, byte[] body) {
+    /** POST of a binary body returning the response (any status). */
+    public Reply postBinary(String path, byte[] body) {
         return send(PeerAuth.withToken(HttpRequest.newBuilder(URI.create(baseUrl + path)), bearerToken)
             .timeout(Duration.ofSeconds(30))
             .header("Content-Type", "application/octet-stream")
@@ -139,7 +143,7 @@ public final class NodeHttpClient {
             .build());
     }
 
-    private String send(HttpRequest request) {
+    private Reply send(HttpRequest request) {
         try {
             // Whole-exchange deadline (BodyReadDeadline, audit F1/F2): the request timeout
             // covers only up to the response headers, so a slow-drip endpoint could otherwise
@@ -151,8 +155,9 @@ public final class NodeHttpClient {
                 InputStream in = response.body();
                 openBody.set(in); // publish so a deadline expiry can cancel the JDK exchange
                 try (in) {
-                    return new String(PeerExchange.readBounded(in, RESPONSE_CAP,
-                        "node " + request.uri().getPath() + " response"), StandardCharsets.UTF_8);
+                    return new Reply(response.statusCode(), printable(new String(
+                        PeerExchange.readBounded(in, RESPONSE_CAP, "node " + request.uri().getPath()
+                            + " response"), StandardCharsets.UTF_8)));
                 }
             });
         } catch (IOException e) {
@@ -161,6 +166,19 @@ public final class NodeHttpClient {
             Thread.currentThread().interrupt();
             throw new NodeUnavailableException("interrupted: " + request.uri(), e);
         }
+    }
+
+    /**
+     * Node-supplied text with every control character removed (escape bytes, line breaks, C1
+     * controls). The node is remote-controlled input and the wallet prints what it answers, so a
+     * body or status could otherwise move the cursor, clear the screen or forge an output line on
+     * the operator's terminal.
+     */
+    static String printable(String text) {
+        StringBuilder out = new StringBuilder(text.length());
+        text.codePoints().filter(cp -> Character.getType(cp) != Character.CONTROL)
+            .forEach(out::appendCodePoint);
+        return out.toString();
     }
 
     /** Signals a transport-level failure talking to the node. */

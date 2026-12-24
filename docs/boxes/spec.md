@@ -75,7 +75,7 @@ Four transaction kinds, all **deterministic — no VM, no gas**, paid by the ord
 | Kind | Effect |
 |---|---|
 | `BOX_CREATE` | locks `value` into a new box at the derived id. The value **leaves the ledger** into the box — the chain's total money is now account balances *plus* box values |
-| `BOX_UPDATE` | *(owner only)* replaces the registers, optionally tops up the value, resets the rent clock — but re-arming pays the accrued rent first |
+| `BOX_UPDATE` | *(owner only)* replaces the registers, optionally tops up the value, and settles the accrued rent first — the rent clock then advances by the periods paid, never to the current height |
 | `BOX_SPEND` | *(owner only)* destroys the box and returns its value to the owner, less accrued rent (capped at what the box holds) |
 | `BOX_COLLECT` | charges storage rent (B-4) |
 
@@ -88,30 +88,53 @@ locked value is a **refundable deposit**, returned on spend, **not a fee**.
 ### B-4 — Storage rent *(implemented)*
 
 Rent accrues at `storageFeeFactor × size` for every **full `storagePeriodBlocks` period** (6 307 200
-blocks ≈ 1 year at 5 s) elapsed since the box's rent clock was last set, and is charged out of the
-box's locked value **to the block miner** — never back to the owner — on **every** operation that
+blocks ≈ 1 year at 5 s) elapsed since the box's rent clock (`rentPaidHeight`), and is charged out of
+the box's locked value **to the block miner** — never back to the owner — on **every** operation that
 touches the box (`BOX_UPDATE`, `BOX_SPEND`, `BOX_COLLECT`), each settling all periods accrued so far.
 
-That closes two loopholes:
+The clock advances by the **whole periods paid** — `rentPaidHeight += ⌊elapsed / period⌋ × period` —
+and never jumps to the current height, so the part of a period already served is carried forward,
+not forgiven. An update that settles no period leaves the clock where it was.
 
-- an active owner resetting the clock for free with one zero-value update per period (permanent
-  on-chain storage for nothing);
+That closes three loopholes:
+
+- an active owner touching the box for free with one zero-value update per period (permanent
+  on-chain storage for nothing) — a touch now pays what has accrued;
+- an update one block short of every period: it charges nothing, and were the clock reset to the
+  current height the box would stay uncollectable and unpaid forever for one fee per period;
 - a deeply overdue box shedding its debt one period at a time.
 
+**Known residual (adversarial scenario INFL-14, accepted).** Rent is charged on the box's size *at
+the moment of the charge*, not on its size history. An owner can keep a large box for almost all of
+a period, shrink it with an update just before the period boundary (nothing is due yet and the clock
+does not move), then send one more update at the boundary that pays the period's rent on the small
+size and grows the box again in the same update. The rent avoided per period is at most
+`storageFeeFactor × (maxBoxSizeBytes − smallest box size)`, at the price of two transaction fees;
+the deposit (`size × minValuePerByte`) is not avoided, since the grown box must still be fully
+funded. It is a cheaper loophole than the free touch above, not a free one. Closing it needs rent
+accounting on the box's size history, which is out of scope.
+
 After a storage period a box becomes **collectable**: a collect recreates it with reduced value —
-registers, owner and id preserved, rent clock reset. If the charge would drop the value below the
-dust floor, the whole box is collected and **destroyed** instead: abandoned state is
-garbage-collected economically, and the collected rent gives miners a revenue stream that outlives
-the block subsidy. A box funded at the minimum is recycled after roughly one storage period. Rent
-collection is an **opportunity, never an obligation** — a block without it is valid.
+registers, owner and id preserved, rent clock advanced by the periods charged. If the charge would
+drop the value below the dust floor, the whole box is collected and **destroyed** instead: abandoned
+state is garbage-collected economically, and the collected rent gives miners a revenue stream that
+outlives the block subsidy. Of an abandoned box the miner takes the accrued rent (capped at what the
+box holds, as on `BOX_SPEND`); the sub-floor remainder is the box's own coin and is released to the
+collector the transaction names. A box funded at the minimum is recycled after roughly one storage
+period. Rent collection is an **opportunity, never an obligation** — a block without it is valid.
 
 ### B-5 — Permissionless, unsigned `BOX_COLLECT` *(implemented)*
 
 Unsigned and self-authorised, like the coinbase: the **block producer mints it**, crediting the rent
-to the miner, so no private key is needed to run the collector. Bounded per block
-(`maxBoxCollectsPerBlock` = 32) and drawn from a rent-ordered **expiry index**, so selecting
-collectable boxes is O(1) per box rather than a scan. Because a collect only ever touches an
-already-expired box and credits a named recipient, it can neither steal nor forge.
+to the miner, so no private key is needed to run the collector. The rent is paid to the block miner
+whichever recipient the collect names, so it enters the native-coin burn pool like the rent of an
+update or a spend (`docs/consensus/spec.md`; adversarial scenario BURN-08); the named recipient receives only value that
+is not rent — for an abandoned box that is the sub-floor remainder, which is the box's own coin and is
+**not pooled** (a bounded residual of BURN-08: up to `floor − 1` base units per box, at most 32 boxes
+per block). Bounded per block (`maxBoxCollectsPerBlock` = 32) and drawn from a rent-ordered
+**expiry index**, so selecting collectable boxes is O(1) per box rather than a scan. Because a
+collect only ever touches an already-expired box and credits the miner, plus at most the remainder of
+an abandoned box to a named recipient, it can neither steal nor forge.
 
 ### B-6 — Data inputs for contracts *(implemented)*
 
@@ -158,7 +181,8 @@ prove a box against a block header without trusting a node. See [state](../state
 - `BOX_COLLECT` is pinned to `from == empty`, `fee == 0`, `amount == 0` and is block-minted only.
 - The chain's total money is account balances **plus** box values — `BOX_CREATE` moves value *out*
   of the ledger.
-- Rent is charged **to the miner**, never refunded to the owner, on every touch.
+- Rent is charged **to the miner**, never refunded to the owner, on every touch — a `BOX_COLLECT`
+  included, so collected rent is pooled for the burn.
 - `storageFeeFactor` and `minValuePerByte` are **floored at 1** by the vote (see
   [consensus](../consensus/spec.md) C-8) — a majority voting either to zero would make permanent
   on-chain storage free.
@@ -166,6 +190,9 @@ prove a box against a block header without trusting a node. See [state](../state
   block with the parameters in force at its height.
 - A box transaction is refused at mempool admission below `boxActivationHeight`, symmetric with the
   executor's gate.
+- A box payload longer than the processor can apply — a create or update past the registers a box of
+  `maxBoxSizeBytes` holds, a spend that is not exactly a 32-byte id — is refused at admission with
+  `BOX_PAYLOAD_INVALID` ([transactions](../transactions/spec.md) T-6).
 - `box_read` charges its gas **before** touching guest memory.
 
 ## Key parameters
@@ -175,7 +202,7 @@ prove a box against a block header without trusting a node. See [state](../state
 | `maxBoxSizeBytes` | 65 536 |
 | `maxBoxRegisters` | 6 |
 | `minValuePerByte` | 1 *(votable, min 1, max 1 000)* |
-| `storagePeriodBlocks` | 6 307 200 (~1 yr at 5 s) |
+| `storagePeriodBlocks` | 6 307 200 (~1 yr at 5 s) *(build-refused if non-positive)* |
 | `storageFeeFactor` | 1 *(votable, min 1, max 1 000)* |
 | `maxBoxCollectsPerBlock` | 32 |
 | `boxActivationHeight` | 0 |

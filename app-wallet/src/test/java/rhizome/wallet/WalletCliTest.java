@@ -45,20 +45,31 @@ class WalletCliTest {
     }
 
     @Test
+    void explicitExpectationOverAnEqualSealedPinLeavesTheKeyFileAlone() {
+        // The faucet names --network on every send, and its key sits in a read-only directory: a
+        // pin that already says the same thing must not be rewritten (nor an encrypted key re-sealed).
+        var pin = new Wallet.TofuPin(1, "http://localhost:7373");
+        WalletCli.ChainIdDecision decision = WalletCli.decideChainId(1, "1", pin);
+        assertEquals(1, decision.chainId());
+        assertFalse(decision.pin(), "an explicit expectation that changes nothing must not re-pin");
+    }
+
+    @Test
     void explicitExpectationMismatchIsRefused() {
         assertThrows(WalletCli.ChainIdMismatchException.class,
             () -> WalletCli.decideChainId(2, "1", null));
     }
 
     @Test
-    void legacyUnsealedPinIsRepinnedEvenWhenItMatches() {
+    void legacyUnsealedPinIsRepinnedOnlyWhenTheOperatorNamesTheChain() {
         // A pin sitting in cleartext beside the GCM envelope is forgeable by anyone who can write
-        // the key file, so a match is not enough: it must be moved inside the sealed payload
-        // (audit BAS-3). A sealed pin that matches is left alone — no needless re-encryption.
+        // the key file, so a match is not enough: it is treated as absent, and only an explicit
+        // chain expectation moves it inside the sealed payload (audit BAS-3, WALLET-14). A sealed
+        // pin that matches is left alone — no needless re-encryption.
         var legacy = new Wallet.TofuPin(1, "http://localhost:7373", false);
-        WalletCli.ChainIdDecision decision = WalletCli.decideChainId(1, null, legacy);
+        WalletCli.ChainIdDecision decision = WalletCli.decideChainId(1, "1", legacy);
         assertEquals(1, decision.chainId());
-        assertTrue(decision.pin(), "an unsealed legacy pin must be re-sealed");
+        assertTrue(decision.pin(), "an unsealed legacy pin must be re-sealed on an explicit re-pin");
         assertFalse(WalletCli.decideChainId(1, null,
             new Wallet.TofuPin(1, "http://localhost:7373")).pin());
     }
@@ -128,7 +139,7 @@ class WalletCliTest {
     void gasParamsAreValidatedLocally() {
         // deploy/call gas arguments were parsed with a raw Long.parseLong and SIGNED, so a
         // negative or absurd value was only rejected by the node after submission (audit).
-        // The CLI now fails fast, like pdnBaseUnits does for amounts.
+        // The CLI now fails fast, like rhzBaseUnits does for amounts.
         assertEquals(10_000_000L, WalletCli.gasParam("10000000", "gasLimit", 50_000_000L));
         assertThrows(IllegalArgumentException.class,
             () -> WalletCli.gasParam("abc", "gasLimit", 50_000_000L));
@@ -149,13 +160,13 @@ class WalletCliTest {
         // The old per-slot `!startsWith("--")` guard covered only the flag's own slot, not its
         // value: `deploy url key wasm --expect-chain-id 7` parsed gasPrice=7, and
         // `--passphrase-file p` failed with "invalid gasPrice: p" (audit).
-        assertArrayEquals(new long[] {10_000_000L, 1L}, WalletCli.gasParams(
+        assertArrayEquals(new long[] {5_000_000L, 1L}, WalletCli.gasParams(
             new String[] {"deploy", "url", "key", "wasm", "--expect-chain-id", "7"}, 4),
             "a flag's value must not be swallowed as gasPrice");
-        assertArrayEquals(new long[] {10_000_000L, 1L}, WalletCli.gasParams(
+        assertArrayEquals(new long[] {5_000_000L, 1L}, WalletCli.gasParams(
             new String[] {"deploy", "url", "key", "wasm", "--passphrase-file", "p"}, 4),
             "a flag value must not fail gas parsing");
-        assertArrayEquals(new long[] {10_000_000L, 1L}, WalletCli.gasParams(
+        assertArrayEquals(new long[] {5_000_000L, 1L}, WalletCli.gasParams(
             new String[] {"call", "url", "key", "contract", "ff", "--expect-chain-id", "7"}, 5));
         // Real positionals still parse, with or without trailing flags.
         assertArrayEquals(new long[] {2_000_000L, 3L}, WalletCli.gasParams(
@@ -166,7 +177,14 @@ class WalletCliTest {
         assertArrayEquals(new long[] {2_000_000L, 1L}, WalletCli.gasParams(
             new String[] {"deploy", "url", "key", "wasm", "2000000", "--expect-chain-id", "7"}, 4),
             "gasLimit parses, gasPrice defaults, when a flag intervenes");
-        assertArrayEquals(new long[] {10_000_000L, 1L}, WalletCli.gasParams(
+        assertArrayEquals(new long[] {5_000_000L, 1L}, WalletCli.gasParams(
             new String[] {"deploy", "url", "key", "wasm"}, 4), "no positionals at all");
+    }
+
+    @Test
+    void defaultGasLimitMatchesTheDashboard() {
+        // The CLI defaulted to 10 000 000 gas, locking 1 000 RHZ per deploy or call; the dashboard
+        // signs at 5 000 000 (app.js deploy form). One default for both clients (lot L33).
+        assertEquals(5_000_000L, WalletCli.gasParams(new String[] {"call", "url", "key", "c", "ff"}, 5)[0]);
     }
 }

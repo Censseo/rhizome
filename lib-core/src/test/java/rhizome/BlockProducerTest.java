@@ -95,6 +95,23 @@ class BlockProducerTest {
         assertTrue(producer.produce().isPresent(), "control: the same producer mines normally when not stale");
     }
 
+    /**
+     * The production gate (review finding H2, step 1): while it is closed the producer stands
+     * down without mining or touching the chain; the moment it opens the same producer mines.
+     */
+    @Test
+    void produceStandsDownWhileTheProductionGateIsClosed() {
+        java.util.concurrent.atomic.AtomicBoolean open = new java.util.concurrent.atomic.AtomicBoolean(false);
+        producer.setProductionGate(open::get);
+
+        assertTrue(producer.produce().isEmpty(), "a closed gate must not mine");
+        assertEquals(1, engine.height(), "a closed gate must not touch the chain");
+
+        open.set(true);
+        assertTrue(producer.produce().isPresent(), "an open gate mines normally");
+        assertEquals(2, engine.height());
+    }
+
     @Test
     void producesEmptyBlockWithCoinbase() {
         Optional<Block> produced = producer.produce();

@@ -153,8 +153,9 @@ class TransactionSchemeAgilityTest {
     }
 
     /**
-     * Coinbase and BOX_COLLECT carry no signature, so a non-default scheme would be pure
-     * malleability — 32 free commitment bytes that change the wire form without changing meaning.
+     * A coinbase carries no signature, so a non-default scheme would be pure malleability — 32 free
+     * commitment bytes that change the wire form without changing meaning. The BOX_COLLECT half of
+     * the rule is {@link #boxCollectMustUseTheDefaultScheme()}.
      */
     @Test
     void selfAuthorizedTransactionMustUseTheDefaultScheme() {
@@ -165,6 +166,32 @@ class TransactionSchemeAgilityTest {
             + Long.BYTES + PublicAddress.SIZE + Long.BYTES + Long.BYTES;
         assertEquals(0, bytes[feeFlagOffset], "expected the isTransactionFee flag at this offset");
         bytes[feeFlagOffset] = 1;
+
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+            () -> TransactionDto.fromBuffer(bytes));
+        assertTrue(e.getMessage().contains("self-authorized"), e.getMessage());
+    }
+
+    /**
+     * The rent-collection half of the rule above: BOX_COLLECT is minted by the block producer and is
+     * not a coinbase (its isTransactionFee flag is clear), so the scheme rule must key on the kind
+     * too — otherwise 32 free commitment bytes ride on an unsigned transaction whose txid, Merkle
+     * leaf and block hash ignore them.
+     */
+    @Test
+    void boxCollectMustUseTheDefaultScheme() {
+        TransactionImpl collect = TransactionImpl.builder()
+            .kind(rhizome.core.transaction.TransactionKind.BOX_COLLECT)
+            .from(PublicAddress.empty())
+            .to(PublicAddress.random())
+            .amount(new TransactionAmount(0))
+            .fee(new TransactionAmount(0))
+            .scheme(SignatureScheme.ED25519_PQC)
+            .pqCommitment(COMMITMENT)
+            .data(new byte[32])
+            .build();
+        byte[] bytes = collect.serialize().toBuffer();
+        assertEquals(SignatureScheme.ED25519_PQC.code(), bytes[0], "the twin really is scheme 0x01");
 
         IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
             () -> TransactionDto.fromBuffer(bytes));

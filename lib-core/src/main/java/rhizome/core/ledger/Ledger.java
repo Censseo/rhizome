@@ -87,6 +87,17 @@ public interface Ledger {
     }
 
     /**
+     * The highest {@code minHeight} {@link #pruneJournals} has ever run with, or {@code 0}: as
+     * durable as the journals themselves, and never lowered by a later, lower cutoff (a tip that
+     * shrank). The engine boots its retention floor from it, because the current height says
+     * nothing of how far the stores pruned before the tip shrank. A ledger that keeps no journal
+     * keeps no cutoff either.
+     */
+    default long journalsPrunedBelow() {
+        return 0;
+    }
+
+    /**
      * Opens a bulk-load window: until the matching {@link #endBulkLoad()}, an implementation MAY
      * buffer {@link #createWallet}/{@link #deposit}/{@link #withdraw} writes in memory and commit
      * them with far fewer fsyncs than one per call — {@link GenesisLedger#seed} is the only

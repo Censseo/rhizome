@@ -231,6 +231,27 @@ class DashboardApiTest {
         assertEquals(3, stats.getLong("windowTxCount"));
         assertTrue(stats.getLong("avgBlockIntervalMs") > 0);
         assertNotNull(stats.getString("totalWork"));
+        // A node with no configured peer has nothing to wait for (networking P-11).
+        assertTrue(stats.getBoolean("initialSyncComplete"));
+        assertTrue(stats.isNull("syncProgress"), "no catch-up round is running");
+    }
+
+    /**
+     * A catch-up round's position reaches /stats while it runs and leaves when it ends: the header
+     * phase kept a staging node at a frozen height for ~7 min with no other sign of life.
+     */
+    @Test
+    void statsCarriesARunningCatchUpRoundThenClearsIt() throws Exception {
+        node.recordSyncProgress(new rhizome.core.blockchain.HeaderSynchronizer.Progress("headers", 4000, 16161, 53955));
+        JSONObject progress = new JSONObject(body(call(HttpRequest.get("http://x/stats").build())))
+            .getJSONObject("syncProgress");
+        assertEquals("headers", progress.getString("phase"));
+        assertEquals(4000, progress.getLong("done"));
+        assertEquals(16161, progress.getLong("total"));
+        assertEquals(53955, progress.getLong("targetHeight"));
+
+        node.recordSyncProgress(null);
+        assertTrue(new JSONObject(body(call(HttpRequest.get("http://x/stats").build()))).isNull("syncProgress"));
     }
 
     /** A self-contained engine/node/servlet triple for a NON-default {@link NetworkParameters}

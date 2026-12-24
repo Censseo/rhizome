@@ -39,6 +39,11 @@ import org.junit.jupiter.api.Test;
  * happened on this protocol's own first commit, in four suites out of six, which is why it is
  * machine-checked rather than reviewed.
  *
+ * <p>A {@code GAP} row is the one verdict that owes no proof: it is an open, explained debt. Its
+ * reason must be written in Known gaps (checked in both directions, so a closed scenario cannot
+ * leave a stale entry behind), and any proof it still cites is resolved and label-checked like any
+ * other.
+ *
  * <p>What this test deliberately does <em>not</em> do is check that a proof actually proves its
  * scenario. No parser can. It checks the link, the shape and the completeness; the reviewer checks
  * the argument.
@@ -80,7 +85,7 @@ class AdversarialProtocolTest {
     private static final Pattern SCENARIO_LABEL =
         Pattern.compile("^(" + ID + ")\\s*[\\u2014-]");
 
-    private static final Set<String> VERDICTS = Set.of("DEFENDED", "BOUNDED", "RESIDUAL");
+    private static final Set<String> VERDICTS = Set.of("DEFENDED", "BOUNDED", "RESIDUAL", "GAP");
     private static final Set<String> ATTACKER_CLASSES = Set.of("A0", "A1", "A2", "A3", "A4", "A5", "A6");
 
     /**
@@ -307,7 +312,8 @@ class AdversarialProtocolTest {
     /**
      * Catalogue to tree: a defended or bounded scenario must point at test methods that are
      * declared, and live. This is what turns a rename, a deletion or an {@code @Disabled} into a
-     * build failure instead of a silent lie.
+     * build failure instead of a silent lie. A {@code GAP} owes no proof, but the partial proofs it
+     * still cites are resolved the same way, so they cannot rot either.
      */
     @Test
     void everyDefendedScenarioResolvesToTestMethodsThatExistAndRun() throws IOException {
@@ -321,6 +327,13 @@ class AdversarialProtocolTest {
                 assertFalse(scenario.proof().isBlank(),
                     scenario.id() + " is RESIDUAL and must still state the bound that limits it");
                 continue;
+            }
+            // A GAP owes no proof — that is what makes it a gap — but it still says what is open,
+            // and whatever partial proof it keeps citing is resolved like any other.
+            boolean open = scenario.verdict().equals("GAP");
+            if (open) {
+                assertFalse(scenario.proof().isBlank(),
+                    scenario.id() + " is GAP and must still say what is open");
             }
             Matcher proofs = PROOF_REFERENCE.matcher(scenario.proof());
             int found = 0;
@@ -343,9 +356,9 @@ class AdversarialProtocolTest {
                         + " is @Disabled, so the defence is claimed but never executed");
                 }
             }
-            assertTrue(found > 0,
+            assertTrue(open || found > 0,
                 scenario.id() + " is " + scenario.verdict() + " but names no proof; a scenario "
-                    + "without an executing test belongs in Known gaps");
+                    + "without an executing test is a GAP, explained in Known gaps");
         }
 
         assertTrue(unresolved.isEmpty(),
@@ -431,6 +444,45 @@ class AdversarialProtocolTest {
             .filter(p -> !document.contains(p.getFileName().toString()))
             .toList();
         assertTrue(uncited.isEmpty(), "attack suites absent from the protocol catalogue: " + uncited);
+    }
+
+    /**
+     * A {@code GAP} row stays in its family table under its permanent id, so closing it flips the
+     * verdict and adds a proof without renumbering; but a gap is also an open debt, and the Known
+     * gaps section is where its reason is written. The two must agree in both directions: a
+     * {@code GAP} row with no entry is a debt nobody explained, and an entry whose row is no longer
+     * {@code GAP} is one the closing change forgot to delete. An entry with no row at all is a
+     * reserved id (a scenario not yet written) and is outside this check.
+     */
+    @Test
+    void everyGapScenarioIsExplainedInKnownGapsAndNoClosedScenarioIsStillListedThere() throws IOException {
+        String document = protocol();
+        Set<String> listed = new LinkedHashSet<>();
+        Matcher entries = SCENARIO_ROW.matcher(section(document, "## Known gaps", "## Change log"));
+        while (entries.find()) {
+            listed.add(entries.group(1));
+        }
+
+        Map<String, String> verdicts = new LinkedHashMap<>();
+        for (Scenario scenario : catalogue(document)) {
+            verdicts.put(scenario.id(), scenario.verdict());
+        }
+
+        List<String> problems = new ArrayList<>();
+        verdicts.forEach((id, verdict) -> {
+            if (verdict.equals("GAP") && !listed.contains(id)) {
+                problems.add(id + " is a GAP but Known gaps does not explain it");
+            }
+        });
+        for (String id : listed) {
+            String verdict = verdicts.get(id);
+            if (verdict != null && !verdict.equals("GAP")) {
+                problems.add(id + " is still listed in Known gaps but its scenario is " + verdict
+                    + "; the change that closed it must delete the entry");
+            }
+        }
+        assertTrue(problems.isEmpty(), "the family tables and Known gaps disagree:\n  "
+            + String.join("\n  ", problems));
     }
 
     /**

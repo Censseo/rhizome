@@ -1,14 +1,18 @@
 package rhizome.node;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Test;
 
 /**
  * Environment config parsing guards (audit: unvalidated config): numeric env vars must fail
  * fast with a clear message, and the miner vote must be bounded to the protocol's vote domain,
- * instead of dying with a raw NumberFormatException or minting INVALID_VOTE blocks.
+ * instead of dying with a raw NumberFormatException or minting INVALID_VOTE blocks. Boolean
+ * switches, bearer tokens and the peer list fail the same way rather than reading as a weaker
+ * posture than the operator asked for.
  */
 class NodeConfigParsingTest {
 
@@ -47,12 +51,10 @@ class NodeConfigParsingTest {
     @Test
     void networkNamesResolveAndATypoIsRefused() {
         // A typo used to fall through to MAINNET in silence: RHIZOME_NETWORK=testnett mined the
-        // wrong chain and dialled mainnet peers (audit B-4). Absent/blank still means mainnet —
-        // that is a documented default, not a misread value.
-        assertEquals(rhizome.core.blockchain.NetworkParameters.cleanMainnet().chainId(),
-            NodeConfig.parseNetwork(null).chainId());
-        assertEquals(rhizome.core.blockchain.NetworkParameters.cleanMainnet().chainId(),
-            NodeConfig.parseNetwork("  ").chainId());
+        // wrong chain and dialled mainnet peers (audit B-4). Absent/blank used to mean mainnet too;
+        // there is no default network any more, so it is refused the same way.
+        assertThrows(IllegalArgumentException.class, () -> NodeConfig.parseNetwork(null));
+        assertThrows(IllegalArgumentException.class, () -> NodeConfig.parseNetwork("  "));
         assertEquals(rhizome.core.blockchain.NetworkParameters.testnet().chainId(),
             NodeConfig.parseNetwork(" TestNet ").chainId());
         assertEquals(rhizome.core.blockchain.NetworkParameters.devnet().chainId(),
@@ -88,6 +90,38 @@ class NodeConfigParsingTest {
     }
 
     @Test
+    void booleanParsesOnlyTrueAndFalseAndTheUnsetDefaultIsFalse() {
+        assertTrue(NodeConfig.parseBoolean("RHIZOME_TRUST_XFF", "true"));
+        assertTrue(NodeConfig.parseBoolean("RHIZOME_TRUST_XFF", " TRUE "));
+        assertFalse(NodeConfig.parseBoolean("RHIZOME_TRUST_XFF", "False"));
+        assertFalse(NodeConfig.parseBoolean("RHIZOME_TRUST_XFF", null));
+        assertFalse(NodeConfig.parseBoolean("RHIZOME_TRUST_XFF", ""));
+        var refused = assertThrows(IllegalArgumentException.class,
+            () -> NodeConfig.parseBoolean("RHIZOME_TRUST_XFF", "yes"));
+        assertTrue(refused.getMessage().contains("RHIZOME_TRUST_XFF"), refused.getMessage());
+        assertTrue(refused.getMessage().contains("yes"), refused.getMessage());
+    }
+
+    @Test
+    void tokenMustReachTheMinimumLengthAfterTrimming() {
+        assertEquals(16, NodeConfig.MIN_TOKEN_LENGTH, "the minimum the README and node.env.example state");
+        assertEquals("0123456789abcdef", NodeConfig.parseToken("RHIZOME_API_TOKEN", " 0123456789abcdef "));
+        var refused = assertThrows(IllegalArgumentException.class,
+            () -> NodeConfig.parseToken("RHIZOME_PEER_TOKEN", "0123456789abcde"));
+        assertTrue(refused.getMessage().contains("RHIZOME_PEER_TOKEN"), refused.getMessage());
+        assertFalse(refused.getMessage().contains("0123456789abcde"), "the secret is never echoed");
+    }
+
+    @Test
+    void peersMustAllBeHttpUrlsWithAHost() {
+        assertEquals(java.util.List.of("https://a.example:3000", "http://b:1"),
+            NodeConfig.parsePeers(" https://a.example:3000 , ,http://b:1,"));
+        var refused = assertThrows(IllegalArgumentException.class,
+            () -> NodeConfig.parsePeers("https://a.example, host:3000"));
+        assertTrue(refused.getMessage().contains("host:3000"), refused.getMessage());
+    }
+
+    @Test
     void theActivationHeightIsNotReachableFromConfiguration() {
         // 006-emission-fork-activation FR-001, §Security "configuration as an attack surface":
         // emissionCurveHeight is a consensus constant per network, never environment-configurable.
@@ -103,8 +137,8 @@ class NodeConfigParsingTest {
         everyOtherVar.put("RHIZOME_PEERS", "https://peer-a.example,https://peer-b.example");
         everyOtherVar.put("RHIZOME_ADVERTISE", "https://self.example:4000");
         everyOtherVar.put("RHIZOME_BIND_ADDRESS", "0.0.0.0");
-        everyOtherVar.put("RHIZOME_API_TOKEN", "sweep-token");
-        everyOtherVar.put("RHIZOME_PEER_TOKEN", "sweep-peer-token");
+        everyOtherVar.put("RHIZOME_API_TOKEN", "sweep-api-token-0123456789");
+        everyOtherVar.put("RHIZOME_PEER_TOKEN", "sweep-peer-token-0123456789");
         everyOtherVar.put("RHIZOME_PRUNE", "1000");
         everyOtherVar.put("RHIZOME_ALLOW_OPEN_API", "true");
         everyOtherVar.put("RHIZOME_ALLOW_PRIVATE_PEERS", "true");
@@ -116,7 +150,6 @@ class NodeConfigParsingTest {
         everyOtherVar.put("RHIZOME_ALLOWED_HOSTS", "self.example");
 
         java.util.Map<String, rhizome.core.blockchain.NetworkParameters> networks = java.util.Map.of(
-            "", rhizome.core.blockchain.NetworkParameters.cleanMainnet(),
             "testnet", rhizome.core.blockchain.NetworkParameters.testnet(),
             "devnet", rhizome.core.blockchain.NetworkParameters.devnet(),
             "staging", rhizome.core.blockchain.NetworkParameters.staging());
@@ -139,5 +172,13 @@ class NodeConfigParsingTest {
                 "network=" + networkName + ": setting every other RHIZOME_* variable must not move "
                     + "emissionCurveHeight");
         }
+
+        // Mainnet boots only with an operator allocation (its shipped one is provisional), so it is
+        // swept here with RHIZOME_SNAPSHOT set, which every other variable above already is.
+        java.util.Map<String, String> mainnet = new java.util.HashMap<>(everyOtherVar);
+        mainnet.put("RHIZOME_NETWORK", "mainnet");
+        assertEquals(rhizome.core.blockchain.NetworkParameters.cleanMainnet().emissionCurveHeight(),
+            NodeConfig.fromEnv(mainnet::get).params().emissionCurveHeight(),
+            "mainnet must ship its own emissionCurveHeight unmodified");
     }
 }

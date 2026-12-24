@@ -27,9 +27,9 @@ import com.dylibso.chicory.wasm.types.WasmEncoding;
  * export a single {@code call} entry point. Everything the contract can touch goes
  * through {@link HostState}; the WASM sandbox denies it any other I/O.
  *
- * <p>This is the M1 core: an in-memory host state and a placeholder gas schedule.
- * Persistence (a contract-code + storage store), the deploy/call transaction types,
- * and ledger-backed value transfer are layered on top without changing this class.
+ * <p>The gas costs are the consensus-pinned {@link GasSchedule} constants. Contract-code and
+ * storage persistence ({@code ContractStore}), the deploy/call transaction types and
+ * ledger-backed value transfer live outside this class.
  *
  * <p>Module analysis lives OUT of this class (archi-review lot L20): the raw-byte pre-scan that
  * bounds every count-sized parser allocation in {@link WasmPreScan}, and the post-parse

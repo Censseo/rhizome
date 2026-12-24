@@ -7,7 +7,8 @@ import rhizome.crypto.PowAlgorithm;
 import rhizome.crypto.PowCosts;
 import rhizome.crypto.SHA256Hash;
 
-import static rhizome.crypto.Crypto.verifyHash;
+import static rhizome.crypto.Crypto.checkLeadingZeroBits;
+import static rhizome.crypto.Crypto.concatHashes;
 
 /**
  * The logical block header: exactly the fields committed by the proof-of-work,
@@ -137,7 +138,18 @@ public record BlockHeader(
      * {@code NetworkParameters#powCostsAt}) — without needing the block body.
      */
     public boolean verifyNonce(PowAlgorithm powAlgorithm, PowCosts costs) {
-        boolean usePufferfish = powAlgorithm == PowAlgorithm.PUFFERFISH2;
-        return verifyHash(hash(), nonce, difficulty, usePufferfish, true, costs);
+        return checkLeadingZeroBits(powDigest(powAlgorithm, costs), difficulty);
+    }
+
+    /**
+     * The value the proof of work computes: {@code H(hash() || nonce)} under the chain's PoW
+     * algorithm and the cost parameters in force at this header's height. {@link #verifyNonce}
+     * checks its leading zero bits, and the fork-choice tie-break on an exact work tie orders by
+     * it — so the tie-break key is exactly the value a miner pays the proof of work to learn,
+     * and unlike {@link #hash()} it cannot be previewed for a candidate header before its nonce
+     * is solved.
+     */
+    public SHA256Hash powDigest(PowAlgorithm powAlgorithm, PowCosts costs) {
+        return concatHashes(hash(), nonce, powAlgorithm == PowAlgorithm.PUFFERFISH2, true, costs);
     }
 }

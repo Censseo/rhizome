@@ -1,6 +1,9 @@
 package rhizome;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.math.BigInteger;
@@ -24,6 +27,7 @@ import rhizome.core.blockchain.LocalSaturationException;
 import rhizome.core.blockchain.Miner;
 import rhizome.core.blockchain.NetworkParameters;
 import rhizome.core.blockchain.PeerSource;
+import rhizome.core.blockchain.PeerUnavailableException;
 import rhizome.core.blockchain.SupplyStamp;
 import rhizome.core.blockchain.TestNodeStores;
 import rhizome.crypto.PowAlgorithm;
@@ -53,6 +57,20 @@ class ChainSynchronizerTest {
     private static ChainEngine newEngine(NetworkParameters params) {
         LedgerSnapshot snapshot = new LedgerSnapshot("test", 0, params.chainId());
         return ChainEngine.boot(params, TestNodeStores.inMemory(), snapshot).clock(() -> NOW).build();
+    }
+
+    private static ChainEngine newEngine(ChainStore store) {
+        return ChainEngine.boot(PARAMS, TestNodeStores.mixing(new InMemoryLedger(), store),
+            new LedgerSnapshot("test", 0, PARAMS.chainId())).clock(() -> NOW).build();
+    }
+
+    /** A fresh engine over {@code store} holding {@code source}'s chain up to {@code height}. */
+    private static ChainEngine prefixOf(ChainEngine source, long height, ChainStore store) {
+        ChainEngine copy = newEngine(store);
+        for (long h = 2; h <= height; h++) {
+            assertEquals(ExecutionStatus.SUCCESS, copy.addBlock(source.blockAt(h)));
+        }
+        return copy;
     }
 
     /** Mines empty blocks onto {@code engine} using {@code miner}; the engine shares {@code clock}. */
@@ -123,6 +141,100 @@ class ChainSynchronizerTest {
             }
         };
         assertEquals(Result.NO_CHANGE, new ChainSynchronizer(local).syncFrom(racing));
+    }
+
+    /**
+     * REORG-04 (full-block path) — a peer that lies to the locator and places the fork three blocks
+     * below our tip although it merely extends our chain. The first block it serves above the
+     * claimed fork is our own block at that height, so the claim is refused before any PoW is
+     * checked and before any pop: the victim's chain and state do not move.
+     */
+    @Test
+    void aPeerLyingToTheLocatorCannotPopTheLocalChain() {
+        AtomicLong clock = new AtomicLong(0);
+        PublicAddress miner = PublicAddress.random();
+        PopCountingStore store = new PopCountingStore();
+        ChainEngine local = newEngine(store);
+        mineBlocks(local, miner, clock, 10);
+        ChainEngine peer = prefixOf(local, local.height(), new InMemoryChainStore());
+        mineBlocks(peer, miner, clock, 3); // heavier, same prefix
+        ChainEngine decoy = newEngine();
+        mineBlocks(decoy, PublicAddress.random(), new AtomicLong(0), (int) peer.height());
+        long lieAbove = local.height() - 3;
+        EnginePeer liar = new EnginePeer(peer) {
+            @Override public SHA256Hash blockHash(long height) {
+                return height > lieAbove ? decoy.blockAt(height).hash() : super.blockHash(height);
+            }
+        };
+        long height = local.height();
+        SHA256Hash tip = local.tipHash();
+        BigInteger work = local.totalWork();
+        byte[] stateRoot = local.stateRoot();
+
+        // An honest peer that adopted our tip mid-exchange serves the same block: a transport fault, not a strike.
+        assertThrows(PeerUnavailableException.class, () -> new ChainSynchronizer(local).syncFrom(liar));
+
+        assertEquals(0, store.pops, "a false fork point must never cost the victim a pop");
+        assertEquals(height, local.height());
+        assertEquals(tip, local.tipHash());
+        assertEquals(work, local.totalWork());
+        assertArrayEquals(stateRoot, local.stateRoot());
+    }
+
+    /**
+     * REORG-04 (full-block path) — the counterpart: a REAL fork above genesis. Both chains share
+     * eight blocks and diverge, the locator is honest, and the peer's first block above the fork
+     * differs from ours, so the heavier branch is adopted, popping only the blocks above the fork.
+     */
+    @Test
+    void anHonestPeerWithARealForkAboveGenesisStillReorgs() {
+        ChainEngine base = newEngine();
+        AtomicLong clock = new AtomicLong(0);
+        mineBlocks(base, PublicAddress.random(), clock, 7); // heights 2..8, shared
+        PopCountingStore store = new PopCountingStore();
+        ChainEngine local = prefixOf(base, base.height(), store);
+        mineBlocks(local, PublicAddress.random(), new AtomicLong(clock.get()), 3); // 9..11
+        ChainEngine peer = prefixOf(base, base.height(), new InMemoryChainStore());
+        mineBlocks(peer, PublicAddress.random(), new AtomicLong(clock.get()), 5);  // 9..13, heavier
+
+        Result result = new ChainSynchronizer(local).syncFrom(new EnginePeer(peer));
+
+        assertEquals(Result.REORGED, result);
+        assertEquals(3, store.pops, "only the blocks above the real fork are popped");
+        assertEquals(peer.tipHash(), local.tipHash());
+        assertEquals(peer.height(), local.height());
+    }
+
+    /**
+     * REORG-04 / REORG-14 (full-block path) — the identical-prefix check must not mistake a race for
+     * a lie. The peer extends our tip honestly and the locator puts the fork AT our tip; gossip
+     * then delivers the very block the peer serves first, before the branch is fetched. Our tip
+     * sits above the claimed fork and equals the peer's block there, but that block arrived after
+     * the fork was claimed: an honest peer is not struck for it.
+     */
+    @Test
+    void aPeerServingTheBlockGossipJustDeliveredIsNotALiar() {
+        AtomicLong clock = new AtomicLong(0);
+        PublicAddress miner = PublicAddress.random();
+        ChainEngine local = newEngine();
+        mineBlocks(local, miner, clock, 5);
+        ChainEngine peer = prefixOf(local, local.height(), new InMemoryChainStore());
+        mineBlocks(peer, miner, clock, 2);
+        long tip = local.height();
+        EnginePeer racing = new EnginePeer(peer) {
+            @Override public SHA256Hash blockHash(long height) {
+                SHA256Hash hash = super.blockHash(height);
+                if (local.height() == tip) {
+                    assertEquals(ExecutionStatus.SUCCESS, local.addBlock(engine.blockAt(tip + 1))); // gossip wins
+                }
+                return hash;
+            }
+        };
+
+        Result result = new ChainSynchronizer(local).syncFrom(racing);
+
+        assertNotEquals(Result.PEER_INVALID, result, "a race with gossip is not a peer fault");
+        assertEquals(peer.tipHash(), local.tipHash());
     }
 
     @Test
@@ -479,7 +591,7 @@ class ChainSynchronizerTest {
     void localSaturationDuringSyncIsNotPeerInvalid() {
         // A peer exchange rejected by LOCAL transport backpressure (the bounded body-read pool
         // being full, surfaced by the HTTP adapter as LocalSaturationException) carries no
-        // information about the peer: it must surface as NO_CHANGE — retried next round — never
+        // information about the peer: it must surface as DEFERRED — retried next round — never
         // as PEER_INVALID, which would ban-score an honest peer for our own load (audit:
         // AbortPolicy saturation imputed to peers).
         AtomicLong peerClock = new AtomicLong(0);
@@ -499,7 +611,7 @@ class ChainSynchronizerTest {
 
         Result result = new ChainSynchronizer(local).syncFrom(saturated);
 
-        assertEquals(Result.NO_CHANGE, result,
+        assertEquals(Result.DEFERRED, result,
             "local transport backpressure must not be read as a peer fault (PEER_INVALID)");
         assertEquals(1, local.height(), "genesis only: nothing was applied");
     }
@@ -545,7 +657,7 @@ class ChainSynchronizerTest {
     }
 
     /** A {@link ChainStore} that counts pops, proving a gate rejected before any local mutation. */
-    private static final class PopCountingStore implements ChainStore {
+    static final class PopCountingStore implements ChainStore {
         private final InMemoryChainStore delegate = new InMemoryChainStore();
         int pops;
         public long height() { return delegate.height(); }

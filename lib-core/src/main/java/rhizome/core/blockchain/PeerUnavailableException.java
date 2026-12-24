@@ -10,6 +10,11 @@ package rhizome.core.blockchain;
  * round is the whole remedy (testnet campaign S5: a node mid-reorg serving a transiently
  * truncated chain must read as "unavailable, retry", not as "invalid, ban").
  *
+ * <p>The synchronizers also throw it for an answer that contradicts itself the way an honest
+ * peer whose chain moved mid-exchange does: our own block served above the fork it led the
+ * locator to, or a body window shorter than its proven headers. The race cannot be told from a
+ * lie, so it costs the peer what a transport failure costs, never ban score.
+ *
  * <p>Lives in lib-core so the synchronizers can distinguish it from other runtime
  * failures without depending on a transport implementation; lib-net's
  * {@code HttpPeerSource.PeerUnavailableException} extends this class.

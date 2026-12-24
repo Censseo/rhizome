@@ -55,7 +55,7 @@ class E2ECurveSyncTest {
             throws Exception {
         try (TestNetwork network = new TestNetwork(tempDir)) {
             RhizomeNode source = network.node("source")
-                .params(CURVE_SNAP).mining().blockInterval(30).snapshotEvery(5).start();
+                .params(CURVE_SNAP).mining().blockInterval(100).snapshotEvery(5).start();
 
             TestNetwork.awaitHeight(source, 30);
             assertTrue(source.service().materializeSnapshot(),
@@ -72,9 +72,15 @@ class E2ECurveSyncTest {
             long targetHeight = pivot + 3;
             TestNetwork.awaitHeight(source, targetHeight + CURVE_SNAP.maxReorgDepth() + 2);
 
+            // Rounds are driven by hand below: the node's own 10 s loop must not run beside them.
             RhizomeNode fresh = network.node("fresh")
-                .params(CURVE_SNAP).snapSync().peers(TestNetwork.urlOf(source)).start();
-            TestNetwork.syncUntil(fresh, () -> fresh.engine().height() >= targetHeight);
+                .params(CURVE_SNAP).snapSync().peers(TestNetwork.urlOf(source))
+                .tweak(config -> config.toBuilder().syncPeriodMs(600_000L).build()).start();
+            // A node has not caught up to its seed until it is within the finality window (8 here) of
+            // its tip, and takes no block before that, the one it mines below included (networking
+            // P-11): the source mines at 10 blocks a second so a round can bring the node that close.
+            TestNetwork.syncUntil(fresh, () -> fresh.engine().height() >= targetHeight
+                && fresh.service().initialSyncComplete());
             long h = fresh.engine().height();
 
             // The snap-synced node genuinely never replayed the bodies below its pivot — it cannot

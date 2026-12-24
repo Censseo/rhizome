@@ -90,13 +90,16 @@ class E2EGenesisEclipseTest {
             try (HostilePeer liar = HostilePeer.builder()
                     .sharesGenesisWith(distinctHonestNode)
                     .claimsHeight(1_000)
-                    .claimsWork(() -> BigInteger.TWO.pow(220).toString())
+                    .claimsWork(() -> HostilePeer.totalWorkBody(BigInteger.TWO.pow(220).toString()))
                     .start()) {
                 admit(victim, liar.url());
                 for (int round = 0; round < 4; round++) {
                     victim.syncRound();
                 }
 
+                liar.assertReached("/block");
+                assertEquals(0, liar.requests("/sync"),
+                    "the victim downloaded a branch from a peer whose genesis it had already refused");
                 assertEquals(genesisBefore, victim.engine().blockAt(1).hash(),
                     "the victim's genesis must never change no matter how much work a peer claims");
                 assertEquals(secondBefore, victim.engine().blockAt(2).hash(),
@@ -150,6 +153,9 @@ class E2EGenesisEclipseTest {
                     joiner.syncRound();
                 }
 
+                eclipse.assertReached("/headers");
+                assertEquals(0, eclipse.requests("/sync"),
+                    "the eclipsed node downloaded bodies for headers rooted in nothing");
                 assertEquals(1, joiner.engine().height(),
                     "the eclipsed node must not have borrowed a height from its attacker");
                 SHA256Hash expectedGenesis = GenesisBlock.build(TestNetwork.FAST,
@@ -202,7 +208,7 @@ class E2EGenesisEclipseTest {
             try (HostilePeer forger = HostilePeer.builder()
                     .claimsGenesis(forged::get)
                     .claimsHeight(1_000)
-                    .claimsWork(() -> BigInteger.TWO.pow(220).toString())
+                    .claimsWork(() -> HostilePeer.totalWorkBody(BigInteger.TWO.pow(220).toString()))
                     .start()) {
                 admit(victim, forger.url());
 
@@ -210,6 +216,8 @@ class E2EGenesisEclipseTest {
                 for (int round = 0; round < 4; round++) {
                     victim.syncRound();
                 }
+                forger.assertReached("/block");
+                int supplyForgeryProbes = forger.requests("/block");
                 assertEquals(genesisBefore, victim.engine().blockAt(1).hash(),
                     "a one-field genesis forgery (supply off by one) must never displace the "
                         + "victim's real genesis");
@@ -226,6 +234,10 @@ class E2EGenesisEclipseTest {
                 for (int round = 0; round < 4; round++) {
                     victim.syncRound();
                 }
+                assertTrue(forger.requests("/block") > supplyForgeryProbes,
+                    "the victim never probed the timestamp-forged genesis, so the second case never ran");
+                assertEquals(0, forger.requests("/sync"),
+                    "the victim downloaded a branch from a peer whose genesis it had already refused");
                 assertEquals(genesisBefore, victim.engine().blockAt(1).hash(),
                     "a one-field genesis forgery (timestamp off by one) must never displace the "
                         + "victim's real genesis -- the refusal must be general, not supply-specific");

@@ -73,8 +73,8 @@ EOF
 }
 
 # Redémarre la victime SANS toucher à ses données : la difficulté doit être reconstruite à
-# l'identique depuis les horodatages stockés. C'est le défaut Pandanite (difficulté mise en cache,
-# devenue périmée après un pop, d'où l'exception codée en dur sur les blocs 536100-536200) mesuré
+# l'identique depuis les horodatages stockés. C'est le défaut classique (difficulté mise en cache,
+# devenue périmée après un pop, d'où une exception codée en dur par hauteur) mesuré
 # sur un nœud vivant plutôt qu'en test unitaire.
 restart_victim() {
   local pid; pid="$(victim_pid)"

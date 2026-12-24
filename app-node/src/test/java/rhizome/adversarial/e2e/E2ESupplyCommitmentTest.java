@@ -184,16 +184,15 @@ class E2ESupplyCommitmentTest {
             try (HostilePeer liar = HostilePeer.builder()
                     .sharesGenesisWith(source)
                     .claimsHeight(prefixTop + 1)
-                    // Properly JSON-shaped (HostilePeer's own default is a bare decimal string,
-                    // which HttpPeerSource.totalWork() would already reject as malformed before
-                    // ever reaching /headers) -- so the sync round genuinely walks into the
-                    // headers-first path this scenario is about, instead of being turned away one
-                    // call earlier for an unrelated reason.
+                    // Properly JSON-shaped, so the sync round genuinely walks into the headers-first
+                    // path this scenario is about, instead of being turned away one call earlier for
+                    // an unrelated reason.
                     .claimsWork(() -> new JSONObject().put("totalWork",
                         BigInteger.TWO.pow(200).toString()).toString())
                     .servesHeaders(() -> hostileHeaders)
                     .start()) {
                 meet(victim, liar.url());
+                liar.assertReached("/headers");
                 assertSurvivedIntact(victim, before);
 
                 // Never adopts anything at or beyond the forged height, even once the victim's own

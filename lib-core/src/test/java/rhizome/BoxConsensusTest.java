@@ -165,6 +165,48 @@ class BoxConsensusTest {
         assertNull(engine.box(id));
     }
 
+    /**
+     * INFL-13 reversal: an update that pays a rent period advances the clock by the paid whole
+     * periods only, and popping it must restore the box — old value AND old {@code rentPaidHeight}
+     * — and the ledger exactly, so that applying the same update again lands on the very same state.
+     */
+    @Test
+    void aRentPayingUpdateReversesExactlyAndReappliesToTheSameState() {
+        byte[] id = Box.deriveId(sender, 0);
+        assertEquals(ExecutionStatus.SUCCESS, mine(List.of(boxTx(TransactionKind.BOX_CREATE,
+            BoxPayload.encodeCreate(List.of()), 5000, 0)))); // height 2, rentPaidHeight 2
+        long size = engine.box(id).serializedSize();
+        for (int i = 0; i < 4; i++) {
+            assertEquals(ExecutionStatus.SUCCESS, mineEmpty()); // heights 3..6
+        }
+        Box before = engine.box(id);
+        long senderBefore = ledger.getWalletValue(sender).amount();
+        long minerBefore = ledger.getWalletValue(miner).amount();
+
+        // Height 7: 5 blocks elapsed (period 3) = one whole period paid, 2 blocks carried over.
+        List<Transaction> update = List.of(boxTx(TransactionKind.BOX_UPDATE,
+            BoxPayload.encodeUpdate(id, List.of()), 0, 1));
+        assertEquals(ExecutionStatus.SUCCESS, mine(update));
+        Box applied = engine.box(id);
+        assertEquals(5000 - size, applied.value());
+        assertEquals(5L, applied.rentPaidHeight());
+        long senderApplied = ledger.getWalletValue(sender).amount();
+        long minerApplied = ledger.getWalletValue(miner).amount();
+        assertEquals(minerBefore + params.miningReward(7) + size, minerApplied);
+
+        ChainEngineTestAccess.popBlock(engine);
+        assertEquals(before, engine.box(id));
+        assertEquals(2L, engine.box(id).rentPaidHeight());
+        assertEquals(senderBefore, ledger.getWalletValue(sender).amount());
+        assertEquals(minerBefore, ledger.getWalletValue(miner).amount());
+
+        assertEquals(ExecutionStatus.SUCCESS, mine(List.of(boxTx(TransactionKind.BOX_UPDATE,
+            BoxPayload.encodeUpdate(id, List.of()), 0, 1))));
+        assertEquals(applied, engine.box(id));
+        assertEquals(senderApplied, ledger.getWalletValue(sender).amount());
+        assertEquals(minerApplied, ledger.getWalletValue(miner).amount());
+    }
+
     @Test
     void blockAssemblerMintsRentCollection() {
         byte[] id = Box.deriveId(sender, 0);

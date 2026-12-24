@@ -4,11 +4,16 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static rhizome.crypto.Crypto.generateKeyPairTyped;
 
+import java.io.EOFException;
+import java.io.RandomAccessFile;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.atomic.AtomicLong;
@@ -197,6 +202,24 @@ class SnapshotServiceTest {
             }
         } finally {
             snapshots.close();
+        }
+    }
+
+    @Test
+    void aTruncatedSpoolFailsTheChunkReadWithItsOwnMessage() throws Exception {
+        // Characterises the export-side chunk reader: a spool cut short under the service must
+        // surface as an UncheckedIOException naming the chunk, with the EOF as its cause.
+        try (var snapshots = SnapshotService.open(engine, source, tempDir.resolve("truncated"))) {
+            assertTrue(snapshots.materialize());
+            var snap = snapshots.current();
+            try (var file = new RandomAccessFile(snap.file().toFile(), "rw")) {
+                file.setLength(0);
+            }
+            var ex = assertThrows(UncheckedIOException.class, () -> snap.chunkBytes(0));
+            assertEquals("snapshot chunk read failed", ex.getMessage());
+            assertInstanceOf(EOFException.class, ex.getCause());
+            assertEquals("snapshot spool truncated at chunk 0", ex.getCause().getMessage());
+            assertThrows(IndexOutOfBoundsException.class, () -> snap.chunkBytes(snap.chunkCount()));
         }
     }
 }

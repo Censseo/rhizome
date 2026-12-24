@@ -62,9 +62,15 @@ final class DashboardApi {
     private static final Key K_STATE_ROOT = Key.of("stateRoot");
     private static final Key K_DEGRADED = Key.of("degraded");
     private static final Key K_REORG_IN_PROGRESS = Key.of("reorgInProgress");
+    private static final Key K_INITIAL_SYNC_COMPLETE = Key.of("initialSyncComplete");
     private static final Key K_SYNC_ROUNDS_WITHOUT_PROGRESS = Key.of("syncRoundsWithoutProgress");
     private static final Key K_SYNC_PEERS_BANNED = Key.of("syncPeersBanned");
     private static final Key K_SYNC_ECLIPSED = Key.of("syncEclipsed");
+    private static final Key K_SYNC_PROGRESS = Key.of("syncProgress");
+    private static final Key K_PHASE = Key.of("phase");
+    private static final Key K_DONE = Key.of("done");
+    private static final Key K_TOTAL = Key.of("total");
+    private static final Key K_TARGET_HEIGHT = Key.of("targetHeight");
 
     private static final Key K_DASHBOARD = Key.of("dashboard");
     private static final Key K_CONTRACTS = Key.of("contracts");
@@ -169,6 +175,9 @@ final class DashboardApi {
         }
         // A normal reorg window also pauses block production — distinguishable from degraded.
         sink.field(K_REORG_IN_PROGRESS, node.isReorgInProgress());
+        // A node with configured peers takes no pushed block and mines nothing until its first sync
+        // round has run (networking P-11): false is why a fresh miner is quiet after a restart.
+        sink.field(K_INITIAL_SYNC_COMPLETE, node.initialSyncComplete());
         // Sync observability (testnet campaign S5): rounds with neither sync progress nor a
         // height advance, how many peers the last round skipped as banned, and whether it had
         // any usable sync source at all. A node wedged at a height with healthy peers shows a
@@ -179,6 +188,20 @@ final class DashboardApi {
         sink.field(K_SYNC_ROUNDS_WITHOUT_PROGRESS, node.syncHealth().roundsWithoutProgress());
         sink.field(K_SYNC_PEERS_BANNED, node.syncHealth().peersSkippedBanned());
         sink.field(K_SYNC_ECLIPSED, node.syncHealth().eclipsed());
+        // A catch-up round's position (header validation, then body apply), null otherwise: the
+        // header phase leaves the height frozen for minutes while one core verifies proofs of work.
+        var progress = node.syncProgress();
+        if (progress == null) {
+            sink.fieldNull(K_SYNC_PROGRESS);
+        } else {
+            sink.name(K_SYNC_PROGRESS);
+            sink.beginObject();
+            sink.field(K_PHASE, progress.phase());
+            sink.field(K_DONE, progress.done());
+            sink.field(K_TOTAL, progress.total());
+            sink.field(K_TARGET_HEIGHT, progress.targetHeight());
+            sink.endObject();
+        }
         // The emission fragment, sourced from the SAME window cache as everything height-bound
         // above (window.height()/window.tipSupply() are one captured tip view) — so a stationary
         // dashboard poll takes no extra consensus lock for it, and the fragment is byte-identical
@@ -223,6 +246,7 @@ final class DashboardApi {
         gauge(out, "rhizome_last_block_timestamp_seconds", window.lastTs() / 1000.0);
         gauge(out, "rhizome_reorg_in_progress", node.isReorgInProgress() ? 1 : 0);
         gauge(out, "rhizome_degraded", node.degradedState() != null ? 1 : 0);
+        gauge(out, "rhizome_initial_sync_complete", node.initialSyncComplete() ? 1 : 0);
         gauge(out, "rhizome_sync_rounds_without_progress", node.syncHealth().roundsWithoutProgress());
         gauge(out, "rhizome_sync_peers_banned", node.syncHealth().peersSkippedBanned());
         gauge(out, "rhizome_sync_eclipsed", node.syncHealth().eclipsed() ? 1 : 0);

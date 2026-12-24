@@ -10,6 +10,7 @@ import org.rocksdb.WriteOptions;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import rhizome.core.common.StoreWriteException;
 import rhizome.core.ledger.PublicAddress;
 import rhizome.vm.ContractJournalCodec;
 import rhizome.vm.ContractStore;
@@ -88,7 +89,7 @@ public final class RocksDbContractStore extends RocksDbStore implements Contract
             db.deleteRange(journalCf, writeOptions, heightKey(0), end);
             db.deleteRange(receiptsCf, writeOptions, heightKey(0), end);
         } catch (RocksDBException e) {
-            throw new IllegalStateException("contract store pruneThrough failed", e);
+            throw new StoreWriteException("contract store pruneThrough failed", e);
         }
     }
 
@@ -208,7 +209,7 @@ public final class RocksDbContractStore extends RocksDbStore implements Contract
             }
             db.write(writeOptions, batch);
         } catch (RocksDBException e) {
-            throw new IllegalStateException("contract store applyBlock failed", e);
+            throw new StoreWriteException("contract store applyBlock failed", e);
         }
     }
 
@@ -266,7 +267,7 @@ public final class RocksDbContractStore extends RocksDbStore implements Contract
             batch.delete(receiptsCf, heightKey(height));
             db.write(writeOptions, batch);
         } catch (RocksDBException e) {
-            throw new IllegalStateException("contract store revertBlock failed", e);
+            throw new StoreWriteException("contract store revertBlock failed", e);
         }
     }
 
