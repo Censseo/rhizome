@@ -30,8 +30,9 @@ FAUCET_UNIT = HERE.parent / "deploy" / "rhizome-faucet.service"
 # Stands in for `app-wallet`. It keeps the node's view in mock-node.json: "confirmed" is the
 # nonce the node reports as nextNonce (it only moves when a test "mines"), "fail_send" makes
 # `send` exit non-zero (with "fail_message" on stderr), "fail_balance" makes `balance` exit
-# non-zero, and "fail_address" is a count of `address` calls to refuse. Every `send` argv is appended to sends.jsonl so tests can
-# inspect it.
+# non-zero, "fail_address" is a count of `address` calls to refuse, and "send_status" is the status
+# `send` prints while exiting 0 (SUCCESS unless a test changes it). Every `send` argv is appended to
+# sends.jsonl so tests can inspect it.
 MOCK_WALLET = """\
 import json, os, sys
 here = os.path.dirname(os.path.abspath(sys.argv[0]))
@@ -60,7 +61,7 @@ elif args[0] == "send":
         print(s.get("fail_message", "send refused by mock node"), file=sys.stderr)
         sys.exit(1)
     print("txid: 00")
-    print("status: SUCCESS")
+    print("status: " + s.get("send_status", "SUCCESS"))
 else:
     sys.exit(2)
 """
@@ -384,6 +385,21 @@ class NonceTests(FaucetTestCase):
         self.assertEqual(f.drip(make_address(34), "192.0.2.34")[0], 503)
         self.assertEqual(f._pending, before)
 
+    def test_a_send_that_exits_zero_without_success_is_not_a_drip(self):
+        # The exit code alone is not the node's answer: a wallet that exits 0 on another status must
+        # not cost the address its cooldown, the IP its share, or the day its budget.
+        f = self.new_faucet()
+        self.wallet.set(send_status="QUEUE_FULL")
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            status, body = f.drip(make_address(37), "192.0.2.37")
+        self.assertEqual((status, body), (503, {"error": "transfer failed"}))
+        self.assertEqual(len(self.wallet.send_argvs()), 1, "the wallet was called")
+        self.assertFalse((self.tmp / "state.json").exists(), "no drip may be recorded")
+        self.assertEqual(f._pending, {})
+        self.wallet.set(send_status="SUCCESS")
+        self.assertEqual(f.drip(make_address(37), "192.0.2.37")[0], 200, "the address is not in cooldown")
+        self.assertEqual(self.sent_nonces(), ["0", "0"])
+
     def test_pending_drips_age_on_the_monotonic_clock_not_the_wall_clock(self):
         # An NTP step backwards must not make a pending drip look young forever.
         wall, mono = FakeClock(), FakeClock()
@@ -527,6 +543,26 @@ class ErrorBodyTests(FaucetTestCase):
         self.assertEqual(status, 200)
         for fragment in (str(self.tmp), "faucet.key", "10.9.8.7"):
             self.assertNotIn(fragment, text)
+
+
+class BodySizeTests(FaucetTestCase):
+    def drip_padded_to(self, port: int, size: int) -> tuple[int, dict]:
+        """A drip that is valid in every other respect, its JSON padded with spaces to `size` bytes."""
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        self.addCleanup(conn.close)
+        conn.request("GET", "/challenge")
+        nonce = json.loads(conn.getresponse().read())["nonce"]
+        body = json.dumps({"address": make_address(41), "nonce": nonce, "solution": "1"}).ljust(size)
+        conn.request("POST", "/drip", body=body, headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        return resp.status, json.loads(resp.read())
+
+    def test_a_drip_body_over_the_limit_is_refused_and_one_at_the_limit_is_served(self):
+        port = self.serve(self.new_faucet())
+        self.assertEqual(self.drip_padded_to(port, faucet.MAX_DRIP_BODY_BYTES + 1),
+                         (400, {"error": "body too large"}))
+        self.assertEqual(self.wallet.send_argvs(), [], "an oversized body must not reach the wallet")
+        self.assertEqual(self.drip_padded_to(port, faucet.MAX_DRIP_BODY_BYTES)[0], 200)
 
 
 class ChallengeStoreTests(unittest.TestCase):
