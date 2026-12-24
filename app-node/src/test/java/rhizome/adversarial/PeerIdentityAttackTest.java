@@ -3,6 +3,9 @@ package rhizome.adversarial;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 
@@ -75,5 +78,50 @@ class PeerIdentityAttackTest {
         } finally {
             node.close();
         }
+    }
+
+    /**
+     * NET-20 — Answer {@code /info} with a consensus ruleset that carries line breaks, terminal
+     * escapes and a wall of text. The admission warning printed it as received, so a peer could
+     * forge lines in the operator's journal or drive the terminal that shows it. The warning keeps
+     * one line, without control characters, and 64 characters of the peer's text.
+     */
+    @Test
+    void aPeersRulesetTextCannotForgeALineInTheOperatorsLog() throws Exception {
+        NetworkParameters params = NetworkParameters.testnet();
+        var verifier = new SignatureVerifier();
+        ChainEngine engine = ChainEngine.boot(params, TestNodeStores.inMemory(),
+            new LedgerSnapshot("t", 0, params.chainId())).verifier(verifier).build();
+        String hostile = "ab\n12:00:00.000 [main] ERROR forged -- pay up\r\u001b[2J\u009b31m" + "Z".repeat(3_000);
+        String peer = "http://127.0.0.7:3001";
+        PeerRegistry registry = new PeerRegistry("http://self.invalid:3000", 32);
+        NodeSources sources = NodeSources.builder().peers(registry)
+            .peerProbe(url -> new PeerIdentity(params.chainId(), engine.headerAt(1).hash().toHexString(), hostile))
+            .build();
+
+        var console = new ByteArrayOutputStream();
+        PrintStream original = System.out;
+        System.setOut(new PrintStream(console, true, StandardCharsets.UTF_8)); // the console appender writes here
+        NodeService node = new NodeService(engine, new MemPool(params, verifier, engine, 10), sources);
+        try {
+            node.addPeer(peer);
+            long deadline = System.currentTimeMillis() + 10_000;
+            while (!console.toString(StandardCharsets.UTF_8).contains("expect blocks it serves to be refused")
+                && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20);
+            }
+        } finally {
+            node.close();
+            System.setOut(original);
+        }
+        String logged = console.toString(StandardCharsets.UTF_8);
+        List<String> about = logged.lines().filter(line -> line.contains("different consensus ruleset")).toList();
+        assertEquals(1, about.size(), logged);
+        String warning = about.get(0);
+        assertTrue(warning.contains("(ab_12:00:00"), "the peer's text is still shown: " + warning);
+        assertTrue(warning.endsWith("expect blocks it serves to be refused"), "one line, whole: " + warning);
+        assertTrue(warning.chars().noneMatch(Character::isISOControl), "no control character: " + warning);
+        String shown = warning.substring(warning.indexOf('(') + 1, warning.indexOf(" vs ours"));
+        assertEquals(64, shown.length(), "cut to 64 characters: " + warning);
     }
 }

@@ -423,6 +423,9 @@ public final class NodeService {
         });
     }
 
+    /** A ruleset version is a 64-character hex digest; the log shows no more of a peer's answer than that. */
+    private static final int MAX_LOGGED_RULESET_CHARS = 64;
+
     /**
      * Runs on the off-loop admission worker (it may block on the candidate's {@code /info}). A
      * candidate advertising another chainId or genesisHash is refused; a rulesetVersion mismatch
@@ -454,8 +457,10 @@ public final class NodeService {
             return false;
         }
         if (peer.rulesetVersion() != null && !peer.rulesetVersion().equalsIgnoreCase(rulesetVersion())) {
+            // Free text from the peer's /info: printed raw, it could forge lines in the journal (NET-20).
             log.warn("peer {} runs a different consensus ruleset ({} vs ours {}); admitting, but expect "
-                + "blocks it serves to be refused", candidate, peer.rulesetVersion(), rulesetVersion());
+                + "blocks it serves to be refused", candidate,
+                ApiResponses.sanitizeForLog(peer.rulesetVersion(), MAX_LOGGED_RULESET_CHARS), rulesetVersion());
         }
         return true;
     }

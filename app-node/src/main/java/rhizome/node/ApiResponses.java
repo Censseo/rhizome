@@ -76,14 +76,19 @@ final class ApiResponses {
      * console (audit: log injection via exception messages).
      */
     static String sanitizeForLog(String detail) {
+        return sanitizeForLog(detail, 512);
+    }
+
+    /** As above, with the cap chosen by the caller: a short field a peer controls needs no 512 characters. */
+    static String sanitizeForLog(String detail, int maxChars) {
         if (detail == null) {
             return "null";
         }
-        int cap = Math.min(detail.length(), 512);
+        int cap = Math.min(detail.length(), maxChars);
         StringBuilder sb = new StringBuilder(cap);
         for (int i = 0; i < cap; i++) {
             char c = detail.charAt(i);
-            sb.append(c < 0x20 || c == 0x7F ? '_' : c);
+            sb.append(Character.isISOControl(c) ? '_' : c); // C0, DEL and C1 (0x9B opens an escape too)
         }
         return sb.toString();
     }
