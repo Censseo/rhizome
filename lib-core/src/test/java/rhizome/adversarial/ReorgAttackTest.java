@@ -325,6 +325,40 @@ class ReorgAttackTest {
         before.assertUnchangedIn(local.engine());
     }
 
+    /**
+     * REORG-24 — Leave a reorg half way while the victim's clock steps back (a time server's
+     * correction, a suspended machine). The restore re-adds the node's own blocks, and the
+     * "too far in the future" check used to refuse the ones it had accepted minutes earlier: the
+     * node lost its branch, was marked degraded and needed a full resync. The check polices what
+     * others send; a block that was canonical here a moment ago has already passed it.
+     */
+    @Test
+    void aClockThatStepsBackDuringAReorgStillRestoresTheLocalBranch() {
+        AdversarialChain victim = AdversarialChain.on(params()).miner(PublicAddress.random()).build();
+        AdversarialChain peer = AdversarialChain.on(params()).miner(PublicAddress.random()).build();
+        victim.extendBy(WINDOW);
+        peer.extendBy(WINDOW + 2);
+        long now = Math.max(victim.now(), peer.now());
+        victim.setClock(now);
+        SHA256Hash tip = victim.engine().tipHash();
+        BigInteger work = victim.engine().totalWork();
+
+        long stepBack = 3_600_000L; // past maxFutureBlockTimeSec, so every local block is "in the future"
+        var leaving = new LeavingPeer(peer.engine(), 0, true) {
+            @Override public List<Block> blocks(long start, long end) {
+                victim.setClock(now - stepBack); // the bodies are fetched with the local branch popped
+                return super.blocks(start, end);
+            }
+        };
+        assertThrows(PeerUnavailableException.class,
+            () -> new HeaderSynchronizer(victim.engine()).syncFrom(leaving));
+
+        assertEquals(WINDOW + 1, victim.height());
+        assertEquals(tip, victim.engine().tipHash(), "the exact local branch is back");
+        assertEquals(work, victim.engine().totalWork());
+        assertNull(victim.engine().degradedState());
+    }
+
     /** A copy of {@code b} whose coinbase pays someone else under the original header (same hash and nonce). */
     private static Block withForeignCoinbase(Block b) {
         var src = (BlockImpl) b;

@@ -730,7 +730,12 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
             if (b.timestamp() < parent.timestamp() + params.minBlockTimeSec() * 1000L) {
                 return BLOCK_TIMESTAMP_TOO_CLOSE;
             }
-            if (b.timestamp() > nowMillis.getAsLong() + params.maxFutureBlockTimeSec() * 1000L) {
+            // Not on a trusted restore: this block was canonical here a moment ago, so it met the bound
+            // when it arrived. The wall clock is the one input of this method that can move backwards
+            // (a time server's correction), and refusing our own branch over it left the node
+            // truncated and degraded (REORG-24).
+            if (!trustedRestore
+                    && b.timestamp() > nowMillis.getAsLong() + params.maxFutureBlockTimeSec() * 1000L) {
                 return BLOCK_TIMESTAMP_IN_FUTURE;
             }
             if (b.difficulty() != currentDifficulty) {
