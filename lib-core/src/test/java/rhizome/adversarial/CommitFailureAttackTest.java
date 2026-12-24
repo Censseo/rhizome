@@ -71,6 +71,8 @@ class CommitFailureAttackTest {
     private PublicAddress miner;
     /** Whether an injected fault is a store refusing a write (a full disk), or any other exception. */
     private boolean faultsAreRefusedWrites;
+    /** Whether the injected store faults are JVM errors rather than exceptions. */
+    private boolean faultsAreErrors;
 
     @BeforeEach
     void setUp() {
@@ -317,6 +319,52 @@ class CommitFailureAttackTest {
     }
 
     /**
+     * PERS-12 — A JVM error (out of memory, a stack overflow) in the state accumulator, after every
+     * domain committed. Only exceptions were unwound at this step and at the append below, so an
+     * error left the domains one block ahead of the chain on a node that looked healthy.
+     */
+    @Test
+    void aJvmErrorInTheStateAccumulatorUnwindsEveryDomain() {
+        var rig = new DomainRig(new InMemoryLedger());
+        faultsAreErrors = true;
+        rig.smtGetFails.set(true);
+
+        assertThrows(OutOfMemoryError.class, () -> engine.addBlock(rig.block));
+        rig.assertPreBlockState();
+
+        assertEquals(ExecutionStatus.SUCCESS, engine.addBlock(rig.block), "the same block now applies");
+    }
+
+    /** PERS-12 — The same JVM error one step later, in the append of the block. */
+    @Test
+    void aJvmErrorInTheAppendUnwindsEveryDomain() {
+        var appendFails = new AtomicBoolean();
+        var rig = new DomainRig(new InMemoryLedger(),
+            faulty(ChainStore.class, new InMemoryChainStore(), "append", appendFails));
+        faultsAreErrors = true;
+        appendFails.set(true);
+
+        assertThrows(OutOfMemoryError.class, () -> engine.addBlock(rig.block));
+        rig.assertPreBlockState();
+
+        assertEquals(ExecutionStatus.SUCCESS, engine.addBlock(rig.block), "the same block now applies");
+    }
+
+    /** PERS-12 — A JVM error in the unwind itself: the node must not look healthy with a domain ahead. */
+    @Test
+    void aJvmErrorInTheUnwindMarksTheNodeDegraded() {
+        var rig = new DomainRig(new InMemoryLedger());
+        faultsAreErrors = true;
+        rig.smtGetFails.set(true);
+        rig.boxRevertFails.set(true);
+
+        var failure = assertThrows(OutOfMemoryError.class, () -> engine.addBlock(rig.block));
+        assertEquals(1, failure.getSuppressed().length, "the revert failure rides on the original one");
+        assertTrue(engine.isDegraded());
+        assertEquals(1, engine.height());
+    }
+
+    /**
      * PERS-15 — Fail the write that makes the block's new state nodes durable (a disk that fills
      * up). The flush sat outside the {@code try} that discards the batch, so the batch stayed open
      * and every later block died on "a batch is already open" until a restart, on a node that said
@@ -471,7 +519,7 @@ class CommitFailureAttackTest {
         return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {type},
             (proxy, m, args) -> {
                 if (m.getName().equals(method) && armed.compareAndSet(true, false)) {
-                    throw injected(method);
+                    throw faultsAreErrors ? new OutOfMemoryError("injected " + method + " failure") : injected(method);
                 }
                 try {
                     return m.invoke(inner, args);
@@ -544,6 +592,10 @@ class CommitFailureAttackTest {
         private final SHA256Hash tipBefore;
 
         DomainRig(Ledger ledger) {
+            this(ledger, new InMemoryChainStore());
+        }
+
+        DomainRig(Ledger ledger, ChainStore chain) {
             var pair = generateKeyPairTyped();
             sender = PublicAddress.of(pair.publicKey());
             var snapshot = new LedgerSnapshot("t", 0, params.chainId());
@@ -553,7 +605,7 @@ class CommitFailureAttackTest {
             accumulator = new StateAccumulator(
                 faulty(SmtNodeStore.class, new InMemorySmtNodeStore(), "get", smtGetFails),
                 new InMemoryRootStore(), REORG_DEPTH);
-            engine = ChainEngine.boot(params, TestNodeStores.mixing(ledger, new InMemoryChainStore()), snapshot)
+            engine = ChainEngine.boot(params, TestNodeStores.mixing(ledger, chain), snapshot)
                 .clock(clock::get).stateAccumulator(accumulator)
                 .boxes(new DefaultBoxProcessor(faulty(BoxStore.class, boxStore, "revertBlock", boxRevertFails),
                     params))

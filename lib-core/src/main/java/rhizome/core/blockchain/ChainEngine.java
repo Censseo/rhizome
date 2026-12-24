@@ -829,8 +829,9 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
                     byte[] newRoot;
                     try {
                         newRoot = stateAccumulator.applyBlock(height2, collectStateChanges(block, touched, height2));
-                    } catch (RuntimeException e) {
-                        throw unwindFailedCommit(block, height2, parent.supply(), e);
+                    } catch (RuntimeException | Error e) {
+                        unwindFailedCommit(block, height2, parent.supply(), e);
+                        throw e;
                     }
                     if (!java.util.Arrays.equals(newRoot, b.stateRoot().toBytes())) {
                         stateAccumulator.revertBlock(height2);
@@ -866,8 +867,9 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
                     // orphanBlock). On a trusted restore the pool may have lost the body, so the
                     // bodies the reorg captured with the block are re-offered here.
                     store.append(block, uncleBodiesFor(block, restore));
-                } catch (RuntimeException e) {
-                    throw unwindFailedCommit(block, b.id(), parent.supply(), e);
+                } catch (RuntimeException | Error e) {
+                    unwindFailedCommit(block, b.id(), parent.supply(), e);
+                    throw e;
                 }
                 appended = true;
                 // Slide the median-time window forward: the new tip enters, the oldest leaves (P6).
@@ -966,10 +968,10 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
      * their journals while the chain is at height-1, and the next block at {@code height} would
      * die on "already has a journal" forever. Undo them exactly as the state-root rejection does.
      * If the undo itself fails the peripherals are ahead of the chain for good, so mark the node
-     * degraded restart-required (boot reconciliation rewinds them), as a torn pop does. Returns
-     * the original failure for the caller to rethrow.
+     * degraded restart-required (boot reconciliation rewinds them), as a torn pop does. The caller
+     * rethrows {@code cause}.
      */
-    private RuntimeException unwindFailedCommit(Block block, long height, long parentSupply, RuntimeException cause) {
+    private void unwindFailedCommit(Block block, long height, long parentSupply, Throwable cause) {
         try {
             if (stateAccumulator != null && stateAccumulator.committedHeight() >= height) {
                 stateAccumulator.revertBlock(height);
@@ -980,14 +982,13 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
             // commitAccountNonces got that far; a staged (RocksDB) nonce write is discarded anyway.
             revertAccountNonces(block);
             nonceStore.markSyncedThrough(height - 1);
-        } catch (RuntimeException revertFailure) {
+        } catch (RuntimeException | Error revertFailure) {
             cause.addSuppressed(revertFailure);
             markDegraded("commit of block " + height + " failed (" + cause.getMessage() + ") and its"
                 + " rollback failed too (" + revertFailure.getMessage() + ") — a peripheral store is"
                 + " ahead of the chain height; new-tip blocks are refused until the node restarts"
                 + " into boot recovery", true);
         }
-        return cause;
     }
 
     /**
