@@ -131,6 +131,13 @@ bounded `WriteBatch` windows instead (content-addressed nodes need no marker cov
 interrupted rebuild leaves only unreferenced nodes). Outside the window no unsynced write path
 exists.
 
+**A write the disk refuses.** Every synced write of a block, a pop or a prune that RocksDB refuses
+leaves the store as a `StoreWriteException`. The engine unwinds the block, as for any failure
+between the domain commits and the append, and then marks the node `degraded`, restart required:
+once an append to its log has failed, RocksDB takes no further write in the same process, so
+carrying on would only fail every later block. A retention prune runs after the block stands, so
+its failure is logged and never fails the block; a later prune covers it. (PERS-15.)
+
 `close()` **waits out the network scheduler** rather than closing a store under it — a RocksDB
 use-after-free that had been aborting the JVM in integration tests. Node shutdown closes the HTTP
 listener **first**, then closes the stores under the engine lock, because the newly fsynced writes

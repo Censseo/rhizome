@@ -15,6 +15,7 @@ import rhizome.core.block.Block;
 import rhizome.core.block.BlockHeader;
 import rhizome.core.block.BlockImpl;
 import rhizome.core.block.UncleRef;
+import rhizome.core.common.StoreWriteException;
 import rhizome.crypto.SHA256Hash;
 import rhizome.core.ledger.Ledger;
 import rhizome.core.ledger.LedgerSnapshot;
@@ -884,7 +885,7 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
                 // the first block applied with the window closed drops everything past the
                 // retention in one go and the node is back to keeping maxReorgDepth.
                 if (!reorgWindowOpen.get()) {
-                    pruneTipIndexedRetention(b.id());
+                    pruneRetentionOf(b.id());
                 }
                 if (onBlockApplied != null) {
                     onBlockApplied.accept(b.id()); // fast/non-blocking by contract (see setter)
@@ -895,8 +896,47 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
                     store.discardBlockCommit(); // drop the staged (and possibly rolled-back) ledger writes
                 }
             }
+        } catch (RuntimeException | Error e) {
+            degradeIfAStoreRefusedAWrite(e);
+            throw e;
         } finally {
             lock.unlock();
+        }
+    }
+
+    /**
+     * The retention prune of a block that already stands: its failure is logged, not thrown, because
+     * {@code addBlock} would then report as failed a block the chain holds. Nothing is lost: each
+     * prune takes a cutoff height, so a later one drops what this one left (PERS-15).
+     */
+    private void pruneRetentionOf(long tip) {
+        try {
+            pruneTipIndexedRetention(tip);
+        } catch (RuntimeException e) {
+            log.error("retention prune after block {} failed; the block stands and a later prune covers it", tip, e);
+            degradeIfAStoreRefusedAWrite(e);
+        }
+    }
+
+    /**
+     * Marks the node degraded, restart required, when {@code failure} comes from a store that refused
+     * a write ({@link StoreWriteException}: a full disk, an I/O error). The unwind may well have
+     * succeeded and the chain be exact, but the store takes no further write in this process, so
+     * every later block would fail on a node that looks healthy. A restart-required mark already set
+     * by a failed unwind keeps its own, more precise reason.
+     */
+    private void degradeIfAStoreRefusedAWrite(Throwable failure) {
+        assert lock.isHeldByCurrentThread() : LOCK_REQUIRED;
+
+        for (Throwable t = failure; t != null; t = t.getCause()) {
+            if (t instanceof StoreWriteException) {
+                if (!(isDegraded() && degradedRestartRequired.get())) {
+                    markDegraded("a store refused a write (" + t.getMessage() + ") — restart required, once the"
+                        + " disk is checked; new-tip blocks are refused until then", true);
+                }
+                log.error("node degraded: {}", degradedState.get(), failure);
+                return;
+            }
         }
     }
 
@@ -1126,6 +1166,9 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
                     + " recovery (a restore cannot clear this mark)", true);
                 throw e;
             }
+        } catch (RuntimeException | Error e) {
+            degradeIfAStoreRefusedAWrite(e);
+            throw e;
         } finally {
             lock.unlock();
         }
@@ -1243,14 +1286,15 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
 
     /**
      * Marks the node degraded: local state is suspect and every NEW-tip {@link #addBlock} is
-     * refused with {@code NODE_DEGRADED}. Two causes, two healing paths (audit 17th-pass
+     * refused with {@code NODE_DEGRADED}. Three causes, two healing paths (audit 17th-pass
      * counter-review): a restore failure ({@code restartRequired = false}) heals when a later
      * full restore succeeds and calls {@link #clearDegraded}; a torn pop
      * ({@code restartRequired = true} — a peripheral store sits AHEAD of the chain height)
      * is only rewound by boot recovery, so the mark survives every restore until the operator
-     * restarts the node. Since REORG-10 no restore follows a mark in a running node: the
-     * synchronizers decline to pop for a degraded engine and the node skips its sync rounds, so
-     * the first path is in practice a restart as well.
+     * restarts the node; a store that refused a write (PERS-15) takes no more of them until it is
+     * opened again, so its mark is restart-required too. Since REORG-10 no restore follows a mark
+     * in a running node: the synchronizers decline to pop for a degraded engine and the node skips
+     * its sync rounds, so the first path is in practice a restart as well.
      */
     void markDegraded(String reason, boolean restartRequired) {
         if (restartRequired) {
@@ -1952,6 +1996,9 @@ public final class ChainEngine implements rhizome.core.mempool.AccountView {
                 store.discardBlockCommit(); // drop the dry-run's staged ledger writes
                 stampVersion.incrementAndGet(); // stamp window closed — stores are clean again
             }
+        } catch (RuntimeException | Error e) {
+            degradeIfAStoreRefusedAWrite(e);
+            throw e;
         } finally {
             lock.unlock();
         }

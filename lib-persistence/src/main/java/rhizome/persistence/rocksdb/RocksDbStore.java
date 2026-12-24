@@ -12,6 +12,7 @@ import org.rocksdb.RocksDB;
 import org.rocksdb.RocksDBException;
 import org.rocksdb.WriteOptions;
 
+import rhizome.core.common.StoreWriteException;
 import rhizome.persistence.PersistenceException;
 
 import static rhizome.core.common.Utils.longToBytes;
@@ -147,7 +148,7 @@ abstract class RocksDbStore implements AutoCloseable {
         try {
             db.put(cf, writeOptions, key, value);
         } catch (RocksDBException e) {
-            throw new PersistenceException(storeName + " write failed", e);
+            throw new StoreWriteException(storeName + " write failed", e);
         }
     }
 
@@ -155,7 +156,7 @@ abstract class RocksDbStore implements AutoCloseable {
         try {
             db.delete(cf, writeOptions, key);
         } catch (RocksDBException e) {
-            throw new PersistenceException(storeName + " delete failed", e);
+            throw new StoreWriteException(storeName + " delete failed", e);
         }
     }
 

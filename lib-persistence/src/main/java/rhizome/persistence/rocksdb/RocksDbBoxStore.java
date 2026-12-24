@@ -13,6 +13,7 @@ import org.rocksdb.WriteOptions;
 
 import rhizome.core.box.Box;
 import rhizome.core.box.BoxStore;
+import rhizome.core.common.StoreWriteException;
 
 import static rhizome.core.common.Utils.longToBytes;
 
@@ -101,7 +102,7 @@ public final class RocksDbBoxStore extends RocksDbStore implements BoxStore {
             }
             db.write(writeOptions, batch);
         } catch (RocksDBException e) {
-            throw new IllegalStateException("box store applyBlock failed", e);
+            throw new StoreWriteException("box store applyBlock failed", e);
         }
     }
 
@@ -137,7 +138,7 @@ public final class RocksDbBoxStore extends RocksDbStore implements BoxStore {
             batch.delete(receiptsCf, longToBytes(height));
             db.write(writeOptions, batch);
         } catch (RocksDBException e) {
-            throw new IllegalStateException("box store revertBlock failed", e);
+            throw new StoreWriteException("box store revertBlock failed", e);
         }
     }
 
@@ -146,7 +147,7 @@ public final class RocksDbBoxStore extends RocksDbStore implements BoxStore {
         try {
             db.put(receiptsCf, writeOptions, longToBytes(height), encodedReceipts);
         } catch (RocksDBException e) {
-            throw new IllegalStateException("box store putReceipts failed", e);
+            throw new StoreWriteException("box store putReceipts failed", e);
         }
     }
 
@@ -160,7 +161,7 @@ public final class RocksDbBoxStore extends RocksDbStore implements BoxStore {
         try {
             db.delete(receiptsCf, writeOptions, longToBytes(height));
         } catch (RocksDBException e) {
-            throw new IllegalStateException("box store deleteReceipts failed", e);
+            throw new StoreWriteException("box store deleteReceipts failed", e);
         }
     }
 
@@ -171,7 +172,7 @@ public final class RocksDbBoxStore extends RocksDbStore implements BoxStore {
             db.deleteRange(journalCf, writeOptions, longToBytes(0), longToBytes(minHeight));
             db.deleteRange(receiptsCf, writeOptions, longToBytes(0), longToBytes(minHeight));
         } catch (RocksDBException e) {
-            throw new IllegalStateException("box store pruneJournals failed", e);
+            throw new StoreWriteException("box store pruneJournals failed", e);
         }
     }
 

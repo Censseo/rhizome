@@ -14,6 +14,7 @@ import rhizome.core.block.BlockCodec;
 import rhizome.core.block.BlockHeader;
 import rhizome.core.block.HeaderCodec;
 import rhizome.core.blockchain.ChainStore;
+import rhizome.core.common.StoreWriteException;
 import rhizome.crypto.SHA256Hash;
 import rhizome.core.ledger.Ledger;
 import rhizome.core.ledger.LedgerException;
@@ -529,7 +530,7 @@ public final class RocksDbNodeStore extends RocksDbStore implements rhizome.core
                 db.write(writeOptions, batch);
                 heightCache.set(expected);
             } catch (RocksDBException e) {
-                throw new LedgerException("Failed to append block " + expected, e);
+                throw new StoreWriteException("Failed to append block " + expected, e);
             } finally {
                 // Clear the staged ledger writes whether the batch landed or not: leaving them in
                 // place after a failure would silently merge them into the NEXT block's commit
@@ -610,7 +611,7 @@ public final class RocksDbNodeStore extends RocksDbStore implements rhizome.core
                 batch.put(metaCf, PRUNED_BELOW_KEY, heightKey(height));
                 db.write(writeOptions, batch);
             } catch (RocksDBException e) {
-                throw new LedgerException("Failed to prune bodies below " + height, e);
+                throw new StoreWriteException("Failed to prune bodies below " + height, e);
             }
         }
 
@@ -666,7 +667,7 @@ public final class RocksDbNodeStore extends RocksDbStore implements rhizome.core
                 db.write(writeOptions, batch);
                 heightCache.set(height - 1);
             } catch (RocksDBException e) {
-                throw new LedgerException("Failed to pop block " + height, e);
+                throw new StoreWriteException("Failed to pop block " + height, e);
             } finally {
                 pendingLedger = null; // same failed-commit rule as append (audit F9)
                 pendingLedgerJournal = null;
@@ -682,7 +683,7 @@ public final class RocksDbNodeStore extends RocksDbStore implements rhizome.core
                 // raw(): db.put copies the key into a native Slice for the duration of the call.
                 db.put(unclesCf, writeOptions, hash.raw(), BlockCodec.encode(uncle));
             } catch (RocksDBException e) {
-                throw new LedgerException("Failed to store uncle " + hash.toHexString(), e);
+                throw new StoreWriteException("Failed to store uncle " + hash.toHexString(), e);
             }
         }
 
@@ -890,7 +891,7 @@ public final class RocksDbNodeStore extends RocksDbStore implements rhizome.core
                     stagePendingLedgerInto(batch);
                     db.write(writeOptions, batch);
                 } catch (RocksDBException e) {
-                    throw new LedgerException("Failed to revert ledger block " + height, e);
+                    throw new StoreWriteException("Failed to revert ledger block " + height, e);
                 }
             } finally {
                 // Clears the staged state whether the batch landed or not; on a failure nothing
@@ -922,7 +923,7 @@ public final class RocksDbNodeStore extends RocksDbStore implements rhizome.core
                 // Synced, consistent with every other delete in this store (audit: prune durability).
                 db.write(writeOptions, batch);
             } catch (RocksDBException e) {
-                throw new LedgerException("failed to prune ledger journals", e);
+                throw new StoreWriteException("failed to prune ledger journals", e);
             }
         }
 

@@ -78,16 +78,17 @@ public final class StateAccumulator {
         // Stage this block's new SMT nodes and flush them in one batch (audit P8). The nodes are made
         // durable BEFORE putRoot, so the committed root always references nodes that are already on
         // disk — a crash between them leaves only harmless orphan nodes (re-created on re-apply), never
-        // a root pointing at a missing node.
+        // a root pointing at a missing node. The flush can fail like the rest (a full disk), and the
+        // batch is discarded either way: one left open refuses every later block (PERS-15).
         nodes.beginBatch();
         byte[] root;
         try {
             root = applyTo(currentRoot, changes);
-        } catch (RuntimeException e) {
+            nodes.flushBatch();
+        } catch (RuntimeException | Error e) {
             nodes.discardBatch();
             throw e;
         }
-        nodes.flushBatch();
         roots.putRoot(height, root);
         currentRoot = root;
         return root;

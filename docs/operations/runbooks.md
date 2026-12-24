@@ -103,10 +103,14 @@ string.
 
 - Read the string itself, and treat README.md's ["Node health signals"](../../README.md)
   section as the authoritative definition of what `degraded` means — do not invent a different
-  reading of it here. In short: it means a reorg **restore** failed, or a peripheral store failed
-  to revert during a pop. This is a **hard barrier**, not a hint — the node refuses every new-tip
-  block (including a direct extension of its own chain) and pauses production, so it stops
-  progressing entirely until addressed.
+  reading of it here. In short: it means a reorg **restore** failed, a peripheral store failed
+  to revert during a pop, or a store refused a write. This is a **hard barrier**, not a hint — the
+  node refuses every new-tip block (including a direct extension of its own chain) and pauses
+  production, so it stops progressing entirely until addressed.
+- If the string starts with "a store refused a write", check the disk first (`df` on the
+  `RHIZOME_DATA` volume, then the kernel log for I/O errors): a restart on a disk that is still
+  full brings the same mark back at the next block. Free space or enlarge the volume (RB-04),
+  then restart.
 - Distinguish this from `reorgInProgress == true` (RB-01-adjacent): a reorg window simply being
   *open* is normal and self-clears; `degraded` non-null means a reorg **failed partway through**.
 

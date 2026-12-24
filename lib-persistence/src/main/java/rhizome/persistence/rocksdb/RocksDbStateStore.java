@@ -16,6 +16,7 @@ import org.rocksdb.WriteOptions;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import rhizome.core.common.StoreWriteException;
 import rhizome.core.state.RootStore;
 import rhizome.core.state.SmtNodeStore;
 import rhizome.core.state.SparseMerkleTree;
@@ -139,7 +140,7 @@ public final class RocksDbStateStore extends RocksDbStore implements SmtNodeStor
                 db.write(writeOptions, batch);
             }
         } catch (RocksDBException e) {
-            throw new IllegalStateException("state node batch write failed", e);
+            throw new StoreWriteException("state node batch write failed", e);
         }
         // Clear the overlay only AFTER the write succeeded: nulling it first let concurrent readers
         // observe the nodes as missing while they were not yet durable, and on failure the caller
@@ -183,7 +184,7 @@ public final class RocksDbStateStore extends RocksDbStore implements SmtNodeStor
             // Synced, consistent with every other write/delete in this store (audit: prune durability).
             db.deleteRange(rootsCf, writeOptions, longToBytes(0), longToBytes(minHeight));
         } catch (RocksDBException e) {
-            throw new IllegalStateException("state root prune failed", e);
+            throw new StoreWriteException("state root prune failed", e);
         }
     }
 

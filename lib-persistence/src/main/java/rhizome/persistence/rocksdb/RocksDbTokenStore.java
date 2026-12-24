@@ -11,6 +11,7 @@ import org.rocksdb.RocksIterator;
 import org.rocksdb.WriteBatch;
 import org.rocksdb.WriteOptions;
 
+import rhizome.core.common.StoreWriteException;
 import rhizome.core.token.TokenBalanceKey;
 import rhizome.core.token.TokenId;
 import rhizome.core.token.TokenMeta;
@@ -98,7 +99,7 @@ public final class RocksDbTokenStore extends RocksDbStore implements TokenStore 
             }
             db.write(writeOptions, batch);
         } catch (RocksDBException e) {
-            throw new IllegalStateException("token store applyBlock failed", e);
+            throw new StoreWriteException("token store applyBlock failed", e);
         }
     }
 
@@ -131,7 +132,7 @@ public final class RocksDbTokenStore extends RocksDbStore implements TokenStore 
             batch.delete(journalCf, longToBytes(height));
             db.write(writeOptions, batch);
         } catch (RocksDBException e) {
-            throw new IllegalStateException("token store revertBlock failed", e);
+            throw new StoreWriteException("token store revertBlock failed", e);
         }
     }
 
@@ -162,7 +163,7 @@ public final class RocksDbTokenStore extends RocksDbStore implements TokenStore 
             // Synced, consistent with every other delete in this store (audit: prune durability).
             db.deleteRange(journalCf, writeOptions, longToBytes(0), longToBytes(minHeight));
         } catch (RocksDBException e) {
-            throw new IllegalStateException("token store pruneJournals failed", e);
+            throw new StoreWriteException("token store pruneJournals failed", e);
         }
     }
 

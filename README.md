@@ -65,7 +65,8 @@ RHIZOME_NETWORK=devnet RHIZOME_MINER=<address> ./gradlew :app-node:run
   queuing on the lock, and **block production pauses** — a miner that stops producing during a
   deep resync is usually in this state, not broken.
 - `degraded` (`string|null`) — set when chain integrity is suspect: a reorg restore *failed*,
-  or a peripheral store failed to revert during a pop. This is a hard barrier, not a hint:
+  a peripheral store failed to revert during a pop, or a store refused a write (a full disk, an
+  I/O error: the text says "a store refused a write"). This is a hard barrier, not a hint:
   the node refuses every new-tip block (including direct extension) and pauses production,
   so **it stops progressing entirely**. Sync rounds are skipped while it lasts — no peer is
   asked for blocks the node would refuse, and none is penalised for the refusal — so it only

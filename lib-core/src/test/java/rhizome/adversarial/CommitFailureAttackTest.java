@@ -20,6 +20,7 @@ import org.junit.jupiter.api.Test;
 import rhizome.core.block.BlockImpl;
 import rhizome.core.blockchain.ChainEngine;
 import rhizome.core.blockchain.ChainEngineTestAccess;
+import rhizome.core.blockchain.ChainStore;
 import rhizome.core.blockchain.InMemoryChainStore;
 import rhizome.core.blockchain.Miner;
 import rhizome.core.blockchain.NetworkParameters;
@@ -31,6 +32,7 @@ import rhizome.core.box.BoxRegister;
 import rhizome.core.box.BoxStore;
 import rhizome.core.box.DefaultBoxProcessor;
 import rhizome.core.box.InMemoryBoxStore;
+import rhizome.core.common.StoreWriteException;
 import rhizome.core.ledger.InMemoryLedger;
 import rhizome.core.ledger.Ledger;
 import rhizome.core.ledger.LedgerSnapshot;
@@ -39,6 +41,7 @@ import rhizome.core.mempool.ExecutionStatus;
 import rhizome.core.merkletree.MerkleTree;
 import rhizome.core.state.InMemoryRootStore;
 import rhizome.core.state.InMemorySmtNodeStore;
+import rhizome.core.state.RootStore;
 import rhizome.core.state.SmtNodeStore;
 import rhizome.core.state.StateAccumulator;
 import rhizome.core.token.DefaultTokenProcessor;
@@ -66,6 +69,8 @@ class CommitFailureAttackTest {
     private ChainEngine engine;
     private AtomicLong clock;
     private PublicAddress miner;
+    /** Whether an injected fault is a store refusing a write (a full disk), or any other exception. */
+    private boolean faultsAreRefusedWrites;
 
     @BeforeEach
     void setUp() {
@@ -78,7 +83,7 @@ class CommitFailureAttackTest {
         engine = bootOver(new InMemoryLedger(), new InMemoryChainStore());
     }
 
-    private ChainEngine bootOver(InMemoryLedger ledger, rhizome.core.blockchain.ChainStore chain) {
+    private ChainEngine bootOver(Ledger ledger, ChainStore chain) {
         var snapshot = new LedgerSnapshot("t", 0, params.chainId());
         snapshot.put(PublicAddress.of(generateKeyPairTyped().publicKey()), new TransactionAmount(1_000_000L));
         return ChainEngine.boot(params, TestNodeStores.mixing(ledger, chain), snapshot)
@@ -312,6 +317,122 @@ class CommitFailureAttackTest {
     }
 
     /**
+     * PERS-15 — Fail the write that makes the block's new state nodes durable (a disk that fills
+     * up). The flush sat outside the {@code try} that discards the batch, so the batch stayed open
+     * and every later block died on "a batch is already open" until a restart, on a node that said
+     * it was healthy. The batch is discarded with the block.
+     */
+    @Test
+    void aStateBatchThatCannotBeFlushedIsDiscardedAndTheBlockLandsOnRetry() {
+        var nodes = new BatchingNodeStore();
+        bootOver(nodes, new InMemoryRootStore(), new InMemoryChainStore());
+        BlockImpl block = mine();
+        byte[] rootBefore = engine.stateRoot();
+        nodes.failNextFlush = true;
+
+        assertThrows(IllegalStateException.class, () -> engine.addBlock(block));
+        assertEquals(1, engine.height());
+        assertArrayEquals(rootBefore, engine.stateRoot());
+
+        assertEquals(ExecutionStatus.SUCCESS, engine.addBlock(block), "no batch may be left open");
+        assertEquals(2, engine.height());
+    }
+
+    /**
+     * PERS-15 — The same fault named for what it is: the store refused the write. The unwind
+     * succeeds and the chain is exact, but RocksDB takes no further write in this process, so the
+     * node says so (degraded, restart required) instead of failing block after block in silence.
+     */
+    @Test
+    void aBlockWhoseStoreWriteIsRefusedLeavesTheNodeDegradedUntilARestart() {
+        faultsAreRefusedWrites = true;
+        var nodes = new BatchingNodeStore();
+        bootOver(nodes, new InMemoryRootStore(), new InMemoryChainStore());
+        BlockImpl block = mine();
+        byte[] rootBefore = engine.stateRoot();
+        nodes.failNextFlush = true;
+
+        assertThrows(StoreWriteException.class, () -> engine.addBlock(block));
+
+        assertEquals(1, engine.height());
+        assertArrayEquals(rootBefore, engine.stateRoot(), "the block is unwound all the same");
+        assertDegradedUntilRestart();
+        assertEquals(ExecutionStatus.NODE_DEGRADED, engine.addBlock(block));
+    }
+
+    /** PERS-15 — The refused write met in the producer's dry run, which commits the domains for real. */
+    @Test
+    void aStampWhoseStoreWriteIsRefusedLeavesTheNodeDegradedUntilARestart() {
+        faultsAreRefusedWrites = true;
+        var rig = new DomainRig(new InMemoryLedger());
+        rig.tokenCommitFails.set(true);
+
+        assertThrows(StoreWriteException.class, () -> engine.stampStateRoot(rig.block));
+
+        assertNull(rig.boxStore.get(rig.boxId), "the dry run is unwound all the same");
+        assertDegradedUntilRestart();
+    }
+
+    /** PERS-15 — The refused write met by a pop: the block still stands, and the node says so. */
+    @Test
+    void aPopWhoseStoreWriteIsRefusedLeavesTheBlockStandingAndTheNodeDegraded() {
+        faultsAreRefusedWrites = true;
+        var popFails = new AtomicBoolean();
+        bootOver(new InMemorySmtNodeStore(), new InMemoryRootStore(),
+            faulty(ChainStore.class, new InMemoryChainStore(), "pop", popFails));
+        assertEquals(ExecutionStatus.SUCCESS, engine.addBlock(mine()));
+        SHA256Hash tip = engine.tipHash();
+        popFails.set(true);
+
+        assertThrows(StoreWriteException.class, () -> ChainEngineTestAccess.popBlock(engine));
+
+        assertEquals(tip, engine.tipHash());
+        assertDegradedUntilRestart();
+    }
+
+    /**
+     * PERS-15 — Fail a retention prune after the block was stored. It used to leave
+     * {@code addBlock} as an exception although the block stood, so the caller counted a failure
+     * for a block the chain held. The block is accepted, the failure is logged, and the next
+     * prune covers what this one left.
+     */
+    @Test
+    void aPruneThatFailsAfterTheBlockStandsDoesNotFailTheBlock() {
+        var pruneFails = new AtomicBoolean();
+        engine = bootOver(faulty(Ledger.class, new InMemoryLedger(), "pruneJournals", pruneFails),
+            new InMemoryChainStore());
+        while (engine.height() < REORG_DEPTH + 1) {
+            assertEquals(ExecutionStatus.SUCCESS, engine.addBlock(mine()));
+        }
+        long height = engine.height();
+        pruneFails.set(true);
+
+        assertEquals(ExecutionStatus.SUCCESS, engine.addBlock(mine()));
+        assertFalse(pruneFails.get(), "the fault must have been met");
+        assertEquals(height + 1, engine.height());
+        assertFalse(engine.isDegraded(), "a prune is maintenance: its failure alone is only logged");
+        assertEquals(ExecutionStatus.SUCCESS, engine.addBlock(mine()));
+    }
+
+    /** PERS-15 — The same prune failing because the store refuses the write: the block stands, the node is degraded. */
+    @Test
+    void aPruneWhoseStoreWriteIsRefusedKeepsTheBlockAndDegradesTheNode() {
+        faultsAreRefusedWrites = true;
+        var pruneFails = new AtomicBoolean();
+        engine = bootOver(faulty(Ledger.class, new InMemoryLedger(), "pruneJournals", pruneFails),
+            new InMemoryChainStore());
+        while (engine.height() < REORG_DEPTH + 1) {
+            assertEquals(ExecutionStatus.SUCCESS, engine.addBlock(mine()));
+        }
+        BlockImpl block = mine();
+        pruneFails.set(true);
+
+        assertEquals(ExecutionStatus.SUCCESS, engine.addBlock(block));
+        assertEquals(block.hash(), engine.tipHash());
+        assertDegradedUntilRestart();
+    }
+
+    /**
      * PERS-14 — Stamp a STALE candidate: the producer assembles outside the engine lock, so a peer
      * block can land between its assembly and its stamp, leaving a candidate whose height is the new
      * tip's own. The dry run executed it anyway, the ledger refused the duplicate journal, and the
@@ -346,11 +467,11 @@ class CommitFailureAttackTest {
      * A view of {@code inner} whose {@code method} throws exactly once after {@code armed} is set:
      * an injected store fault at a chosen call, every other call passing straight through.
      */
-    private static <T> T faulty(Class<T> type, T inner, String method, AtomicBoolean armed) {
+    private <T> T faulty(Class<T> type, T inner, String method, AtomicBoolean armed) {
         return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {type},
             (proxy, m, args) -> {
                 if (m.getName().equals(method) && armed.compareAndSet(true, false)) {
-                    throw new IllegalStateException("injected " + method + " failure");
+                    throw injected(method);
                 }
                 try {
                     return m.invoke(inner, args);
@@ -358,6 +479,50 @@ class CommitFailureAttackTest {
                     throw e.getCause();
                 }
             }));
+    }
+
+    private IllegalStateException injected(String method) {
+        return faultsAreRefusedWrites
+            ? new StoreWriteException("injected " + method + " failure", new java.io.IOException("No space left on device"))
+            : new IllegalStateException("injected " + method + " failure");
+    }
+
+    /** A node store with the batch rule of the RocksDB one: a batch that is neither flushed nor discarded stays open. */
+    private final class BatchingNodeStore implements SmtNodeStore {
+        private final InMemorySmtNodeStore inner = new InMemorySmtNodeStore();
+        private boolean open;
+        boolean failNextFlush;
+
+        @Override public byte[] get(byte[] hash) { return inner.get(hash); }
+        @Override public void put(byte[] hash, byte[] node) { inner.put(hash, node); }
+        @Override public void beginBatch() {
+            if (open) {
+                throw new IllegalStateException("a batch is already open");
+            }
+            open = true;
+        }
+        @Override public void flushBatch() {
+            if (failNextFlush) {
+                failNextFlush = false;
+                throw injected("flushBatch");
+            }
+            open = false;
+        }
+        @Override public void discardBatch() { open = false; }
+    }
+
+    /** Replaces {@code engine} and {@code accumulator} with ones over the given stores. */
+    private void bootOver(SmtNodeStore nodes, RootStore roots, ChainStore chain) {
+        accumulator = new StateAccumulator(nodes, roots, REORG_DEPTH);
+        engine = bootOver(new InMemoryLedger(), chain);
+    }
+
+    /** The barrier of a refused write: nothing more is taken, and only a restart lifts it. */
+    private void assertDegradedUntilRestart() {
+        assertTrue(engine.isDegraded(), "a store that refuses a write must not leave a node that looks healthy");
+        assertTrue(engine.degradedState().contains("restart required"), engine.degradedState());
+        ChainEngineTestAccess.clearDegraded(engine);
+        assertTrue(engine.isDegraded(), "a restored branch does not repair a store");
     }
 
     /**
